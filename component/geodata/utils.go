@@ -1,13 +1,18 @@
 package geodata
 
 import (
+	"bufio"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 
 	"github.com/metacubex/mihomo/common/singleflight"
 	"github.com/metacubex/mihomo/component/geodata/router"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
+
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 var (
@@ -50,12 +55,96 @@ func SetSiteMatcher(newMatcher string) {
 	}
 }
 
+func verifyGeodataStream(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	stat, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	fileSize := stat.Size()
+	if fileSize == 0 {
+		return fmt.Errorf("empty geodata file: %s", path)
+	}
+
+	reader := bufio.NewReaderSize(f, 16*1024)
+	var (
+		pos         int64
+		entries     int
+		lengthBytes [10]byte
+	)
+	for pos < fileSize {
+		b, err := reader.ReadByte()
+		if err != nil {
+			return fmt.Errorf("invalid geodata file %s: %w", path, err)
+		}
+		pos++
+		if b != 10 {
+			return fmt.Errorf("invalid geodata file %s: unexpected tag %d", path, b)
+		}
+
+		nLen := 0
+		for {
+			if nLen >= len(lengthBytes) {
+				return fmt.Errorf("invalid geodata file %s: varint overflow", path)
+			}
+			lb, err := reader.ReadByte()
+			if err != nil {
+				return fmt.Errorf("truncated geodata file %s: %w", path, err)
+			}
+			pos++
+			lengthBytes[nLen] = lb
+			nLen++
+			if lb < 128 {
+				break
+			}
+		}
+
+		length, size := protowire.ConsumeVarint(lengthBytes[:nLen])
+		if size < 0 {
+			return fmt.Errorf("invalid geodata file %s: invalid varint length", path)
+		}
+		if length > uint64(fileSize-pos) {
+			return fmt.Errorf("truncated geodata file %s: entry length %d exceeds remaining %d bytes", path, length, fileSize-pos)
+		}
+
+		skip := int64(length)
+		if skip <= int64(reader.Buffered()) {
+			if _, err := reader.Discard(int(skip)); err != nil {
+				return fmt.Errorf("invalid geodata file %s: %w", path, err)
+			}
+		} else {
+			if _, err := f.Seek(pos+skip, io.SeekStart); err != nil {
+				return fmt.Errorf("invalid geodata file %s: %w", path, err)
+			}
+			reader.Reset(f)
+		}
+		pos += skip
+		entries++
+	}
+
+	if entries == 0 {
+		return fmt.Errorf("empty geodata file: %s", path)
+	}
+	return nil
+}
+
 func Verify(name string) error {
 	switch name {
 	case C.GeositeName:
+		if err := verifyGeodataStream(C.Path.GetAssetLocation(name)); err != nil {
+			return err
+		}
 		_, err := LoadGeoSiteMatcher("CN")
 		return err
 	case C.GeoipName:
+		if err := verifyGeodataStream(C.Path.GetAssetLocation(name)); err != nil {
+			return err
+		}
 		_, err := LoadGeoIPMatcher("CN")
 		return err
 	default:
