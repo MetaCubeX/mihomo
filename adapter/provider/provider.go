@@ -107,7 +107,11 @@ func (bp *baseProvider) setProxies(proxies []C.Proxy) {
 	bp.version += 1
 	bp.healthCheck.setProxies(proxies)
 	if bp.healthCheck.auto() {
-		go bp.healthCheck.check()
+		if !bp.healthCheck.lazy {
+			go bp.healthCheck.check()
+		} else if lastTouch := bp.healthCheck.lastTouch.Load(); !lastTouch.IsZero() && time.Since(lastTouch) < bp.healthCheck.interval {
+			go bp.healthCheck.check()
+		}
 	}
 }
 
