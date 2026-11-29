@@ -114,7 +114,7 @@ type XHTTPOptions struct {
 	UplinkChunkSize             string                 `proxy:"uplink-chunk-size,omitempty"`
 	ScMaxEachPostBytes          string                 `proxy:"sc-max-each-post-bytes,omitempty"`
 	ScMinPostsIntervalMs        string                 `proxy:"sc-min-posts-interval-ms,omitempty"`
-	H2MaxReceiveBufferPerStream int                    `proxy:"h2-max-receive-buffer-per-stream,omitempty"`
+	MaxReceiveBufferPerStream   int                    `proxy:"max-receive-buffer-per-stream,omitempty"`
 	ReuseSettings               *XHTTPReuseSettings    `proxy:"reuse-settings,omitempty"` // aka XMUX
 	DownloadSettings            *XHTTPDownloadSettings `proxy:"download-settings,omitempty"`
 }
@@ -130,11 +130,11 @@ type XHTTPReuseSettings struct {
 
 type XHTTPDownloadSettings struct {
 	// xhttp part
-	Path                        *string             `proxy:"path,omitempty"`
-	Host                        *string             `proxy:"host,omitempty"`
-	Headers                     *map[string]string  `proxy:"headers,omitempty"`
-	ReuseSettings               *XHTTPReuseSettings `proxy:"reuse-settings,omitempty"` // aka XMUX
-	H2MaxReceiveBufferPerStream *int                `proxy:"h2-max-receive-buffer-per-stream,omitempty"`
+	Path                      *string             `proxy:"path,omitempty"`
+	Host                      *string             `proxy:"host,omitempty"`
+	Headers                   *map[string]string  `proxy:"headers,omitempty"`
+	ReuseSettings             *XHTTPReuseSettings `proxy:"reuse-settings,omitempty"` // aka XMUX
+	MaxReceiveBufferPerStream *int                `proxy:"max-receive-buffer-per-stream,omitempty"`
 	// proxy part
 	Server            *string           `proxy:"server,omitempty"`
 	Port              *int              `proxy:"port,omitempty"`
@@ -626,9 +626,9 @@ func NewVless(option VlessOption) (*Vless, error) {
 			}
 		}
 
-		h2ReceiveWindow := option.XHTTPOpts.H2MaxReceiveBufferPerStream
+		h2ReceiveWindow := option.XHTTPOpts.MaxReceiveBufferPerStream
 		if h2ReceiveWindow < 0 || int64(h2ReceiveWindow) > 1<<31-1 {
-			return nil, fmt.Errorf("xhttp h2-max-receive-buffer-per-stream must be between 0 and 2147483647 bytes")
+			return nil, fmt.Errorf("xhttp max-receive-buffer-per-stream must be between 0 and 2147483647 bytes")
 		}
 		var hKeepAlivePeriod time.Duration
 
@@ -814,9 +814,9 @@ func NewVless(option VlessOption) (*Vless, error) {
 			}
 
 			downloadHKeepAlivePeriod := hKeepAlivePeriod
-			downloadH2ReceiveWindow := lo.FromPtrOr(ds.H2MaxReceiveBufferPerStream, h2ReceiveWindow)
+			downloadH2ReceiveWindow := lo.FromPtrOr(ds.MaxReceiveBufferPerStream, h2ReceiveWindow)
 			if downloadH2ReceiveWindow < 0 || int64(downloadH2ReceiveWindow) > 1<<31-1 {
-				return nil, fmt.Errorf("xhttp download-settings.h2-max-receive-buffer-per-stream must be between 0 and 2147483647 bytes")
+				return nil, fmt.Errorf("xhttp download-settings.max-receive-buffer-per-stream must be between 0 and 2147483647 bytes")
 			}
 
 			downloadCfg := *cfg // make a copy
