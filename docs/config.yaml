@@ -87,6 +87,8 @@ external-controller-pipe: \\.\pipe\mihomo
 external-controller-routing-mark: 0
 
 # tcp-concurrent: true # TCP 并发连接所有 IP, 将使用最快握手的 TCP
+# tcp-receive-buffer: 0 # 仅 Windows 生效：出站非回环 TCP 连接的 SO_RCVBUF（字节，0 为系统默认，高丢包长 RTT 可设为 4194304）
+# tcp-send-buffer: 0 # 仅 Windows 生效：出站非回环 TCP 连接的 SO_SNDBUF（字节，0 为系统默认）
 
 # 配置 WEB UI 目录，使用 http://{{external-controller}}/ui 访问
 external-ui: /path/to/ui/folder/
