@@ -428,3 +428,21 @@ func TestConvertsV2RayTrojanHTTPUpgrade(t *testing.T) {
 	_, err = adapter.ParseProxy(proxies[0])
 	assert.NoError(t, err)
 }
+
+func TestConvertsV2RaySSV2rayPluginTLS(t *testing.T) {
+	for _, tt := range []struct {
+		plugin string
+		tls    bool
+	}{
+		{"v2ray-plugin%3Bmode%3Dwebsocket%3Bhost%3Dtls.example.com%3Bpath%3D%2Fws", false},
+		{"v2ray-plugin%3Btls%3Bmode%3Dwebsocket%3Bhost%3Dtls.example.com%3Bpath%3D%2Fws", true},
+	} {
+		proxies, err := ConvertsV2Ray([]byte("ss://YWVzLTI1Ni1nY206cGFzcw@example.com:443/?plugin=" + tt.plugin + "#ss"))
+		assert.Nil(t, err)
+		assert.Len(t, proxies, 1)
+		opts, ok := proxies[0]["plugin-opts"].(map[string]any)
+		assert.True(t, ok)
+		assert.Equal(t, "tls.example.com", opts["host"])
+		assert.Equal(t, tt.tls, opts["tls"])
+	}
+}
