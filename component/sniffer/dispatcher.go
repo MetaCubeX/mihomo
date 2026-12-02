@@ -2,17 +2,20 @@ package sniffer
 
 import (
 	"bufio"
+	"context"
 	"errors"
+	"io"
 	"net/netip"
 	"time"
-
-	"github.com/metacubex/sing/common/metadata"
 
 	"github.com/metacubex/mihomo/common/lru"
 	N "github.com/metacubex/mihomo/common/net"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/constant/sniffer"
 	"github.com/metacubex/mihomo/log"
+
+	E "github.com/metacubex/sing/common/exceptions"
+	"github.com/metacubex/sing/common/metadata"
 )
 
 var (
@@ -146,7 +149,7 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool 
 
 		host, config, err := sd.sniffDomain(conn, metadata)
 		if err != nil {
-			if !forceSniffer {
+			if !forceSniffer && shouldCacheSniffFailure(conn, err) {
 				sd.cacheSniffFailed(metadata)
 			}
 			log.Debugln("[Sniffer] All sniffing sniff failed with from [%s:%d] to [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
@@ -296,6 +299,18 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
 	}
 
 	return "", SnifferConfig{}, ErrorSniffFailed
+}
+
+// shouldCacheSniffFailure reports whether a sniffing failure provides evidence
+// that the destination is unsniffable (such as a server-first timeout or an
+// unrecognized payload). Connections that close or are canceled before sending
+// any bytes (e.g., speculative pre-connects) carry no protocol evidence and
+// must not poison skipList for a shared destination IP:port.
+func shouldCacheSniffFailure(conn *N.BufferedConn, err error) bool {
+	if conn.Buffered() == 0 && (E.IsClosed(err) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.Canceled)) {
+		return false
+	}
+	return true
 }
 
 func (sd *Dispatcher) cacheSniffFailed(metadata *C.Metadata) {

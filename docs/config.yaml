@@ -414,6 +414,7 @@ proxies: # socks5
     server: server
     port: 44046
     psk: yourpsk
+    # userkey: per-user-client-id # v6 only; sent as the Snell ClientID
     # version: 4 # support 1/2/3/4/5/6
     # udp: true # support UDP on version 3/4/5/6
     # reuse: false # v4/5/6 only
@@ -593,8 +594,13 @@ proxies: # socks5
     port: 443
     udp: true
     tls: true
-    # mux: true # relay+mtls when tls is also true
-    # sni: relay.example.com
+    # mux: true # with tls enabled and ws disabled, this selects relay+mtls
+    # ws: true # enables WebSocket; combine with tls/mux for relay+wss/mws/mwss
+    # ws-opts:
+    #   path: /ws # GOST default; set to match the listener's ws.path
+    #   headers:
+    #     Host: relay.example.com
+    # sni: relay.example.com # optional; defaults to ws-opts.headers.Host, or server if absent
     # username: user
     # password: pass
     # client-fingerprint: chrome
@@ -1049,6 +1055,8 @@ proxies: # socks5
     xhttp-opts:
       path: "/"
       host: xxx.com
+      # max-receive-buffer-per-stream: 0 # Bytes; 0 keeps the HTTP/2 library default. HTTP/2 only.
+      # Larger windows may improve high-bandwidth/high-latency downloads but increase memory use and loaded latency.
       # mode: "stream-one" # Available: "stream-one", "stream-up" or "packet-up"
       # headers:
       #   X-Forwarded-For: ""
@@ -1078,6 +1086,7 @@ proxies: # socks5
       #   h-keep-alive-period: 0
       # download-settings:
       #   ## xhttp part
+      #   max-receive-buffer-per-stream: 8388608 # 8 MiB; omitted inherits above, explicit 0 restores the library default.
       #   path: "/"
       #   host: xxx.com
       #   headers:
