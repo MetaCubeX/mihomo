@@ -183,6 +183,12 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 	if len(options.Inet6RouteExcludeAddress) > 0 {
 		routeExcludeAddress = append(routeExcludeAddress, options.Inet6RouteExcludeAddress...)
 	}
+	// Keep static TUN exclusions for dialer lookup; auto-redirect sets only hold rule providers.
+	tunRouteExcludeSet, err := buildTunRouteExcludeSet(options.AutoRoute && options.AutoDetectInterface, routeExcludeAddress)
+	if err != nil {
+		err = E.Cause(err, "build route exclude address set")
+		return
+	}
 	inet4RouteExcludeAddress := common.Filter(routeExcludeAddress, func(it netip.Prefix) bool {
 		return it.Addr().Is4()
 	})
@@ -382,6 +388,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			l.cDialerInterfaceFinder = &cDialerInterfaceFinder{
 				tunName:                 tunName,
 				defaultInterfaceMonitor: defaultInterfaceMonitor,
+				tunRouteExcludeSet:      tunRouteExcludeSet,
 			}
 			if !dialer.DefaultInterfaceFinder.CompareAndSwap(nil, l.cDialerInterfaceFinder) {
 				err = E.New("not allowed two tun listener using auto-detect-interface")
@@ -614,6 +621,7 @@ func (l *Listener) OnReload() {
 type cDialerInterfaceFinder struct {
 	tunName                 string
 	defaultInterfaceMonitor tun.DefaultInterfaceMonitor
+	tunRouteExcludeSet      *netipx.IPSet
 }
 
 func (d *cDialerInterfaceFinder) DefaultInterfaceName(destination netip.Addr) string {
@@ -627,6 +635,14 @@ func (d *cDialerInterfaceFinder) DefaultInterfaceName(destination netip.Addr) st
 }
 
 func (d *cDialerInterfaceFinder) FindInterfaceName(destination netip.Addr) string {
+	destination = destination.Unmap()
+	// Let the system route destinations excluded from the TUN,
+	// including routes through secondary VPN interfaces.
+	if d.isRouteExcluded(destination) {
+		log.Debugln("[TUN] Skip auto interface binding for route-excluded destination %s", destination)
+		return ""
+	}
+
 	for _, dest := range []netip.Addr{destination, netip.IPv4Unspecified(), netip.IPv6Unspecified()} {
 		autoDetectInterfaceName := d.DefaultInterfaceName(dest)
 		if autoDetectInterfaceName == d.tunName {
@@ -640,6 +656,21 @@ func (d *cDialerInterfaceFinder) FindInterfaceName(destination netip.Addr) strin
 	}
 	log.Warnln("[TUN] Auto detect interface for %s failed, return '<invalid>' to avoid lookback", destination)
 	return "<invalid>"
+}
+
+func (d *cDialerInterfaceFinder) isRouteExcluded(destination netip.Addr) bool {
+	return d.tunRouteExcludeSet != nil && d.tunRouteExcludeSet.Contains(destination)
+}
+
+func buildTunRouteExcludeSet(enabled bool, prefixes []netip.Prefix) (*netipx.IPSet, error) {
+	if !enabled || len(prefixes) == 0 {
+		return nil, nil
+	}
+	var builder netipx.IPSetBuilder
+	for _, prefix := range prefixes {
+		builder.AddPrefix(prefix)
+	}
+	return builder.IPSet()
 }
 
 func uidToRange[T constraints.Integer](uidList []T) []ranges.Range[T] {
