@@ -44,6 +44,7 @@ type Conn struct {
 	readFilterUUID             bool
 	readLastCommand            byte
 	writeFilterApplicationData bool
+	writeRecords               tlsRecordBoundary
 	writeDirect                bool
 	writeOnceUserUUID          []byte
 }
@@ -201,20 +202,27 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 		}
 
 		vc.FilterTLS(buffer.Bytes())
+		allowDirect := vc.isTLS && vc.enableXTLS
 		buffers := vc.ReshapeBuffer(buffer)
 		applyPadding := true
 		for i, buffer := range buffers {
 			command := commandPaddingContinue
+			var directTail *buf.Buffer
 			if applyPadding {
-				if vc.isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) {
-					command = commandPaddingEnd
-					if vc.enableXTLS {
-						command = commandPaddingDirect
-						vc.writeDirect = true
-					}
+				cutAt := vc.writeRecords.consume(buffer.Bytes(), &allowDirect)
+				switch {
+				case cutAt > 0:
+					command = commandPaddingDirect
+					vc.writeDirect = true
 					vc.writeFilterApplicationData = false
 					applyPadding = false
-				} else if !vc.isTLS12orAbove && vc.packetsToFilter <= 1 {
+					if cutAt < buffer.Len() {
+						directTail = buffer
+						buffer = takeBufferPrefix(buffer, cutAt, N.NewReadWaitOptions(nil, vc))
+					}
+				case vc.isTLS && vc.enableXTLS && vc.writeRecords.invalid,
+					vc.isTLS && !vc.enableXTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)),
+					!vc.isTLS12orAbove && vc.packetsToFilter <= 1:
 					command = commandPaddingEnd
 					vc.writeFilterApplicationData = false
 					applyPadding = false
@@ -231,6 +239,13 @@ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
 				vc.ExtendedWriter = N.NewExtendedWriter(vc.netConn)
 				log.Debugln("XTLS Vision direct write start")
 				//time.Sleep(5 * time.Millisecond)
+				if directTail != nil {
+					err = vc.ExtendedWriter.WriteBuffer(directTail)
+					if err != nil {
+						buf.ReleaseMulti(buffers[i+1:])
+						return
+					}
+				}
 			}
 		}
 		return err
