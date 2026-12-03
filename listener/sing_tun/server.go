@@ -184,7 +184,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		routeExcludeAddress = append(routeExcludeAddress, options.Inet6RouteExcludeAddress...)
 	}
 	// Keep static TUN exclusions for dialer lookup; auto-redirect sets only hold rule providers.
-	tunRouteExcludeSet, err := buildTunRouteExcludeSet(options.AutoRoute && options.AutoDetectInterface, routeExcludeAddress)
+	routeExcludeSet, err := buildRouteExcludeSet(options.AutoRoute && options.AutoDetectInterface, routeExcludeAddress)
 	if err != nil {
 		err = E.Cause(err, "build route exclude address set")
 		return
@@ -389,7 +389,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			l.cDialerInterfaceFinder = &cDialerInterfaceFinder{
 				tunName:                 tunName,
 				defaultInterfaceMonitor: defaultInterfaceMonitor,
-				tunRouteExcludeSet:      tunRouteExcludeSet,
+				routeExcludeSet:         routeExcludeSet,
 			}
 			if !dialer.DefaultInterfaceFinder.CompareAndSwap(nil, l.cDialerInterfaceFinder) {
 				err = E.New("not allowed two tun listener using auto-detect-interface")
@@ -622,7 +622,7 @@ func (l *Listener) OnReload() {
 type cDialerInterfaceFinder struct {
 	tunName                 string
 	defaultInterfaceMonitor tun.DefaultInterfaceMonitor
-	tunRouteExcludeSet      *netipx.IPSet
+	routeExcludeSet         *netipx.IPSet
 }
 
 func (d *cDialerInterfaceFinder) DefaultInterfaceName(destination netip.Addr) string {
@@ -636,9 +636,10 @@ func (d *cDialerInterfaceFinder) DefaultInterfaceName(destination netip.Addr) st
 }
 
 func (d *cDialerInterfaceFinder) FindInterfaceName(destination netip.Addr) string {
-	destination = destination.Unmap()
 	// Let the system route destinations excluded from the TUN,
 	// including routes through secondary VPN interfaces.
+	// Corner case: route exclusions must not contain Mihomo's TUN or fake-IP ranges
+	// (e.g., 198.18.0.0/16); otherwise traffic can bypass the rules.
 	if d.isRouteExcluded(destination) {
 		log.Debugln("[TUN] Skip auto interface binding for route-excluded destination %s", destination)
 		return ""
@@ -660,10 +661,10 @@ func (d *cDialerInterfaceFinder) FindInterfaceName(destination netip.Addr) strin
 }
 
 func (d *cDialerInterfaceFinder) isRouteExcluded(destination netip.Addr) bool {
-	return d.tunRouteExcludeSet != nil && d.tunRouteExcludeSet.Contains(destination)
+	return d.routeExcludeSet != nil && d.routeExcludeSet.Contains(destination)
 }
 
-func buildTunRouteExcludeSet(enabled bool, prefixes []netip.Prefix) (*netipx.IPSet, error) {
+func buildRouteExcludeSet(enabled bool, prefixes []netip.Prefix) (*netipx.IPSet, error) {
 	if !enabled || len(prefixes) == 0 {
 		return nil, nil
 	}
