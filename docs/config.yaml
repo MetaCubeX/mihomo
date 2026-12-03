@@ -339,10 +339,12 @@ dns:
   # proxy-server-nameserver-policy: # 格式同nameserver-policy，仅用于节点域名解析，当且仅当proxy-server-nameserver不为空时生效
   #   'www.yournode.com': '114.114.114.114'
 
-  # 专用于direct出口域名解析的 DNS 服务器，非必要配置项，如果不填则遵循nameserver-policy、nameserver和fallback的配置
+  # 最终 DIRECT 目的域名现在使用独立系统 DNS，不受以下旧配置或 nameserver-policy 覆盖。
+  # 规则匹配、代理节点和内部 DNS 连接仍保留原有解析。行为变化及平台限制见 docs/direct-system-dns.md。
+  # 以下旧配置仍可解析，但不再控制最终 DIRECT 目的域名；启动时会明确提示。
   # direct-nameserver:
   #   - system://
-  # direct-nameserver-follow-policy: false # 是否遵循nameserver-policy，默认为不遵守，仅当direct-nameserver不为空时生效
+  # direct-nameserver-follow-policy: false
 
   # 配置 fallback 使用条件
   # fallback-filter:
