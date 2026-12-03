@@ -102,7 +102,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	updateSniffer(cfg.Sniffer)
 	updateHosts(cfg.Hosts)
 	updateGeneral(cfg.General, true)
-	updateDNS(cfg.DNS, cfg.General.IPv6)
+	updateDNS(cfg.DNS, cfg.General.IPv6, cfg.General.Tun.Device)
 	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
 	updateListeners(cfg.General, cfg.Listeners, force)
 	updateTun(cfg.General) // tun should not care "force"
@@ -235,7 +235,12 @@ func updateNTP(c *config.NTP) {
 	}
 }
 
-func updateDNS(c *config.DNS, generalIPv6 bool) {
+func updateDNS(c *config.DNS, generalIPv6 bool, tunDevice string) {
+	resolver.DirectSystemResolver = dns.NewDirectSystemResolver(generalIPv6, tunDevice)
+	log.Infoln("[DIRECT-DNS] DIRECT destinations use isolated system DNS; rule matching and proxy DNS remain unchanged")
+	if len(c.DirectNameServer) > 0 || c.DirectFollowPolicy {
+		log.Warnln("[DIRECT-DNS] direct-nameserver and direct-nameserver-follow-policy are overridden for DIRECT; nameserver-policy applies only to the original rule/proxy resolution path")
+	}
 	if !c.Enable {
 		resolver.DefaultResolver = nil
 		resolver.DefaultHostMapper = nil

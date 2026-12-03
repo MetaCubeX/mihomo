@@ -3,6 +3,8 @@ package outbound
 import (
 	"context"
 	"fmt"
+	"net"
+	"strconv"
 
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/loopback"
@@ -26,8 +28,16 @@ func (d *Direct) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn,
 		return nil, err
 	}
 	opts := d.DialOptions()
-	opts = append(opts, dialer.WithResolver(resolver.DirectHostResolver))
-	c, err := dialer.DialContext(ctx, "tcp", metadata.RemoteAddress(), opts...)
+	address := metadata.RemoteAddress()
+	if host := d.resolveHost(metadata); host != "" {
+		r, err := d.hostResolver(metadata)
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, dialer.WithResolver(r))
+		address = net.JoinHostPort(host, strconv.Itoa(int(metadata.DstPort)))
+	}
+	c, err := dialer.DialContext(ctx, "tcp", address, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -50,14 +60,46 @@ func (d *Direct) ListenPacketContext(ctx context.Context, metadata *C.Metadata) 
 }
 
 func (d *Direct) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
-	if (!metadata.Resolved() || resolver.DirectHostResolver != resolver.DefaultResolver) && metadata.Host != "" {
-		ip, err := resolveIPWithResolver(ctx, metadata.Host, d.prefer, resolver.DirectHostResolver)
+	host := d.resolveHost(metadata)
+	if host == "" {
+		return nil
+	}
+	r, err := d.hostResolver(metadata)
+	if err != nil {
+		return err
+	}
+	if host != "" && (d.useSystemDNS(metadata) || !metadata.Resolved() || r != resolver.DefaultResolver) {
+		ip, err := resolveIPWithResolver(ctx, host, d.prefer, r)
 		if err != nil {
 			return fmt.Errorf("can't resolve ip: %w", err)
 		}
 		metadata.DstIP = ip
 	}
 	return nil
+}
+
+func (d *Direct) useSystemDNS(metadata *C.Metadata) bool {
+	return d.Type() == C.Direct && !metadata.DNSUseConfigured
+}
+
+func (d *Direct) hostResolver(metadata *C.Metadata) (resolver.Resolver, error) {
+	if !d.useSystemDNS(metadata) {
+		return resolver.DirectHostResolver, nil
+	}
+	if resolver.DirectSystemResolver == nil {
+		return nil, fmt.Errorf("DIRECT system DNS is not initialized")
+	}
+	return resolver.DirectSystemResolver, nil
+}
+
+func (d *Direct) resolveHost(metadata *C.Metadata) string {
+	if metadata.Host != "" {
+		return metadata.Host
+	}
+	if d.useSystemDNS(metadata) {
+		return metadata.DirectDNSHost
+	}
+	return ""
 }
 
 func (d *Direct) IsL3Protocol(metadata *C.Metadata) bool {

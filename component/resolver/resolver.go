@@ -24,6 +24,10 @@ var (
 	// DirectHostResolver resolve ip for direct outbound host, only nil when DefaultResolver is nil
 	DirectHostResolver Resolver
 
+	// DirectSystemResolver is isolated from configured DNS and is used only by
+	// actual DIRECT adapters, after rule/group selection.
+	DirectSystemResolver Resolver
+
 	// SystemResolver always using system dns, and was init in dns module
 	SystemResolver Resolver
 
@@ -231,6 +235,9 @@ func ResolveECH(ctx context.Context, host string) ([]byte, error) {
 }
 
 func ClearCache() {
+	if DirectSystemResolver != nil {
+		go DirectSystemResolver.ClearCache()
+	}
 	if DefaultResolver != nil {
 		go DefaultResolver.ClearCache()
 	}
@@ -238,6 +245,9 @@ func ClearCache() {
 }
 
 func ResetConnection() {
+	if DirectSystemResolver != nil {
+		go DirectSystemResolver.ResetConnection()
+	}
 	if DefaultResolver != nil {
 		go DefaultResolver.ResetConnection()
 	}
