@@ -1706,6 +1706,40 @@ proxies: # socks5
       # multiplex: "off" # 兼容旧配置；设置时优先于顶层 multiplex
     enable-pure-downlink: false # 可选：false=带宽优化下行；true=纯 Sudoku 下行
 
+  # nakis
+  - name: nakis
+    type: nakis
+    server: 1.2.3.4
+    port: 8443
+    uuid: "<32 hex chars, the same on both ends>"
+    # tls: true # 默认 true；false 为明文（不要用在公网）
+    # sni: example.com # 留空时使用 server；tls 下必须能通过 sni 或 tls-pins 校验服务端
+    # tls-pins:
+    #   - "sha256 of the server certificate SPKI, 64 hex chars"
+    # skip-cert-verify: false
+    # alpn: [h2, http/1.1]
+    # certificate: ./client.crt # mTLS, optional
+    # private-key: ./client.key
+    # ech-opts:
+    #   enable: true
+    #   config: "<ECHConfigList base64>"
+    udp: true
+    # alt-servers: ["backup.example.com:8443"]
+    # race-count: 3
+    # pool-lo: 2
+    # pool-hi: 32
+    # pool-max-age: 45 # seconds
+    # pool-max-uses: 8 # 0 = unlimited
+    # dial-timeout: 8 # seconds
+    # handshake-timeout: 10 # seconds
+    # send-pack: 20480
+    # send-tail: 512
+    # send-quiet: 4
+    # shape-up: "100-300,400-1200" # overrides the automatic upstream shaping plan
+    # shape-wait: 20 # milliseconds
+    # half-close-timeout: 120 # seconds
+    # udp-jitter: 8 # milliseconds, 0 disables
+
   # anytls
   - name: anytls
     type: anytls
@@ -2594,6 +2628,30 @@ listeners:
     ### 注意，anytls listener, 如果 "allow-insecure" 不为 true, 至少需要填写 “certificate和private-key” 或 “shadow-tls” 或 “res-tls” 或 “jls-config” 的其中一项 ###
     # allow-insecure: false # 是否允许不开启tls加密（注意：仅用于有 nginx, caddy 前置的情况）
     # padding-scheme: "" # https://github.com/anytls/anytls-go/blob/main/docs/protocol.md#cmdupdatepaddingscheme
+
+  - name: nakis-in-1
+    type: nakis
+    port: 8443
+    listen: 0.0.0.0
+    # routing-mark: 0 # 为监听socket设置routing-mark（仅支持linux）
+    uuid: "<32 hex chars, the same on the client>"
+    # tls: true # 默认 true；false 为明文
+    certificate: ./server.crt # 证书 PEM 格式，或者 证书的路径
+    private-key: ./server.key
+    # ech-key: | # 可由 mihomo generate ech-keypair <明文域名> 生成
+    #   -----BEGIN ECH KEYS-----
+    #   ...
+    udp: true
+    # handshake-timeout: 10 # seconds
+    # idle-timeout: 120 # seconds between two sessions on one tunnel
+    # shutdown-timeout: 20 # seconds
+    # half-close-timeout: 120 # seconds
+    # max-conns: 4096
+    # send-pack: 32768
+    # send-tail: 512
+    # send-quiet: 4
+    # udp-jitter: 8 # milliseconds
+    # udp-idle-timeout: 300 # seconds
 
   - name: mieru-in-1
     type: mieru
