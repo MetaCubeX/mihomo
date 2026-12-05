@@ -55,6 +55,8 @@ type configSchema struct {
 	IPv6              *bool                    `json:"ipv6"`
 	Sniffing          *bool                    `json:"sniffing"`
 	TcpConcurrent     *bool                    `json:"tcp-concurrent"`
+	TcpReceiveBuffer  *int                     `json:"tcp-receive-buffer"`
+	TcpSendBuffer     *int                     `json:"tcp-send-buffer"`
 	FindProcessMode   *process.FindProcessMode `json:"find-process-mode"`
 	InterfaceName     *string                  `json:"interface-name"`
 }
@@ -365,6 +367,14 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 
 	if general.TcpConcurrent != nil {
 		dialer.SetTcpConcurrent(*general.TcpConcurrent)
+	}
+
+	if general.TcpReceiveBuffer != nil {
+		dialer.SetTcpReceiveBuffer(*general.TcpReceiveBuffer)
+	}
+
+	if general.TcpSendBuffer != nil {
+		dialer.SetTcpSendBuffer(*general.TcpSendBuffer)
 	}
 
 	if general.InterfaceName != nil {
