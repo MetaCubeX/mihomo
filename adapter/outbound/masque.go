@@ -31,6 +31,13 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
+type masqueL4Client interface {
+	dialer.NetDialer
+	Close() error
+}
+
+var _ masqueL4Client = (*masque.L4Client)(nil)
+
 type Masque struct {
 	*Base
 	tlsConfig   *tls.Config
@@ -39,7 +46,7 @@ type Masque struct {
 	resolver    resolver.Resolver
 	uri         string
 	h2Transport *http.Transport
-	l4Client    *masque.L4Client
+	l4Client    masqueL4Client
 
 	runCtx    context.Context
 	runCancel context.CancelFunc
@@ -438,9 +445,27 @@ func (w *Masque) Close() error {
 	return nil
 }
 
+func (w *Masque) shouldResolve(metadata *C.Metadata) bool {
+	if !metadata.Resolved() || w.resolver != nil {
+		return true
+	}
+	if metadata.Host == "" {
+		return false
+	}
+	ip := metadata.DstIP.Unmap()
+	switch w.prefer {
+	case C.IPv4Only, C.IPv4Prefer:
+		return !ip.Is4()
+	case C.IPv6Only, C.IPv6Prefer:
+		return !ip.Is6()
+	default:
+		return false
+	}
+}
+
 func (w *Masque) dialContextL4(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
 	var conn net.Conn
-	if !metadata.Resolved() || w.resolver != nil {
+	if w.shouldResolve(metadata) {
 		r := resolver.DefaultResolver
 		if w.resolver != nil {
 			r = w.resolver
@@ -469,7 +494,7 @@ func (w *Masque) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Con
 	if err = w.run(ctx); err != nil {
 		return nil, err
 	}
-	if !metadata.Resolved() || w.resolver != nil {
+	if w.shouldResolve(metadata) {
 		r := resolver.DefaultResolver
 		if w.resolver != nil {
 			r = w.resolver
@@ -513,7 +538,7 @@ func (w *Masque) ListenPacketContext(ctx context.Context, metadata *C.Metadata) 
 }
 
 func (w *Masque) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
-	if (!metadata.Resolved() || w.resolver != nil) && metadata.Host != "" {
+	if w.shouldResolve(metadata) && metadata.Host != "" {
 		r := resolver.DefaultResolver
 		if w.resolver != nil {
 			r = w.resolver
