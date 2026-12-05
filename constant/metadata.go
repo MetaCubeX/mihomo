@@ -215,6 +215,10 @@ type Metadata struct {
 
 	RawSrcAddr net.Addr `json:"-"`
 	RawDstAddr net.Addr `json:"-"`
+	// Preserve mapped domains for DIRECT without changing proxy wire metadata.
+	DirectDNSHost string `json:"-"`
+	// DNS/proxy transport connections retain their configured bootstrap resolver.
+	DNSUseConfigured bool `json:"-"`
 	// Only domain rule
 	SniffHost string `json:"sniffHost"`
 }
@@ -280,6 +284,9 @@ func (m *Metadata) RuleHost() string {
 func (m *Metadata) Pure() *Metadata {
 	if (m.DNSMode == DNSMapping || m.DNSMode == DNSHosts) && m.DstIP.IsValid() {
 		copyM := *m
+		if m.DNSMode == DNSMapping && m.Host != "" {
+			copyM.DirectDNSHost = m.Host
+		}
 		copyM.Host = ""
 		return &copyM
 	}
