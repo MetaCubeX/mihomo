@@ -41,6 +41,30 @@ func TestConvertsV2Ray_normal(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestConvertsV2Ray_hysteria2AuthUserinfo(t *testing.T) {
+	tests := []struct {
+		name string
+		uri  string
+		auth string
+	}{
+		{"escaped password", "hysteria2://test%20%2B%2F%3A%40%23%3F%25@192.0.2.1:443/#hy2", "test +/:@#?%"},
+		{"userpass", "hy2://user:pass%20word%2B@192.0.2.1:443/#hy2", "user:pass word+"},
+		{"literal percent escape", "hy2://test%252F@192.0.2.1:443/#hy2", "test%2F"},
+		{"literal plus", "hy2://test+value@192.0.2.1:443/#hy2", "test+value"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			proxies, err := ConvertsV2Ray([]byte(tc.uri))
+			if !assert.NoError(t, err) || !assert.Len(t, proxies, 1) {
+				return
+			}
+			assert.Equal(t, tc.auth, proxies[0]["password"])
+			_, err = adapter.ParseProxy(proxies[0])
+			assert.NoError(t, err)
+		})
+	}
+}
+
 func TestConvertsV2Ray_hysteria2PortHopping(t *testing.T) {
 	uri := "hysteria2://letmein@example.com:443,5000-6000/?sni=example.com#hop"
 	proxies, err := ConvertsV2Ray([]byte(uri))
