@@ -20,7 +20,7 @@ class Character(BaseModel):
         - max_level (`int`): The maximum character level according to the current ascension phase.
         - ascension (`int`): Ascension phase.
         - eidolon (`int`): The character's eidolon rank.
-        - eidolon_icons (list[`str`]): The list of character's eiodolon icons.
+        - eidolon_icons (list[`str`]): The list of character's eidolon icons.
     - Image
         - icon (`str`): The character avatar image
         - preview (`str`): The character's preview image.
@@ -54,7 +54,7 @@ class Character(BaseModel):
     eidolon: int = Field(..., alias="rank")
     """Character's eidolon rank"""
     eidolon_icons: list[str] = Field([], alias="rank_icons")
-    """The list of character's eiodolon icons"""
+    """The list of character's eidolon icons"""
 
     icon: str
     """Character avatar image"""
