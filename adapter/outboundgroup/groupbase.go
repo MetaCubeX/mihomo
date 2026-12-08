@@ -286,7 +286,9 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 			gb.failedTime = time.Now()
 		} else {
 			if time.Since(gb.failedTime) > time.Duration(gb.testTimeout)*time.Millisecond {
-				gb.failedTimes = 0
+				log.Debugln("ProxyGroup: %s first failed", gb.Name())
+				gb.failedTimes = 1
+				gb.failedTime = time.Now()
 				return
 			}
 
