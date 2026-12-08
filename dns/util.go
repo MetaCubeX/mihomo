@@ -26,21 +26,33 @@ const (
 const serverFailureCacheTTL uint32 = 5
 
 func minimalTTL(records []D.RR) uint32 {
-	rr := lo.MinBy(records, func(r1 D.RR, r2 D.RR) bool {
-		return r1.Header().Ttl < r2.Header().Ttl
-	})
-	if rr == nil {
-		return 0
+	var minTTL uint32
+	found := false
+	for _, rr := range records {
+		if rr.Header().Rrtype == D.TypeOPT { // TTL section in OPT is the extended RCODE and flags (RFC 6891), not real TTL value
+			continue
+		}
+		if !found || rr.Header().Ttl < minTTL {
+			minTTL = rr.Header().Ttl
+			found = true
+		}
 	}
-	return rr.Header().Ttl
+	return minTTL
 }
 
 func updateTTL(records []D.RR, ttl uint32) {
 	if len(records) == 0 {
 		return
 	}
-	delta := minimalTTL(records) - ttl
+	minTTL := minimalTTL(records)
+	if minTTL <= ttl {
+		return
+	}
+	delta := minTTL - ttl
 	for i := range records {
+		if records[i].Header().Rrtype == D.TypeOPT {
+			continue
+		}
 		records[i].Header().Ttl = lo.Clamp(records[i].Header().Ttl-delta, 1, records[i].Header().Ttl)
 	}
 }
