@@ -187,16 +187,29 @@ func (l *Listener) HandleConn(rawConn net.Conn, tunnel C.Tunnel, additions ...in
 	} else {
 		stream = snell.ServerStreamConn(conn, []byte(l.config.Psk), l.config.Version)
 	}
+	// The tunnel stops its unfinished sniffing peek with SetReadDeadline, the
+	// Snell record layer is stateful (the AEAD nonce is advanced as soon as the
+	// record header is decrypted), so a deadline that interrupts io.ReadFull
+	// while the record body is still in flight desynchronizes the whole stream.
+	// Read through N.NewDeadlineConn to keep the underlying read running.
+	reader := newStreamReader(stream)
 	for {
-		reuse, err := l.handleRequest(stream, tunnel, additions...)
+		reuse, err := l.handleRequest(reader, stream, tunnel, additions...)
 		if err != nil || !reuse {
 			return
 		}
 	}
 }
 
-func (l *Listener) handleRequest(stream *snell.Snell, tunnel C.Tunnel, additions ...inbound.Addition) (bool, error) {
-	br := bufio.NewReader(stream)
+// newStreamReader lets the read deadline abort only the waiting caller: the read
+// itself keeps running in the background, so a partially read Snell record is
+// never dropped.
+func newStreamReader(stream *snell.Snell) net.Conn {
+	return N.NewDeadlineConn(stream)
+}
+
+func (l *Listener) handleRequest(reader net.Conn, stream *snell.Snell, tunnel C.Tunnel, additions ...inbound.Addition) (bool, error) {
+	br := bufio.NewReader(reader)
 	version, err := br.ReadByte()
 	if err != nil {
 		return false, err
@@ -221,7 +234,7 @@ func (l *Listener) handleRequest(stream *snell.Snell, tunnel C.Tunnel, additions
 
 	switch command {
 	case snell.CommandConnect, snell.CommandConnectV2:
-		return l.handleTCP(stream, br, command == snell.CommandConnectV2, clientID, tunnel, additions...)
+		return l.handleTCP(reader, stream, br, command == snell.CommandConnectV2, clientID, tunnel, additions...)
 	case snell.CommandUDP:
 		if !l.config.UDP {
 			return false, errors.New("snell UDP is disabled")
@@ -247,7 +260,7 @@ func readClientID(r *bufio.Reader) (string, error) {
 	return string(id), nil
 }
 
-func (l *Listener) handleTCP(stream *snell.Snell, br *bufio.Reader, reuse bool, clientID string, tunnel C.Tunnel, additions ...inbound.Addition) (bool, error) {
+func (l *Listener) handleTCP(reader net.Conn, stream *snell.Snell, br *bufio.Reader, reuse bool, clientID string, tunnel C.Tunnel, additions ...inbound.Addition) (bool, error) {
 	hostLen, err := br.ReadByte()
 	if err != nil {
 		return false, err
@@ -267,7 +280,7 @@ func (l *Listener) handleTCP(stream *snell.Snell, br *bufio.Reader, reuse bool, 
 
 	metadata := l.metadata(C.TCP, string(hostBytes), binary.BigEndian.Uint16(portBytes[:]), stream, clientID, additions...)
 	conn := &tcpRequestConn{
-		Conn:   stream,
+		Conn:   reader,
 		reader: br,
 		reuse:  reuse,
 	}
