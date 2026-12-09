@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"syscall"
 	"testing"
@@ -27,7 +28,7 @@ func TestRoundTrip(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := listenALPNTestTCP()
 	require.NoError(t, err)
 	cfg := testConfig()
 	server, err := Listen(ctx, ln, cfg)
@@ -431,7 +432,7 @@ func dialALPNTestLoopback(ctx context.Context, addr string) (net.Conn, error) {
 
 func startALPNTestHTTPServer(t *testing.T, nextProtos ...string) (string, <-chan string) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := listenALPNTestTCP()
 	require.NoError(t, err)
 	if len(nextProtos) == 0 {
 		nextProtos = []string{http2NextProtoTLS, "http/1.1"}
@@ -473,6 +474,26 @@ func startALPNTestHTTPServer(t *testing.T, nextProtos ...string) (string, <-chan
 		}
 	})
 	return ln.Addr().String(), seenProto
+}
+
+func listenALPNTestTCP() (net.Listener, error) {
+	if runtime.GOOS != "windows" {
+		return net.Listen("tcp", "127.0.0.1:0")
+	}
+
+	// Windows outbound connections use ports starting at 49152 by default.
+	// Keep test listeners below that range so a loopback dial cannot select
+	// the listener's own port as its local ephemeral port.
+	for port := 30000; port < 40000; port++ {
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err == nil {
+			return ln, nil
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			return nil, err
+		}
+	}
+	return nil, errors.New("no available Windows ALPN test listener port")
 }
 
 func alpnTestClientProtocols(protocol string) []string {

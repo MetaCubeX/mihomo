@@ -66,9 +66,9 @@ jobs:
 
       - name: Test
         run: |
-          # Reduce local TCP port contention between Windows test packages.
+          # Avoid loopback socket contention across Windows tests.
           if [ "$RUNNER_OS" = "Windows" ]; then
-            go test -p 1 -parallel 2 ./... -v -count=1
+            go test -p 1 -parallel 1 ./... -v -count=1
           else
             go test ./... -v -count=1
           fi
@@ -76,7 +76,7 @@ jobs:
       - name: Test with tag with_gvisor
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
-            go test -p 1 -parallel 2 ./... -v -count=1 -tags "with_gvisor"
+            go test -p 1 -parallel 1 ./... -v -count=1 -tags "with_gvisor"
           else
             go test ./... -v -count=1 -tags "with_gvisor"
           fi
