@@ -3,10 +3,12 @@ package mekya
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -44,8 +46,7 @@ func TestRoundTrip(t *testing.T) {
 	}()
 
 	client, err := NewClient(ctx, func(ctx context.Context) (net.Conn, error) {
-		var d net.Dialer
-		return d.DialContext(ctx, "tcp", server.Addr().String())
+		return dialALPNTestLoopback(ctx, server.Addr().String())
 	}, cfg)
 	require.NoError(t, err)
 	defer client.Close()
@@ -373,7 +374,7 @@ func requireNoALPNRequest(t *testing.T, seenProto <-chan string) {
 }
 
 func newTLSALPNTestConn(ctx context.Context, addr string, protocols []string, negotiated string) (net.Conn, error) {
-	rawConn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	rawConn, err := dialALPNTestLoopback(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -393,7 +394,7 @@ func newTLSALPNTestConn(ctx context.Context, addr string, protocols []string, ne
 }
 
 func newUTLSALPNTestConn(ctx context.Context, addr string, protocols []string, negotiated string) (net.Conn, error) {
-	rawConn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	rawConn, err := dialALPNTestLoopback(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -410,6 +411,22 @@ func newUTLSALPNTestConn(ctx context.Context, addr string, protocols []string, n
 		return nil, fmt.Errorf("negotiated ALPN %q, want %q", got, negotiated)
 	}
 	return conn, nil
+}
+
+func dialALPNTestLoopback(ctx context.Context, addr string) (net.Conn, error) {
+	const maxAttempts = 8
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		if err == nil {
+			return conn, nil
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			return nil, err
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("dial ALPN test loopback after %d attempts: %w", maxAttempts, lastErr)
 }
 
 func startALPNTestHTTPServer(t *testing.T, nextProtos ...string) (string, <-chan string) {
