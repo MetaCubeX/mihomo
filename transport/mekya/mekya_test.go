@@ -484,16 +484,15 @@ func listenALPNTestTCP() (net.Listener, error) {
 	// Windows outbound connections use ports starting at 49152 by default.
 	// Keep test listeners below that range so a loopback dial cannot select
 	// the listener's own port as its local ephemeral port.
+	var lastErr error
 	for port := 30000; port < 40000; port++ {
 		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		if err == nil {
 			return ln, nil
 		}
-		if !errors.Is(err, syscall.EADDRINUSE) {
-			return nil, err
-		}
+		lastErr = err
 	}
-	return nil, errors.New("no available Windows ALPN test listener port")
+	return nil, fmt.Errorf("no available Windows ALPN test listener port in 30000-39999: %w", lastErr)
 }
 
 func alpnTestClientProtocols(protocol string) []string {
