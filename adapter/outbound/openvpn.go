@@ -454,47 +454,104 @@ func (o *OpenVPN) startPacketLoops() {
 	if o.config.PingInterval > 0 {
 		go func() {
 			defer stop()
-			ticker := time.NewTicker(o.config.PingInterval)
-			defer ticker.Stop()
-			for runCtx.Err() == nil {
-				select {
-				case <-ticker.C:
-					if sinceSend := client.SinceSend(); sinceSend >= o.config.PingInterval {
-						if err := client.WritePing(runCtx); err != nil {
-							if !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed) {
-								log.Warnln("[OpenVPN](%s) error writing ping packet: %v", o.name, err)
-							}
-							return
-						}
-						log.Debugln("[OpenVPN](%s) sent ping packet after %s idle", o.name, sinceSend.Round(time.Second))
+			runOpenVPNPingLoop(runCtx, o.config.PingInterval, client.SinceSend, func(ctx context.Context, sinceSend time.Duration) error {
+				if err := client.WritePing(ctx); err != nil {
+					if !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed) {
+						log.Warnln("[OpenVPN](%s) error writing ping packet: %v", o.name, err)
 					}
-				case <-runCtx.Done():
-					return
+					return err
 				}
-			}
+				log.Debugln("[OpenVPN](%s) sent ping packet after %s idle", o.name, sinceSend.Round(time.Second))
+				return nil
+			})
 		}()
 	}
 
 	if o.config.PingRestart > 0 {
 		go func() {
 			defer stop()
-			ticker := time.NewTicker(o.config.PingRestart)
-			defer ticker.Stop()
-			for runCtx.Err() == nil {
-				select {
-				case <-ticker.C:
-					if sinceReceive := client.SinceReceive(); sinceReceive >= o.config.PingRestart {
-						log.Warnln(
-							"[OpenVPN](%s) ping-restart timeout: no packet received for %s",
-							o.name,
-							sinceReceive.Round(time.Second),
-						)
-						return
-					}
-				case <-runCtx.Done():
-					return
-				}
-			}
+			runOpenVPNPingRestartLoop(runCtx, o.config.PingRestart, client.SinceReceive, func(sinceReceive time.Duration) {
+				log.Warnln(
+					"[OpenVPN](%s) ping-restart timeout: no packet received for %s",
+					o.name,
+					sinceReceive.Round(time.Second),
+				)
+			})
 		}()
+	}
+}
+
+func openVPNTimerRemaining(interval, elapsed time.Duration) time.Duration {
+	if elapsed < 0 {
+		return interval
+	}
+	remaining := interval - elapsed
+	if remaining <= 0 {
+		return 0
+	}
+	return remaining
+}
+
+func runOpenVPNPingLoop(
+	ctx context.Context,
+	interval time.Duration,
+	sinceSend func() time.Duration,
+	sendPing func(ctx context.Context, elapsed time.Duration) error,
+) {
+	wait := openVPNTimerRemaining(interval, sinceSend())
+	if wait == 0 {
+		if sendPing(ctx, sinceSend()) != nil {
+			return
+		}
+		wait = interval
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		select {
+		case <-timer.C:
+			elapsed := sinceSend()
+			if remaining := openVPNTimerRemaining(interval, elapsed); remaining > 0 {
+				timer.Reset(remaining)
+				continue
+			}
+			if sendPing(ctx, elapsed) != nil {
+				return
+			}
+			// Always wait one full interval after attempting a ping, even if a
+			// dropped UDP datagram did not advance lastSendNano.
+			timer.Reset(interval)
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func runOpenVPNPingRestartLoop(
+	ctx context.Context,
+	interval time.Duration,
+	sinceReceive func() time.Duration,
+	onTimeout func(elapsed time.Duration),
+) {
+	wait := openVPNTimerRemaining(interval, sinceReceive())
+	if wait == 0 {
+		onTimeout(sinceReceive())
+		return
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		select {
+		case <-timer.C:
+			elapsed := sinceReceive()
+			remaining := openVPNTimerRemaining(interval, elapsed)
+			if remaining == 0 {
+				onTimeout(elapsed)
+				return
+			}
+			timer.Reset(remaining)
+		case <-ctx.Done():
+			return
+		}
 	}
 }
