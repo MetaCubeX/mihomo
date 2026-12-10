@@ -228,6 +228,56 @@ func BenchmarkIpCidrBuild(b *testing.B) {
 	}
 }
 
+// BenchmarkIpCidrWriteBin measures binary encoding of a merged set.
+func BenchmarkIpCidrWriteBin(b *testing.B) {
+	data, err := os.ReadFile(defaultSample)
+	if err != nil {
+		b.Fatal(err)
+	}
+	set := NewIpCidrSet()
+	for _, c := range parseCIDRs(bytes.NewReader(data)) {
+		_ = set.AddIpCidrForString(c)
+	}
+	if err := set.Merge(); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var buf bytes.Buffer
+		if err := set.WriteBin(&buf); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkIpCidrReadBin measures binary decoding.
+func BenchmarkIpCidrReadBin(b *testing.B) {
+	data, err := os.ReadFile(defaultSample)
+	if err != nil {
+		b.Fatal(err)
+	}
+	set := NewIpCidrSet()
+	for _, c := range parseCIDRs(bytes.NewReader(data)) {
+		_ = set.AddIpCidrForString(c)
+	}
+	if err := set.Merge(); err != nil {
+		b.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := set.WriteBin(&buf); err != nil {
+		b.Fatal(err)
+	}
+	encoded := buf.Bytes()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := ReadIpCidrSet(bytes.NewReader(encoded)); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // BenchmarkIpCidrIsContain measures containment queries on a merged set.
 func BenchmarkIpCidrIsContain(b *testing.B) {
 	data, err := os.ReadFile(defaultSample)
