@@ -2,11 +2,13 @@ package iface
 
 import (
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"time"
 
 	"github.com/metacubex/mihomo/common/singledo"
+	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/iface/anet"
 
 	"github.com/metacubex/bart"
@@ -33,6 +35,30 @@ type ifaceCache struct {
 }
 
 var caches = singledo.NewSingle[*ifaceCache](time.Second * 20)
+var networkChangeCallback = utils.NewCallback[struct{}]()
+
+type nopCloser struct{}
+
+func (nopCloser) Close() error { return nil }
+
+// RegisterNetworkChangeCallback registers a listener invoked when the host's
+// default network interface or interface addresses change. Close the returned
+// handle to unregister.
+func RegisterNetworkChangeCallback(fn func()) io.Closer {
+	if fn == nil {
+		return nopCloser{}
+	}
+	return networkChangeCallback.Register(func(struct{}) {
+		fn()
+	})
+}
+
+// NotifyNetworkChange broadcasts a confirmed network interface or address
+// change to all registered subscribers. Callers should flush the interface
+// cache first so subscribers observe updated host interfaces.
+func NotifyNetworkChange() {
+	networkChangeCallback.Emit(struct{}{})
+}
 
 func getCache() (*ifaceCache, error) {
 	value, err, _ := caches.Do(func() (*ifaceCache, error) {
