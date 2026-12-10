@@ -59,6 +59,12 @@ type mrsRuleStrategy interface {
 	DumpMrs(f func(key string) bool)
 }
 
+// capacityGrower is optionally implemented by strategies that can reserve
+// storage for an expected number of rules up front.
+type capacityGrower interface {
+	Grow(n int)
+}
+
 type baseProvider struct {
 	behavior P.RuleBehavior
 	strategy ruleStrategy
@@ -184,6 +190,13 @@ func rulesParse(buf []byte, strategy ruleStrategy, format P.RuleFormat) (ruleStr
 	defer pool.PutBuffer(firstLineBuffer)
 	firstLineLength := 0
 
+	// Pre-size the strategy when it supports it: the number of lines is an upper
+	// bound on the number of inserted rules (each line yields at most one), and
+	// pre-growing avoids repeated backing-array growth on large rule sets.
+	if g, ok := strategy.(capacityGrower); ok && format == P.TextRule {
+		g.Grow(bytes.Count(buf, []byte{'\n'}) + 1)
+	}
+
 	s := 0 // search start index
 	for s < len(buf) {
 		// search buffer for a new line.
@@ -268,6 +281,9 @@ func rulesParse(buf []byte, strategy ruleStrategy, format P.RuleFormat) (ruleStr
 
 func rulesParseInline(rs []string, strategy ruleStrategy) ruleStrategy {
 	strategy.Reset()
+	if g, ok := strategy.(capacityGrower); ok {
+		g.Grow(len(rs))
+	}
 	for _, r := range rs {
 		if r != "" {
 			strategy.Insert(r)

@@ -59,6 +59,19 @@ func (b *DomainSetBuilder) Insert(domain string) error {
 	return nil
 }
 
+// Grow reserves capacity for n internal keys. When the caller knows roughly how
+// many patterns will be inserted, pre-growing avoids the repeated slice
+// re-allocation (and copying) that incremental appends cause; profiling showed
+// this growth dominated Insert's allocations on large rule sets. n is a hint:
+// inserting more keys is safe and simply re-grows.
+func (b *DomainSetBuilder) Grow(n int) {
+	if n > cap(b.keys) {
+		keys := make([]string, len(b.keys), n)
+		copy(keys, b.keys)
+		b.keys = keys
+	}
+}
+
 // validAndReverseDomain validates a domain pattern and returns its internal
 // reversed keys directly. For a "+."-prefixed multi-label pattern it returns
 // two keys: the suffix-only key (as if the leading "+" were dropped) in
