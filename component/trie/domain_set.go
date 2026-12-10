@@ -135,29 +135,34 @@ func validAndReverseDomain(domain string, scratch *[]byte) (first, second string
 
 	segment := func(i int) string { return lower[bounds[i][0]:bounds[i][1]] }
 
-	// Wildcard placement validation, matching ValidAndSplitDomain exactly.
-	for i := 0; i < n; i++ {
-		part := segment(i)
-		if strings.IndexByte(part, complexWildcardByte) >= 0 {
-			switch {
-			case part != complexWildcard:
-				return "", "", false, invalidDomainError(originalDomain, fmt.Sprintf("%q wildcard must occupy the entire label %d", complexWildcard, i+1))
-			case i != 0:
-				return "", "", false, invalidDomainError(originalDomain, fmt.Sprintf("%q wildcard is only allowed in the first label", complexWildcard))
-			case n == 1:
-				return "", "", false, invalidDomainError(originalDomain, fmt.Sprintf("%q wildcard must be followed by another label", complexWildcard))
+	// Wildcard placement validation, matching ValidAndSplitDomain exactly. The
+	// vast majority of rules contain no wildcard at all, so skip the per-segment
+	// scans unless a wildcard byte actually occurs anywhere in the pattern.
+	if strings.IndexByte(lower, complexWildcardByte) >= 0 || strings.IndexByte(lower, wildcardByte) >= 0 {
+		for i := 0; i < n; i++ {
+			part := segment(i)
+			if strings.IndexByte(part, complexWildcardByte) >= 0 {
+				switch {
+				case part != complexWildcard:
+					return "", "", false, invalidDomainError(originalDomain, fmt.Sprintf("%q wildcard must occupy the entire label %d", complexWildcard, i+1))
+				case i != 0:
+					return "", "", false, invalidDomainError(originalDomain, fmt.Sprintf("%q wildcard is only allowed in the first label", complexWildcard))
+				case n == 1:
+					return "", "", false, invalidDomainError(originalDomain, fmt.Sprintf("%q wildcard must be followed by another label", complexWildcard))
+				}
 			}
-		}
-		if p := strings.IndexByte(part, wildcardByte); p >= 0 && part != wildcard {
-			return "", "", false, invalidDomainError(originalDomain, fmt.Sprintf("%q wildcard must occupy the entire label %d", wildcard, i+1))
+			if p := strings.IndexByte(part, wildcardByte); p >= 0 && part != wildcard {
+				return "", "", false, invalidDomainError(originalDomain, fmt.Sprintf("%q wildcard must occupy the entire label %d", wildcard, i+1))
+			}
 		}
 	}
 
 	// Only an explicit leading "+" inserts the pattern twice (with and without
 	// the leading segment). Capture that before the dot-wildcard rewrite below.
 	leaderIsPlus := segment(0) == complexWildcard && n > 1
+	ascii := isASCII(lower)
 	if leaderIsPlus {
-		second = string(appendReverseSegs((*scratch)[:0], lower, bounds[1:]))
+		second = string(appendReverseSegs((*scratch)[:0], lower, bounds[1:], ascii))
 		hasSecond = true
 	}
 
@@ -167,7 +172,7 @@ func validAndReverseDomain(domain string, scratch *[]byte) (first, second string
 		bounds[0][0] = -1 // sentinel: emit a literal '+' for this label
 	}
 
-	buf := appendReverseSegs((*scratch)[:0], lower, bounds)
+	buf := appendReverseSegs((*scratch)[:0], lower, bounds, ascii)
 	*scratch = buf
 	first = string(buf)
 	return first, second, hasSecond, nil
@@ -176,7 +181,8 @@ func validAndReverseDomain(domain string, scratch *[]byte) (first, second string
 // appendReverseSegs appends the reversal of the given segments joined by '.'
 // to dst, with a leading sentinel segment (start == -1) emitted as a literal
 // '+'. It returns the extended slice. Equivalent output to
-// utils.Reverse(joinDomain(parts)).
+// utils.Reverse(joinDomain(parts)). ascii reports whether lower is pure ASCII
+// and is computed once by the caller.
 //
 // Writing into a caller-owned dst (the builder's scratch buffer) avoids the
 // per-call strings.Builder allocation that profiling showed dominated Insert.
@@ -185,8 +191,7 @@ func validAndReverseDomain(domain string, scratch *[]byte) (first, second string
 // byte path is used; it avoids the per-rune decode/encode that is expensive on
 // some backends (notably wasm). Non-ASCII input keeps the rune-wise path so
 // multibyte sequences are never split.
-func appendReverseSegs(dst []byte, lower string, bounds [][2]int) []byte {
-	ascii := isASCII(lower)
+func appendReverseSegs(dst []byte, lower string, bounds [][2]int, ascii bool) []byte {
 	for i := len(bounds) - 1; i >= 0; i-- {
 		if i != len(bounds)-1 {
 			dst = append(dst, domainStepByte)
