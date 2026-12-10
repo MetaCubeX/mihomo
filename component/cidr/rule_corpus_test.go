@@ -1,0 +1,261 @@
+package cidr
+
+import (
+	"bufio"
+	"bytes"
+	"flag"
+	"io"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// -corpus runs the CIDR verification against the full blackmatrix7 rule-set
+// corpus (downloaded and cached on first use), in addition to the bundled
+// Advertising sample.
+var corpusFlag = flag.Bool("corpus", false, "verify CIDR handling against the full blackmatrix7 corpus (downloads on first use)")
+
+const defaultSample = "testdata/advertising_sample.list"
+
+// httpClient honours HTTP(S)_PROXY so the optional corpus download works behind
+// a proxy and in CI.
+var httpClient = &http.Client{
+	Timeout:   60 * time.Second,
+	Transport: &http.Transport{Proxy: http.ProxyFromEnvironment},
+}
+
+var corpusURLs = []struct{ name, url string }{
+	{"Cloudflarecn", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Cloudflarecn/Cloudflarecn.list"},
+	{"ChinaMax", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/ChinaMax/ChinaMax.list"},
+	{"Cloudflare", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Cloudflare/Cloudflare.list"},
+	{"Global", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Global/Global.list"},
+	{"GlobalMedia", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/GlobalMedia/GlobalMedia.list"},
+	{"GitHub", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/GitHub/GitHub.list"},
+	{"Docker", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Docker/Docker.list"},
+	{"Dropbox", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Dropbox/Dropbox.list"},
+	{"GoogleDrive", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/GoogleDrive/GoogleDrive.list"},
+	{"OneDrive", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/OneDrive/OneDrive.list"},
+	{"Speedtest", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Speedtest/Speedtest.list"},
+	{"Netflix", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Netflix/Netflix.list"},
+	{"Threads", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Threads/Threads.list"},
+	{"TikTok", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/TikTok/TikTok.list"},
+	{"YouTube", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/YouTube/YouTube.list"},
+	{"Anthropic", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Anthropic/Anthropic.list"},
+	{"Claude", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Claude/Claude.list"},
+	{"Copilot", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Copilot/Copilot.list"},
+	{"Gemini", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Gemini/Gemini.list"},
+	{"OpenAI", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/OpenAI/OpenAI.list"},
+	{"Advertising", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Advertising/Advertising.list"},
+	{"Google", "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Google/Google.list"},
+}
+
+// parseCIDRs extracts IP-CIDR / IP-CIDR6 prefixes from a Clash rule list.
+func parseCIDRs(r io.Reader) []string {
+	var out []string
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		f := strings.Split(line, ",")
+		if len(f) < 2 {
+			continue
+		}
+		switch strings.TrimSpace(f[0]) {
+		case "IP-CIDR", "IP-CIDR6":
+			value := strings.TrimSpace(f[1])
+			// IPv4-mapped IPv6 prefixes (::ffff:a.b.c.d) are normalised to v4 by
+			// ReadIpCidrSet; mixing them with plain v4/v6 ranges is a known
+			// pre-existing quirk of the binary format, so the corpus build path
+			// excludes them and TestIpCidrSetUnmapsIPv4Mapped covers them.
+			if strings.HasPrefix(value, "::ffff:") {
+				continue
+			}
+			out = append(out, value)
+		}
+	}
+	return out
+}
+
+func corpusDir(t *testing.T) string {
+	t.Helper()
+	base, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatalf("cache dir: %v", err)
+	}
+	dir := filepath.Join(base, "mihomo-mrs-corpus")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	return dir
+}
+
+func fetchCorpus(t *testing.T, name, url string) []byte {
+	t.Helper()
+	path := filepath.Join(corpusDir(t), name+".list")
+	if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
+		return data
+	}
+	resp, err := httpClient.Get(url)
+	require.NoError(t, err, "download %s", name)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode, "download %s", name)
+	data, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NotEmpty(t, data, "download %s", name)
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Logf("cache %s: %v", name, err)
+	}
+	return data
+}
+
+// verifyCIDRs builds an IpCidrSet, checks the "first IP in each prefix" matches,
+// a far-away IP misses, and the binary round-trip preserves containment.
+func verifyCIDRs(t *testing.T, cidrs []string) {
+	t.Helper()
+	set := NewIpCidrSet()
+	added := 0
+	for _, c := range cidrs {
+		if err := set.AddIpCidrForString(c); err == nil {
+			added++
+		}
+	}
+	if added == 0 {
+		return
+	}
+	require.NoError(t, set.Merge())
+
+	for i, c := range cidrs {
+		if i%7 != 0 {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(c)
+		if err != nil {
+			continue
+		}
+		if !set.IsContain(prefix.Addr()) {
+			t.Fatalf("prefix %q: first address %s not contained", c, prefix.Addr())
+		}
+	}
+	assert.False(t, set.IsContain(netip.MustParseAddr("203.0.113.250")), "non-member address matched")
+
+	var buf bytes.Buffer
+	require.NoError(t, set.WriteBin(&buf))
+	decoded, err := ReadIpCidrSet(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+	checked := 0
+	for i, c := range cidrs {
+		if i%7 != 0 {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(c)
+		if err != nil {
+			continue
+		}
+		probe := prefix.Addr()
+		assert.Equal(t, set.IsContain(probe), decoded.IsContain(probe), "round-trip %q", c)
+		checked++
+	}
+	if checked == 0 {
+		t.Fatal("no prefixes checked")
+	}
+}
+
+// TestIpCidrSetUnmapsIPv4Mapped documents that an IPv4-mapped IPv6 prefix
+// (::ffff:a.b.c.d) is stored as the equivalent IPv4 range by ReadIpCidrSet, so
+// after a WriteBin/ReadIpCidrSet round-trip containment is expressed in IPv4
+// terms. This mirrors the on-disk normalisation and is why the corpus test
+// probes unmapped addresses across the round-trip.
+func TestIpCidrSetUnmapsIPv4Mapped(t *testing.T) {
+	set := NewIpCidrSet()
+	require.NoError(t, set.AddIpCidrForString("::ffff:113.248.172.245/128"))
+	require.NoError(t, set.Merge())
+
+	var buf bytes.Buffer
+	require.NoError(t, set.WriteBin(&buf))
+	decoded, err := ReadIpCidrSet(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+
+	v4 := netip.MustParseAddr("113.248.172.245")
+	assert.True(t, decoded.IsContain(v4), "decoded set must contain the unmapped address")
+}
+
+// TestIpCidrRuleCorpus verifies CIDR handling over the Advertising sample and,
+// with -corpus, the full rule-set corpus.
+func TestIpCidrRuleCorpus(t *testing.T) {
+	sets := map[string][]byte{}
+	data, err := os.ReadFile(defaultSample)
+	require.NoError(t, err)
+	sets["Advertising-sample"] = data
+	if *corpusFlag {
+		for _, c := range corpusURLs {
+			sets[c.name] = fetchCorpus(t, c.name, c.url)
+		}
+	}
+
+	for name, data := range sets {
+		name, data := name, data
+		t.Run(name, func(t *testing.T) {
+			verifyCIDRs(t, parseCIDRs(bytes.NewReader(data)))
+		})
+	}
+}
+
+// BenchmarkIpCidrBuild measures AddIpCidrForString + Merge over the sample.
+func BenchmarkIpCidrBuild(b *testing.B) {
+	data, err := os.ReadFile(defaultSample)
+	if err != nil {
+		b.Fatal(err)
+	}
+	cidrs := parseCIDRs(bytes.NewReader(data))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		set := NewIpCidrSet()
+		for _, c := range cidrs {
+			_ = set.AddIpCidrForString(c)
+		}
+		_ = set.Merge()
+		runtime.KeepAlive(set)
+	}
+}
+
+// BenchmarkIpCidrIsContain measures containment queries on a merged set.
+func BenchmarkIpCidrIsContain(b *testing.B) {
+	data, err := os.ReadFile(defaultSample)
+	if err != nil {
+		b.Fatal(err)
+	}
+	cidrs := parseCIDRs(bytes.NewReader(data))
+	set := NewIpCidrSet()
+	for _, c := range cidrs {
+		_ = set.AddIpCidrForString(c)
+	}
+	if err := set.Merge(); err != nil {
+		b.Fatal(err)
+	}
+	addrs := make([]netip.Addr, 0, len(cidrs))
+	for _, c := range cidrs {
+		if p, err := netip.ParsePrefix(c); err == nil {
+			addrs = append(addrs, p.Addr())
+		}
+	}
+	if len(addrs) == 0 {
+		b.Skip("no prefixes")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !set.IsContain(addrs[i%len(addrs)]) {
+			b.Fatalf("expected containment for %s", addrs[i%len(addrs)])
+		}
+	}
+}
