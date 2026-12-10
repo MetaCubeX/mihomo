@@ -73,15 +73,7 @@ func parseCIDRs(r io.Reader) []string {
 		}
 		switch strings.TrimSpace(f[0]) {
 		case "IP-CIDR", "IP-CIDR6":
-			value := strings.TrimSpace(f[1])
-			// IPv4-mapped IPv6 prefixes (::ffff:a.b.c.d) are normalised to v4 by
-			// ReadIpCidrSet; mixing them with plain v4/v6 ranges is a known
-			// pre-existing quirk of the binary format, so the corpus build path
-			// excludes them and TestIpCidrSetUnmapsIPv4Mapped covers them.
-			if strings.HasPrefix(value, "::ffff:") {
-				continue
-			}
-			out = append(out, value)
+			out = append(out, strings.TrimSpace(f[1]))
 		}
 	}
 	return out
@@ -133,24 +125,13 @@ func verifyCIDRs(t *testing.T, cidrs []string) {
 	}
 	require.NoError(t, set.Merge())
 
-	for i, c := range cidrs {
-		if i%7 != 0 {
-			continue
-		}
-		prefix, err := netip.ParsePrefix(c)
-		if err != nil {
-			continue
-		}
-		if !set.IsContain(prefix.Addr()) {
-			t.Fatalf("prefix %q: first address %s not contained", c, prefix.Addr())
-		}
-	}
-	assert.False(t, set.IsContain(netip.MustParseAddr("203.0.113.250")), "non-member address matched")
-
 	var buf bytes.Buffer
 	require.NoError(t, set.WriteBin(&buf))
 	decoded, err := ReadIpCidrSet(bytes.NewReader(buf.Bytes()))
 	require.NoError(t, err)
+
+	// ReadIpCidrSet normalises IPv4-mapped IPv6 to plain IPv4, so probe the
+	// unmapped first address of each prefix: the decoded set must contain it.
 	checked := 0
 	for i, c := range cidrs {
 		if i%7 != 0 {
@@ -160,13 +141,16 @@ func verifyCIDRs(t *testing.T, cidrs []string) {
 		if err != nil {
 			continue
 		}
-		probe := prefix.Addr()
-		assert.Equal(t, set.IsContain(probe), decoded.IsContain(probe), "round-trip %q", c)
+		probe := prefix.Addr().Unmap()
+		if !decoded.IsContain(probe) {
+			t.Fatalf("prefix %q: decoded set does not contain %s", c, probe)
+		}
 		checked++
 	}
 	if checked == 0 {
 		t.Fatal("no prefixes checked")
 	}
+	assert.False(t, decoded.IsContain(netip.MustParseAddr("203.0.113.250")), "non-member address matched")
 }
 
 // TestIpCidrSetUnmapsIPv4Mapped documents that an IPv4-mapped IPv6 prefix
@@ -186,6 +170,37 @@ func TestIpCidrSetUnmapsIPv4Mapped(t *testing.T) {
 
 	v4 := netip.MustParseAddr("113.248.172.245")
 	assert.True(t, decoded.IsContain(v4), "decoded set must contain the unmapped address")
+}
+
+// TestIpCidrSetBinMixedFamilies guards against the ordering regression where
+// IPv4-mapped ranges, once unmapped on read, reinterleaved with plain ranges and
+// left the set unsorted, so Contains (a binary search) missed entries. Every
+// rule's first address must still be contained after a round-trip.
+func TestIpCidrSetBinMixedFamilies(t *testing.T) {
+	rules := []string{
+		"::ffff:113.248.172.245/128",
+		"239.254.201.15/32",
+		"2409:8000::/20",
+		"10.0.0.0/8",
+		"::ffff:1.2.3.4/128",
+		"fd00::/8",
+	}
+	set := NewIpCidrSet()
+	for _, r := range rules {
+		require.NoError(t, set.AddIpCidrForString(r))
+	}
+	require.NoError(t, set.Merge())
+
+	var buf bytes.Buffer
+	require.NoError(t, set.WriteBin(&buf))
+	decoded, err := ReadIpCidrSet(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+
+	for _, r := range rules {
+		prefix := netip.MustParsePrefix(r)
+		probe := prefix.Addr().Unmap()
+		assert.True(t, decoded.IsContain(probe), "%s: decoded set must contain %s", r, probe)
+	}
 }
 
 // TestIpCidrRuleCorpus verifies CIDR handling over the Advertising sample and,

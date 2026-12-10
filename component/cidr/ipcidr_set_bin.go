@@ -74,5 +74,45 @@ func ReadIpCidrSet(r io.Reader) (ss *IpCidrSet, err error) {
 		ss.rr[i] = netipx.IPRangeFrom(from, to)
 	}
 
+	// The on-disk ranges are written as 16-byte addresses, so an IPv4 range is
+	// stored IPv4-mapped (::ffff:a.b.c.d) and Unmap restores it to plain IPv4.
+	// When a file mixes IPv4 and IPv6 ranges, unmapping reinterleaves the
+	// families and breaks the sorted/minimal invariant IpCidrSet.Contains
+	// relies on. Normalise only when the decoded order is not already valid, so
+	// well-formed files pay just a linear scan.
+	if !ss.rangesNormalized() {
+		if err := ss.Merge(); err != nil {
+			return nil, err
+		}
+	}
+
 	return ss, nil
+}
+
+// rangesNormalized reports whether rr already satisfies the invariant that
+// IPSet.Contains relies on: every range is valid, and ranges are strictly
+// increasing (no overlap, no adjacency) in the same order mergeIPRanges
+// produces (by From, then by To descending).
+func (ss *IpCidrSet) rangesNormalized() bool {
+	for i := range ss.rr {
+		r := ss.rr[i]
+		if !r.IsValid() {
+			return false
+		}
+		if i == 0 {
+			continue
+		}
+		prev := ss.rr[i-1]
+		// Order must be by From ascending; equal Froms are impossible in a
+		// normalized set (they would have been merged), so require strict
+		// increase.
+		if !prev.From().Less(r.From()) {
+			return false
+		}
+		// No adjacency or overlap: prev must end strictly before r starts.
+		if !prev.To().Less(r.From()) {
+			return false
+		}
+	}
+	return true
 }
