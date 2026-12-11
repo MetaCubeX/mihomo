@@ -266,11 +266,16 @@ func (l *Listener) handleTCP(stream *snell.Snell, br *bufio.Reader, reuse bool, 
 	}
 
 	metadata := l.metadata(C.TCP, string(hostBytes), binary.BigEndian.Uint16(portBytes[:]), stream, clientID, additions...)
-	conn := &tcpRequestConn{
+	// The tunnel stops its unfinished sniffing peek with SetReadDeadline, the
+	// Snell record layer is stateful (the AEAD nonce is advanced as soon as the
+	// record header is decrypted), so a deadline that interrupts io.ReadFull
+	// while the record body is still in flight desynchronizes the whole stream.
+	// Read through N.NewDeadlineConn to keep the underlying read running.
+	conn := N.NewDeadlineConn(&tcpRequestConn{
 		Conn:   stream,
 		reader: br,
 		reuse:  reuse,
-	}
+	})
 	tunnel.HandleTCPConn(conn, metadata)
 	if !reuse {
 		return false, nil
