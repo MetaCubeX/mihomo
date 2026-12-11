@@ -70,6 +70,21 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 	}
 
 	groupName := groupOption.Name
+	var fallbackOption FallbackOption
+	if groupOption.Type == "fallback" {
+		if err := decoder.Decode(config, &fallbackOption); err != nil {
+			return nil, err
+		}
+		if fallbackOption.DestinationAware {
+			ps, err := getProxies(proxyMap, groupOption.Proxies)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", groupName, err)
+			}
+			if len(groupOption.Use) != 0 || groupOption.IncludeAll || groupOption.IncludeAllProxies || groupOption.IncludeAllProviders || !destinationCandidates(ps) {
+				return nil, fmt.Errorf("%s: destination-aware fallback requires two distinct explicit direct, HTTP CONNECT or SOCKS5 outbounds without dialer-proxy, TCP fast open or multiplexing", groupName)
+			}
+		}
+	}
 
 	if groupOption.EmptyFallback == "" {
 		groupOption.EmptyFallback = "COMPATIBLE"
@@ -200,12 +215,7 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 		}
 		return NewSelector(groupOption, opt, emptyFallback, providers)
 	case "fallback":
-		opt := FallbackOption{}
-		err = decoder.Decode(config, &opt)
-		if err != nil {
-			return nil, err
-		}
-		return NewFallback(groupOption, opt, emptyFallback, providers)
+		return NewFallback(groupOption, fallbackOption, emptyFallback, providers)
 	case "load-balance":
 		opt := LoadBalanceOption{}
 		err = decoder.Decode(config, &opt)
