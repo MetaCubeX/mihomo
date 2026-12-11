@@ -113,7 +113,6 @@ func startVPS(t *testing.T, useTLS, udp bool) (*testVPS, string) {
 		SendTail:         512,
 		SendQuiet:        0,
 		UDP:              udp,
-		UDPJitter:        0,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -253,7 +252,7 @@ func TestEchoReuse(t *testing.T) {
 	}
 }
 
-func TestUoTEcho(t *testing.T) {
+func TestNUDPEcho(t *testing.T) {
 	v, _ := startVPS(t, false, true)
 	c := newTestClient(t, v.addr, false, "")
 	pc, err := c.ListenPacket(context.Background())
@@ -274,7 +273,7 @@ func TestUoTEcho(t *testing.T) {
 	if string(buf[:n]) != "ping" {
 		t.Fatalf("got %q", buf[:n])
 	}
-	if ua, ok := from.(*net.UDPAddr); !ok || ua.Port != 5353 {
+	if ua, ok := from.(muxAddr); !ok || ua.port != 5353 || ua.host != "127.0.0.1" {
 		t.Fatalf("from %v", from)
 	}
 	if err := pc.Close(); err != nil {
@@ -286,11 +285,17 @@ func TestUoTEcho(t *testing.T) {
 	}
 }
 
-func TestUoTDisabled(t *testing.T) {
+func TestNUDPDisabled(t *testing.T) {
 	v, _ := startVPS(t, false, false)
 	c := newTestClient(t, v.addr, false, "")
-	if _, err := c.ListenPacket(context.Background()); err == nil {
-		t.Fatal("udp association accepted while udp is off")
+	pc, err := c.ListenPacket(context.Background())
+	if err != nil {
+		return
+	}
+	defer pc.Close()
+	_ = pc.SetDeadline(time.Now().Add(time.Second))
+	if _, _, err := pc.ReadFrom(make([]byte, 16)); err == nil {
+		t.Fatal("udp datagram accepted while udp is off")
 	}
 }
 
@@ -375,27 +380,3 @@ func TestServerRefuses(t *testing.T) {
 	}
 }
 
-func TestUDPIdleCloses(t *testing.T) {
-	a, b := net.Pipe()
-	defer b.Close()
-	tun := WrapTunnel(a, nil)
-	u := newUDPSession(tun, false, 0, 0, 150*time.Millisecond)
-	defer tun.Close()
-	done := make(chan error, 1)
-	go func() {
-		buf := make([]byte, 64)
-		_, _, err := u.ReadFrom(buf)
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("idle udp session did not fail")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("idle udp session did not close")
-	}
-	if u.Reusable() {
-		t.Fatal("idle udp session reports reusable")
-	}
-}

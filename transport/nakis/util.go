@@ -87,3 +87,19 @@ func isTimeout(err error) bool {
 func isClosedErr(err error) bool {
 	return errors.Is(err, net.ErrClosed) || errors.Is(err, os.ErrClosed)
 }
+
+func randBelow(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return int(binary.BigEndian.Uint32(b[:]) % uint32(n))
+}
+
+func sendWithPad(mc *Tunnel, payload []byte) error {
+	wire := GetBuf(Headroom + len(payload))
+	defer PutBuf(wire)
+	copy(wire[Headroom:], payload)
+	return mc.SendWirePad(wire, 4+randBelow(udpPadMax))
+}

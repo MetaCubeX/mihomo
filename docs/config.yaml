@@ -1724,6 +1724,7 @@ proxies: # socks5
     #   enable: true
     #   config: "<ECHConfigList base64>"
     udp: true
+    # transport: tcp # tcp / nudp；udp 在 tcp 下自动切 nudp
     # alt-servers: ["backup.example.com:8443"]
     # race-count: 3
     # pool-lo: 2
@@ -1738,7 +1739,6 @@ proxies: # socks5
     # shape-up: "100-300,400-1200" # overrides the automatic upstream shaping plan
     # shape-wait: 20 # milliseconds
     # half-close-timeout: 120 # seconds
-    # udp-jitter: 8 # milliseconds, 0 disables
 
   # anytls
   - name: anytls
@@ -2650,7 +2650,6 @@ listeners:
     # send-pack: 32768
     # send-tail: 512
     # send-quiet: 4
-    # udp-jitter: 8 # milliseconds
     # udp-idle-timeout: 300 # seconds
 
   - name: mieru-in-1

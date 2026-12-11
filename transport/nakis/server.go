@@ -16,6 +16,8 @@ import (
 	"github.com/metacubex/mihomo/component/keepalive"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/tls"
+
+	"github.com/metacubex/mihomo/transport/nakis/mux"
 )
 
 type ServerConfig struct {
@@ -33,8 +35,8 @@ type ServerConfig struct {
 	SendQuiet int
 
 	UDP            bool
-	UDPJitter      time.Duration
 	UDPIdleTimeout time.Duration
+	Mux            mux.Config
 }
 
 type Handler interface {
@@ -43,9 +45,10 @@ type Handler interface {
 }
 
 type Server struct {
-	cfg   ServerConfig
-	sess  SessionConfig
-	guard *Guard
+	cfg    ServerConfig
+	sess   SessionConfig
+	muxCfg mux.Config
+	guard  *Guard
 
 	slots chan struct{}
 	mu    sync.Mutex
@@ -89,10 +92,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.UDPIdleTimeout <= 0 {
 		cfg.UDPIdleTimeout = 300 * time.Second
 	}
-	cfg.UDPJitter = minDur(maxDur(cfg.UDPJitter, 0), 200*time.Millisecond)
 	return &Server{
-		cfg:   cfg,
-		guard: NewGuard(id),
+		cfg:    cfg,
+		muxCfg: cfg.Mux,
+		guard:  NewGuard(id),
 		sess: SessionConfig{
 			SendPack:         cfg.SendPack,
 			SendTail:         cfg.SendTail,
@@ -397,8 +400,8 @@ func (s *Server) serveOne(ctx context.Context, mc *Tunnel, mark *connMark, h Han
 	}
 	_ = mc.SetReadDeadline(time.Time{})
 
-	if string(host) == uotHost {
-		return s.serveUoT(ctx, mc, h), nil
+	if string(host) == nudpHost {
+		return s.serveNudp(ctx, mc, h), nil
 	}
 	target := net.JoinHostPort(string(host), strconv.Itoa(int(binary.BigEndian.Uint16(pb))))
 	return s.serveTCP(ctx, mc, target, tlsLike(strconv.Itoa(int(binary.BigEndian.Uint16(pb)))), h), nil
@@ -411,15 +414,3 @@ func (s *Server) serveTCP(ctx context.Context, mc *Tunnel, target string, inner 
 	return ss.Reusable()
 }
 
-func (s *Server) serveUoT(ctx context.Context, mc *Tunnel, h Handler) bool {
-	if !s.cfg.UDP {
-		_ = mc.Send(nil, OopsBytes(0, "udp is switched off on this server"))
-		return false
-	}
-	if err := sendWithPad(mc, CozyByte); err != nil {
-		return false
-	}
-	u := newUDPSession(mc, false, ServerDrain, s.cfg.UDPJitter, s.cfg.UDPIdleTimeout)
-	h.HandleUDP(ctx, mc.RemoteAddr(), u)
-	return u.Reusable()
-}

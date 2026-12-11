@@ -17,4 +17,7 @@ const (
 	ServerDrain = 5 * time.Second
 )
 
-const uotHost = "udp.nakis.arpa"
+const (
+	uotHost  = "udp.nakis.arpa"
+	nudpHost = "nudp.nakis.arpa"
+)

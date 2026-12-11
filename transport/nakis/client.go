@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/log"
+
+	"github.com/metacubex/mihomo/transport/nakis/mux"
 	"github.com/metacubex/tls"
 )
 
@@ -45,7 +47,8 @@ type ClientConfig struct {
 	ShapeWait time.Duration
 
 	HalfCloseTimeout time.Duration
-	UDPJitter        time.Duration
+	Transport        string
+	Mux              mux.Config
 
 	noWarm bool
 }
@@ -118,6 +121,10 @@ type Client struct {
 	book    map[string]*scoreCard
 	rtt     int64
 
+	transport string
+	mainMux   *muxLink
+	udpMux    *muxLink
+
 	smu     sync.Mutex
 	active  map[*Tunnel]struct{}
 	closing bool
@@ -138,21 +145,6 @@ func (c *clientConn) Close() error {
 	return nil
 }
 
-type clientPacketConn struct {
-	*Client
-	*udpSession
-	uses int
-	once sync.Once
-}
-
-func (c *clientPacketConn) Close() error {
-	c.once.Do(func() {
-		c.udpSession.Close()
-		c.Client.release(c.udpSession.tun, c.uses, c.udpSession.Reusable())
-	})
-	return nil
-}
-
 func NewClient(cfg ClientConfig) (*Client, error) {
 	id, err := ParseUUID(cfg.UUID)
 	if err != nil {
@@ -160,6 +152,15 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 	if cfg.DialContext == nil {
 		return nil, errors.New("nakis: no dialer")
+	}
+	cfg.Transport = strings.ToLower(strings.TrimSpace(cfg.Transport))
+	if cfg.Transport == "" {
+		cfg.Transport = "tcp"
+	}
+	switch cfg.Transport {
+	case "tcp", "nudp":
+	default:
+		return nil, fmt.Errorf("nakis: transport %q: want tcp or nudp", cfg.Transport)
 	}
 	servers := make([]string, 0, len(cfg.Server))
 	seen := map[string]bool{}
@@ -216,7 +217,6 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if cfg.HalfCloseTimeout <= 0 {
 		cfg.HalfCloseTimeout = 120 * time.Second
 	}
-	cfg.UDPJitter = minDur(maxDur(cfg.UDPJitter, 0), 200*time.Millisecond)
 	if len(cfg.ShapeUp) > ShapeSlots {
 		return nil, fmt.Errorf("shape_up takes at most %d ranges", ShapeSlots)
 	}
@@ -228,9 +228,10 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Client{
-		cfg:      cfg,
-		id:       id,
-		tlsCfg:   tlsCfg,
+		cfg:       cfg,
+		id:        id,
+		tlsCfg:    tlsCfg,
+		transport: cfg.Transport,
 		pool:     newPurrPool(cfg.PoolHi, cfg.PoolMaxAge, cfg.PoolMaxUses),
 		sem:      make(chan struct{}, SpawnCap),
 		kick:     make(chan struct{}, 1),
@@ -254,6 +255,12 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 	mid := c.tuneMid
 	c.tuneNow.Store(&mid)
+	if cfg.Transport == "nudp" {
+		c.mainMux = newMuxLink(c)
+		c.udpMux = c.mainMux
+	} else {
+		c.udpMux = newMuxLink(c)
+	}
 	return c, nil
 }
 
@@ -280,6 +287,12 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.cancel()
+	if c.mainMux != nil {
+		c.mainMux.close()
+	}
+	if c.udpMux != nil && c.udpMux != c.mainMux {
+		c.udpMux.close()
+	}
 	done := make(chan struct{})
 	go func() {
 		c.loop.Wait()
@@ -370,6 +383,9 @@ func (c *Client) drainWindow() time.Duration {
 
 func (c *Client) DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
 	c.ensure()
+	if c.cfg.Transport == "nudp" {
+		return c.mainMux.open(ctx, mux.KindStream, host, port)
+	}
 	hello, err := HelloBytes(host, port)
 	if err != nil {
 		return nil, err
@@ -398,36 +414,10 @@ func (c *Client) DialTCP(ctx context.Context, host string, port uint16) (net.Con
 
 func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 	c.ensure()
-	pc, err := c.lease(ctx)
-	if err != nil {
+	if _, err := c.udpMux.session(ctx); err != nil {
 		return nil, err
 	}
-	hello, _ := HelloBytes(uotHost, 0)
-	first := hello
-	if !pc.tun.sealed {
-		first = append(MakeProof(c.id, pc.tun.bind), hello...)
-		pc.tun.sealed = true
-	}
-	if err := sendWithPad(pc.tun, first); err != nil {
-		_ = pc.tun.Close()
-		return nil, err
-	}
-	_ = pc.tun.SetReadDeadline(time.Now().Add(c.cfg.HandshakeTimeout))
-	err = pc.tun.ReadReply()
-	_ = pc.tun.SetReadDeadline(time.Time{})
-	if err != nil {
-		_ = pc.tun.Close()
-		return nil, err
-	}
-	if !c.track(pc.tun) {
-		_ = pc.tun.Close()
-		return nil, net.ErrClosed
-	}
-	return &clientPacketConn{
-		Client:     c,
-		udpSession: newUDPSession(pc.tun, true, c.drainWindow(), c.cfg.UDPJitter, 0),
-		uses:       pc.uses,
-	}, nil
+	return newMuxPacketConn(c, c.udpMux), nil
 }
 
 type purrConn struct {

@@ -26,7 +26,6 @@ type NakisOption struct {
 	SendPack         int    `inbound:"send-pack,omitempty"`
 	SendTail         *int   `inbound:"send-tail,omitempty"`
 	SendQuiet        *int   `inbound:"send-quiet,omitempty"`
-	UDPJitter        *int   `inbound:"udp-jitter,omitempty"`
 	UDPIdleTimeout   int    `inbound:"udp-idle-timeout,omitempty"`
 }
 
@@ -60,15 +59,12 @@ func NewNakis(options *NakisOption) (*Nakis, error) {
 	if options.SendPack != 0 {
 		sendPack = options.SendPack
 	}
-	tail, quiet, jitter := 512, 4, 8
+	tail, quiet := 512, 4
 	if options.SendTail != nil {
 		tail = *options.SendTail
 	}
 	if options.SendQuiet != nil {
 		quiet = *options.SendQuiet
-	}
-	if options.UDPJitter != nil {
-		jitter = *options.UDPJitter
 	}
 	handshake, idle, drainTO, half := options.HandshakeTimeout, options.IdleTimeout, options.ShutdownTimeout, options.HalfCloseTimeout
 	if handshake == 0 {
@@ -110,7 +106,6 @@ func NewNakis(options *NakisOption) (*Nakis, error) {
 			SendTail:         tail,
 			SendQuiet:        quiet,
 			UDP:              udp,
-			UDPJitter:        jitter,
 			UDPIdleTimeout:   udpIdle,
 		},
 	}, nil

@@ -61,7 +61,6 @@ func New(config LC.NakisServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		SendTail:         config.SendTail,
 		SendQuiet:        config.SendQuiet,
 		UDP:              config.UDP,
-		UDPJitter:        time.Duration(config.UDPJitter) * time.Millisecond,
 		UDPIdleTimeout:   time.Duration(config.UDPIdleTimeout) * time.Second,
 	})
 	if err != nil {
