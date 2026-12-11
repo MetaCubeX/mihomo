@@ -47,26 +47,34 @@ import (
 // General config
 type General struct {
 	Inbound
-	Mode              T.TunnelMode            `json:"mode"`
-	UnifiedDelay      bool                    `json:"unified-delay"`
-	LogLevel          log.LogLevel            `json:"log-level"`
-	IPv6              bool                    `json:"ipv6"`
-	Interface         string                  `json:"interface-name"`
-	RoutingMark       int                     `json:"routing-mark"`
-	GeoXUrl           GeoXUrl                 `json:"geox-url"`
-	GeoAutoUpdate     bool                    `json:"geo-auto-update"`
-	GeoUpdateInterval int                     `json:"geo-update-interval"`
-	GeodataMode       bool                    `json:"geodata-mode"`
-	GeodataLoader     string                  `json:"geodata-loader"`
-	GeositeMatcher    string                  `json:"geosite-matcher"`
-	TCPConcurrent     bool                    `json:"tcp-concurrent"`
-	FindProcessMode   process.FindProcessMode `json:"find-process-mode"`
-	Sniffing          bool                    `json:"sniffing"`
-	GlobalUA          string                  `json:"global-ua"`
-	ETagSupport       bool                    `json:"etag-support"`
-	KeepAliveIdle     int                     `json:"keep-alive-idle"`
-	KeepAliveInterval int                     `json:"keep-alive-interval"`
-	DisableKeepAlive  bool                    `json:"disable-keep-alive"`
+	Mode                T.TunnelMode            `json:"mode"`
+	UnifiedDelay        bool                    `json:"unified-delay"`
+	LogLevel            log.LogLevel            `json:"log-level"`
+	IPv6                bool                    `json:"ipv6"`
+	Interface           string                  `json:"interface-name"`
+	RoutingMark         int                     `json:"routing-mark"`
+	GeoXUrl             GeoXUrl                 `json:"geox-url"`
+	GeoAutoUpdate       bool                    `json:"geo-auto-update"`
+	GeoUpdateInterval   int                     `json:"geo-update-interval"`
+	GeodataMode         bool                    `json:"geodata-mode"`
+	GeodataLoader       string                  `json:"geodata-loader"`
+	GeositeMatcher      string                  `json:"geosite-matcher"`
+	TCPConcurrent       bool                    `json:"tcp-concurrent"`
+	TCPHalfCloseTimeout TCPHalfCloseTimeout     `json:"tcp-half-close-timeout"`
+	FindProcessMode     process.FindProcessMode `json:"find-process-mode"`
+	Sniffing            bool                    `json:"sniffing"`
+	GlobalUA            string                  `json:"global-ua"`
+	ETagSupport         bool                    `json:"etag-support"`
+	KeepAliveIdle       int                     `json:"keep-alive-idle"`
+	KeepAliveInterval   int                     `json:"keep-alive-interval"`
+	DisableKeepAlive    bool                    `json:"disable-keep-alive"`
+}
+
+// TCPHalfCloseTimeout configures idle allowances after one relay direction ends.
+// Values are expressed in seconds; zero disables cleanup for that direction.
+type TCPHalfCloseTimeout struct {
+	Client int `yaml:"client" json:"client"`
+	Server int `yaml:"server" json:"server"`
 }
 
 // Inbound config
@@ -443,6 +451,7 @@ type RawConfig struct {
 	GeodataLoader                 string                  `yaml:"geodata-loader" json:"geodata-loader"`
 	GeositeMatcher                string                  `yaml:"geosite-matcher" json:"geosite-matcher"`
 	TCPConcurrent                 bool                    `yaml:"tcp-concurrent" json:"tcp-concurrent"`
+	TCPHalfCloseTimeout           TCPHalfCloseTimeout     `yaml:"tcp-half-close-timeout" json:"tcp-half-close-timeout"`
 	FindProcessMode               process.FindProcessMode `yaml:"find-process-mode" json:"find-process-mode"`
 	GlobalClientFingerprint       string                  `yaml:"global-client-fingerprint" json:"global-client-fingerprint"`
 	GlobalUA                      string                  `yaml:"global-ua" json:"global-ua"`
@@ -761,6 +770,13 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 func temporaryUpdateGeneral(general *General) func()
 
 func parseGeneral(cfg *RawConfig) (*General, error) {
+	const maxHalfCloseTimeoutSeconds = int64((1<<63 - 1) / int64(time.Second))
+	if cfg.TCPHalfCloseTimeout.Client < 0 || int64(cfg.TCPHalfCloseTimeout.Client) > maxHalfCloseTimeoutSeconds {
+		return nil, errors.New("tcp-half-close-timeout.client must be non-negative seconds within time.Duration range")
+	}
+	if cfg.TCPHalfCloseTimeout.Server < 0 || int64(cfg.TCPHalfCloseTimeout.Server) > maxHalfCloseTimeoutSeconds {
+		return nil, errors.New("tcp-half-close-timeout.server must be non-negative seconds within time.Duration range")
+	}
 	if cfg.GlobalClientFingerprint != "" {
 		log.Errorln("The `global-client-fingerprint` configuration is removed, please set `client-fingerprint` directly on the proxy instead")
 	}
@@ -793,18 +809,19 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
 			ASN:     cfg.GeoXUrl.ASN,
 			GeoSite: cfg.GeoXUrl.GeoSite,
 		},
-		GeoAutoUpdate:     cfg.GeoAutoUpdate,
-		GeoUpdateInterval: cfg.GeoUpdateInterval,
-		GeodataMode:       cfg.GeodataMode,
-		GeodataLoader:     cfg.GeodataLoader,
-		GeositeMatcher:    cfg.GeositeMatcher,
-		TCPConcurrent:     cfg.TCPConcurrent,
-		FindProcessMode:   cfg.FindProcessMode,
-		GlobalUA:          cfg.GlobalUA,
-		ETagSupport:       cfg.ETagSupport,
-		KeepAliveIdle:     cfg.KeepAliveIdle,
-		KeepAliveInterval: cfg.KeepAliveInterval,
-		DisableKeepAlive:  cfg.DisableKeepAlive,
+		GeoAutoUpdate:       cfg.GeoAutoUpdate,
+		GeoUpdateInterval:   cfg.GeoUpdateInterval,
+		GeodataMode:         cfg.GeodataMode,
+		GeodataLoader:       cfg.GeodataLoader,
+		GeositeMatcher:      cfg.GeositeMatcher,
+		TCPConcurrent:       cfg.TCPConcurrent,
+		TCPHalfCloseTimeout: cfg.TCPHalfCloseTimeout,
+		FindProcessMode:     cfg.FindProcessMode,
+		GlobalUA:            cfg.GlobalUA,
+		ETagSupport:         cfg.ETagSupport,
+		KeepAliveIdle:       cfg.KeepAliveIdle,
+		KeepAliveInterval:   cfg.KeepAliveInterval,
+		DisableKeepAlive:    cfg.DisableKeepAlive,
 	}, nil
 }
 

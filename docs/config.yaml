@@ -27,6 +27,13 @@ find-process-mode: strict
 
 mode: rule
 
+# Optional idle cleanup for TCP half-closed relays, in seconds.
+# Timers start after one direction reaches EOF and reset when data is forwarded.
+# Fully open connections are unaffected. A value of 0 disables cleanup for that direction.
+# tcp-half-close-timeout:
+#   client: 300 # Allowance after client EOF while waiting for server-to-client data.
+#   server: 30  # Allowance after server EOF while waiting for client-to-server data.
+
 #自定义 geodata url
 geox-url:
   geoip: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat"
