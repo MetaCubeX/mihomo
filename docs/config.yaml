@@ -407,6 +407,7 @@ proxies: # socks5
     # certificate: ./client.crt # 证书 PEM 格式，或者 证书的路径
     # private-key: ./client.key # 证书对应的私钥 PEM 格式，或者私钥路径
     # ip-version: dual
+    # udp: true # 通过 Connect-UDP-Bind 代理 UDP（draft-ietf-masque-connect-udp-listen），需要服务器支持
 
   # Snell
   - name: "snell"
