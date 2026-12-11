@@ -18,6 +18,7 @@ type NakisOption struct {
 	PrivateKey       string `inbound:"private-key,omitempty"`
 	ECHKey           string `inbound:"ech-key,omitempty"`
 	UDP              *bool  `inbound:"udp,omitempty"`
+	WSPath           string `inbound:"ws-path,omitempty"`
 	HandshakeTimeout int    `inbound:"handshake-timeout,omitempty"`
 	IdleTimeout      int    `inbound:"idle-timeout,omitempty"`
 	ShutdownTimeout  int    `inbound:"shutdown-timeout,omitempty"`
@@ -106,6 +107,7 @@ func NewNakis(options *NakisOption) (*Nakis, error) {
 			SendTail:         tail,
 			SendQuiet:        quiet,
 			UDP:              udp,
+			WSPath:           options.WSPath,
 			UDPIdleTimeout:   udpIdle,
 		},
 	}, nil

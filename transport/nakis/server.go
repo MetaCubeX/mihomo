@@ -1,6 +1,8 @@
 package nakis
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -17,7 +19,9 @@ import (
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/tls"
 
+	"github.com/metacubex/mihomo/transport/nakis/enc"
 	"github.com/metacubex/mihomo/transport/nakis/mux"
+	"github.com/metacubex/mihomo/transport/nakis/ws"
 )
 
 type ServerConfig struct {
@@ -36,6 +40,7 @@ type ServerConfig struct {
 
 	UDP            bool
 	UDPIdleTimeout time.Duration
+	WSPath         string
 	Mux            mux.Config
 }
 
@@ -48,6 +53,8 @@ type Server struct {
 	cfg    ServerConfig
 	sess   SessionConfig
 	muxCfg mux.Config
+	wsPath string
+	enc    *enc.Server
 	guard  *Guard
 
 	slots chan struct{}
@@ -92,9 +99,18 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.UDPIdleTimeout <= 0 {
 		cfg.UDPIdleTimeout = 300 * time.Second
 	}
+	if cfg.WSPath == "" {
+		cfg.WSPath = "/nakis"
+	}
+	encServer, err := enc.ServerFor(id)
+	if err != nil {
+		return nil, err
+	}
 	return &Server{
 		cfg:    cfg,
 		muxCfg: cfg.Mux,
+		wsPath: cfg.WSPath,
+		enc:    encServer,
 		guard:  NewGuard(id),
 		sess: SessionConfig{
 			SendPack:         cfg.SendPack,
@@ -236,26 +252,52 @@ func (s *Server) drain() {
 }
 
 func (s *Server) welcome(ctx context.Context, raw net.Conn) (*Tunnel, error) {
-	if s.cfg.TLSConfig == nil {
-		return WrapTunnel(raw, nil), nil
-	}
-	b := NewBatcher(raw)
-	tc := tls.Server(b, s.cfg.TLSConfig)
-	hctx, cancel := context.WithTimeout(ctx, s.cfg.HandshakeTimeout)
-	err := tc.HandshakeContext(hctx)
-	cancel()
-	if err != nil {
-		return nil, fmt.Errorf("tls: %w", err)
-	}
-	bind, err := bindOf(tc.ConnectionState())
+	_ = raw.SetReadDeadline(time.Now().Add(s.cfg.HandshakeTimeout))
+	defer raw.SetReadDeadline(time.Time{})
+	br := bufio.NewReaderSize(raw, 16<<10)
+	head, err := br.Peek(4)
 	if err != nil {
 		return nil, err
 	}
-	tun := WrapTunnel(tc, b)
+	bc := &bufConn{Conn: raw, r: br}
+	if bytes.HasPrefix(head, []byte("NENC")) {
+		_, _ = br.Discard(4)
+		sc, err := s.enc.Handshake(bc)
+		if err != nil {
+			return nil, err
+		}
+		return WrapTunnel(sc, nil), nil
+	}
+	conn := net.Conn(bc)
+	var bind []byte
+	if head[0] == 0x16 && s.cfg.TLSConfig != nil {
+		tc := tls.Server(bc, s.cfg.TLSConfig)
+		hctx, cancel := context.WithTimeout(ctx, s.cfg.HandshakeTimeout)
+		err := tc.HandshakeContext(hctx)
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("tls: %w", err)
+		}
+		bind, err = bindOf(tc.ConnectionState())
+		if err != nil {
+			return nil, err
+		}
+		br = bufio.NewReaderSize(tc, 16<<10)
+		conn = &bufConn{Conn: tc, r: br}
+	}
+	if next, _ := br.Peek(4); bytes.HasPrefix(next, []byte("GET ")) {
+		wc, err := ws.Accept(conn, br, s.wsPath)
+		if err != nil {
+			return nil, err
+		}
+		tun := WrapTunnel(wc, nil)
+		tun.bind = bind
+		return tun, nil
+	}
+	tun := WrapTunnel(conn, nil)
 	tun.bind = bind
 	return tun, nil
 }
-
 var errTurnedAway = errors.New("turned away")
 
 func (s *Server) admit(mc *Tunnel) error {

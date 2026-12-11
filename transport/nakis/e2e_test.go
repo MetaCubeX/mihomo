@@ -128,6 +128,10 @@ func startVPS(t *testing.T, useTLS, udp bool) (*testVPS, string) {
 }
 
 func newTestClient(t *testing.T, addr string, useTLS bool, pin string) *Client {
+	return newTestClientMode(t, addr, useTLS, pin, "tcp", "tls")
+}
+
+func newTestClientMode(t *testing.T, addr string, useTLS bool, pin, transport, security string) *Client {
 	t.Helper()
 	c, err := NewClient(ClientConfig{
 		Server:           []string{addr},
@@ -148,8 +152,10 @@ func newTestClient(t *testing.T, addr string, useTLS bool, pin string) *Client {
 		SendQuiet:        0,
 		ShapeWait:        5 * time.Millisecond,
 		HalfCloseTimeout: 5 * time.Second,
-
-		noWarm: true,
+		Transport:        transport,
+		Security:         security,
+		WSPath:           "/nakis",
+		noWarm:           true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -157,7 +163,6 @@ func newTestClient(t *testing.T, addr string, useTLS bool, pin string) *Client {
 	t.Cleanup(func() { _ = c.Close() })
 	return c
 }
-
 func genCert(t *testing.T) (certPEM, keyPEM, pin string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -299,6 +304,57 @@ func TestNUDPDisabled(t *testing.T) {
 	}
 }
 
+func TestWSEcho(t *testing.T) {
+	v, pin := startVPS(t, true, true)
+	c := newTestClientMode(t, v.addr, true, pin, "ws", "tls")
+	echoRound(t, c, []byte("hello ws"))
+}
+
+func TestEncEcho(t *testing.T) {
+	v, _ := startVPS(t, false, true)
+	c := newTestClientMode(t, v.addr, false, "", "nudp", "enc")
+	echoRound(t, c, []byte("hello enc"))
+}
+
+func TestWSMuxEcho(t *testing.T) {
+	v, pin := startVPS(t, true, true)
+	c := newTestClientMode(t, v.addr, true, pin, "ws", "tls")
+	echoRound(t, c, []byte("hello ws mux"))
+	pc, err := c.ListenPacket(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	_ = pc.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := pc.WriteTo([]byte("udp ws"), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5353}); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	n, _, err := pc.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "udp ws" {
+		t.Fatalf("udp ws: %v %q", err, buf[:n])
+	}
+}
+
+func TestEncMuxEcho(t *testing.T) {
+	v, _ := startVPS(t, false, true)
+	c := newTestClientMode(t, v.addr, false, "", "nudp", "enc")
+	pc, err := c.ListenPacket(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	_ = pc.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := pc.WriteTo([]byte("udp enc"), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5353}); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	n, _, err := pc.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "udp enc" {
+		t.Fatalf("udp enc: %v %q", err, buf[:n])
+	}
+}
+
 func TestNonNakisRejected(t *testing.T) {
 	v, _ := startVPS(t, false, true)
 	conn, err := net.Dial("tcp", v.addr)
@@ -307,7 +363,7 @@ func TestNonNakisRejected(t *testing.T) {
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	if _, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
+	if _, err := conn.Write([]byte("PING / HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
 		t.Fatal(err)
 	}
 	var one [1]byte

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/mihomo/transport/nakis/enc"
+	"github.com/metacubex/mihomo/transport/nakis/ws"
 
 	"github.com/metacubex/mihomo/transport/nakis/mux"
 	"github.com/metacubex/tls"
@@ -48,6 +50,9 @@ type ClientConfig struct {
 
 	HalfCloseTimeout time.Duration
 	Transport        string
+	Security         string
+	WSPath           string
+	WSHost           string
 	Mux              mux.Config
 
 	noWarm bool
@@ -122,6 +127,10 @@ type Client struct {
 	rtt     int64
 
 	transport string
+	security  string
+	wsPath    string
+	wsHost    string
+	enc       *enc.Client
 	mainMux   *muxLink
 	udpMux    *muxLink
 
@@ -158,9 +167,29 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		cfg.Transport = "tcp"
 	}
 	switch cfg.Transport {
-	case "tcp", "nudp":
+	case "tcp", "ws", "nudp":
 	default:
-		return nil, fmt.Errorf("nakis: transport %q: want tcp or nudp", cfg.Transport)
+		return nil, fmt.Errorf("nakis: transport %q: want tcp, ws or nudp", cfg.Transport)
+	}
+	cfg.Security = strings.ToLower(strings.TrimSpace(cfg.Security))
+	if cfg.Security == "" {
+		cfg.Security = "tls"
+	}
+	switch cfg.Security {
+	case "tls":
+	case "enc":
+		if cfg.Transport != "nudp" {
+			return nil, errors.New("nakis: security enc needs transport nudp")
+		}
+		cfg.TLS = false
+	default:
+		return nil, fmt.Errorf("nakis: security %q: want tls or enc", cfg.Security)
+	}
+	if cfg.WSPath == "" {
+		cfg.WSPath = "/nakis"
+	}
+	if cfg.Transport == "nudp" && cfg.Security == "tls" && !cfg.TLS {
+		return nil, errors.New("nakis: nudp with security tls needs tls")
 	}
 	servers := make([]string, 0, len(cfg.Server))
 	seen := map[string]bool{}
@@ -181,6 +210,12 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		return nil, errors.New("nakis: server is required")
 	}
 	cfg.Server = servers
+	var encClient *enc.Client
+	if cfg.Security == "enc" {
+		if encClient, err = enc.ClientFor(id); err != nil {
+			return nil, err
+		}
+	}
 	var tlsCfg *tls.Config
 	if cfg.TLS {
 		tlsCfg, err = BuildClientTLS(TLSClientOptions{
@@ -232,6 +267,10 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		id:        id,
 		tlsCfg:    tlsCfg,
 		transport: cfg.Transport,
+		security:  cfg.Security,
+		wsPath:    cfg.WSPath,
+		wsHost:    cfg.WSHost,
+		enc:       encClient,
 		pool:     newPurrPool(cfg.PoolHi, cfg.PoolMaxAge, cfg.PoolMaxUses),
 		sem:      make(chan struct{}, SpawnCap),
 		kick:     make(chan struct{}, 1),
@@ -255,7 +294,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 	mid := c.tuneMid
 	c.tuneNow.Store(&mid)
-	if cfg.Transport == "nudp" {
+	if cfg.Transport != "tcp" {
 		c.mainMux = newMuxLink(c)
 		c.udpMux = c.mainMux
 	} else {
@@ -383,7 +422,7 @@ func (c *Client) drainWindow() time.Duration {
 
 func (c *Client) DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
 	c.ensure()
-	if c.cfg.Transport == "nudp" {
+	if c.cfg.Transport != "tcp" {
 		return c.mainMux.open(ctx, mux.KindStream, host, port)
 	}
 	hello, err := HelloBytes(host, port)
@@ -727,38 +766,72 @@ func (c *Client) dialTo(ctx context.Context, addr string) (*Tunnel, error) {
 		}
 		return nil, err
 	}
-	if !c.cfg.TLS {
-		c.grade(addr, time.Since(start), true)
-		return WrapTunnel(raw, nil), nil
-	}
-	cfg, err := c.tlsForDial(ctx)
-	if err != nil {
-		_ = raw.Close()
-		return nil, err
-	}
-	b := NewBatcher(raw)
-	tc := tls.Client(b, cfg)
-	hctx, cancel := context.WithTimeout(ctx, c.cfg.HandshakeTimeout)
-	err = tc.HandshakeContext(hctx)
-	cancel()
-	if err != nil {
-		_ = raw.Close()
-		if ctx.Err() == nil {
-			c.grade(addr, 0, false)
+	_ = raw.SetDeadline(time.Now().Add(c.cfg.HandshakeTimeout))
+	if c.security == "enc" {
+		if _, err := raw.Write([]byte("NENC")); err != nil {
+			_ = raw.Close()
+			return nil, err
 		}
-		return nil, fmt.Errorf("tls: %w", err)
+		sc, err := c.enc.Handshake(raw)
+		_ = raw.SetDeadline(time.Time{})
+		if err != nil {
+			_ = raw.Close()
+			if ctx.Err() == nil {
+				c.grade(addr, 0, false)
+			}
+			return nil, err
+		}
+		c.grade(addr, time.Since(start), true)
+		return WrapTunnel(sc, nil), nil
 	}
-	bind, err := bindOf(tc.ConnectionState())
-	if err != nil {
-		_ = raw.Close()
-		return nil, err
+	var bind []byte
+	var batch *Batcher
+	conn := raw
+	if c.cfg.TLS {
+		cfg, err := c.tlsForDial(ctx)
+		if err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
+		batch = NewBatcher(raw)
+		tc := tls.Client(batch, cfg)
+		hctx, cancel := context.WithTimeout(ctx, c.cfg.HandshakeTimeout)
+		err = tc.HandshakeContext(hctx)
+		cancel()
+		if err != nil {
+			_ = raw.Close()
+			if ctx.Err() == nil {
+				c.grade(addr, 0, false)
+			}
+			return nil, fmt.Errorf("tls: %w", err)
+		}
+		bind, err = bindOf(tc.ConnectionState())
+		if err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
+		conn = tc
 	}
-	tun := WrapTunnel(tc, b)
+	_ = raw.SetDeadline(time.Time{})
+	if c.transport == "ws" {
+		wc, err := ws.Dial(conn, c.wsHost, c.wsPath)
+		if err != nil {
+			_ = raw.Close()
+			if ctx.Err() == nil {
+				c.grade(addr, 0, false)
+			}
+			return nil, err
+		}
+		tun := WrapTunnel(wc, nil)
+		tun.bind = bind
+		c.grade(addr, time.Since(start), true)
+		return tun, nil
+	}
+	tun := WrapTunnel(conn, batch)
 	tun.bind = bind
 	c.grade(addr, time.Since(start), true)
 	return tun, nil
 }
-
 func (c *Client) dialOne(ctx context.Context) (*Tunnel, error) {
 	addrs := c.candidates()
 	last := errors.New("all dials failed")

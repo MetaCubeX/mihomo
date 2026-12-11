@@ -1,6 +1,7 @@
 package nakis
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -103,3 +104,10 @@ func sendWithPad(mc *Tunnel, payload []byte) error {
 	copy(wire[Headroom:], payload)
 	return mc.SendWirePad(wire, 4+randBelow(udpPadMax))
 }
+
+type bufConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (b *bufConn) Read(p []byte) (int, error) { return b.r.Read(p) }

@@ -35,6 +35,9 @@ type NakisOption struct {
 	ECHOpts        ECHOptions `proxy:"ech-opts,omitempty"`
 	UDP            *bool      `proxy:"udp,omitempty"`
 	Transport      string     `proxy:"transport,omitempty"`
+	Security       string     `proxy:"security,omitempty"`
+	WSPath         string     `proxy:"ws-path,omitempty"`
+	WSHost         string     `proxy:"ws-host,omitempty"`
 	AltServers     []string   `proxy:"alt-servers,omitempty"`
 
 	RaceCount        int    `proxy:"race-count,omitempty"`
@@ -249,6 +252,9 @@ func NewNakis(option NakisOption) (*Nakis, error) {
 		ShapeWait:        time.Duration(wait) * time.Millisecond,
 		HalfCloseTimeout: time.Duration(half) * time.Second,
 		Transport:        option.Transport,
+		Security:         option.Security,
+		WSPath:           option.WSPath,
+		WSHost:           option.WSHost,
 	}
 	client, err := nakis.NewClient(cfg)
 	if err != nil {

@@ -1724,7 +1724,10 @@ proxies: # socks5
     #   enable: true
     #   config: "<ECHConfigList base64>"
     udp: true
-    # transport: tcp # tcp / nudp；udp 在 tcp 下自动切 nudp
+    # transport: tcp # tcp / ws / nudp；udp 在 tcp 下自动切 nudp
+    # security: tls # tls / enc；enc 仅 nudp，且不需要证书
+    # ws-path: /nakis # ws 的请求路径，服务端必须一致
+    # ws-host: cdn.example.com # 可选，放在 CDN 后面时填
     # alt-servers: ["backup.example.com:8443"]
     # race-count: 3
     # pool-lo: 2
@@ -2651,6 +2654,7 @@ listeners:
     # send-tail: 512
     # send-quiet: 4
     # udp-idle-timeout: 300 # seconds
+    # ws-path: /nakis # WebSocket 路径；ws 入站与出站共用
 
   - name: mieru-in-1
     type: mieru
