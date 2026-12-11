@@ -408,6 +408,18 @@ proxies: # socks5
     # private-key: ./client.key # 证书对应的私钥 PEM 格式，或者私钥路径
     # ip-version: dual
 
+  # NaiveProxy (optional build: see docs/naive.md)
+  # - name: "naive"
+  #   type: naive
+  #   server: proxy.example.com
+  #   port: 443
+  #   username: user
+  #   password: password
+  #   sni: proxy.example.com
+  #   quic: false # false: HTTP/2; true: HTTP/3 over QUIC
+  #   udp: true # sing-box compatible UDP over TCP; requires server support
+  #   certificate-path: ./ca.pem # optional additional trusted CA
+
   # Snell
   - name: "snell"
     type: snell

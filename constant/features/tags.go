@@ -19,6 +19,9 @@ func Tags() (tags []string) {
 	if NoEasyTier {
 		tags = append(tags, "no_easytier")
 	}
+	if WithNaive {
+		tags = append(tags, "with_naive")
+	}
 	if WithGVisor {
 		tags = append(tags, "with_gvisor")
 	}
