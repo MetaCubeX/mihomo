@@ -3,6 +3,8 @@ package outbound
 import (
 	"context"
 	"fmt"
+	"net/netip"
+	"runtime"
 
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/loopback"
@@ -42,9 +44,24 @@ func (d *Direct) ListenPacketContext(ctx context.Context, metadata *C.Metadata) 
 	if err := d.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	pc, err := dialer.NewDialer(d.DialOptions()...).ListenPacket(ctx, "udp", "", metadata.AddrPort())
+	packetDialer := dialer.NewDialer(d.DialOptions()...)
+	pc, err := packetDialer.ListenPacket(ctx, "udp", "", metadata.AddrPort())
 	if err != nil {
 		return nil, err
+	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
+		// The outbound socket listens on a wildcard address, so it also receives datagrams sent to
+		// local addresses such as the TUN address. If it gets the session's source port (macOS picks
+		// IPv6 ephemeral ports without checking IPv4 sockets), then once the client closes, packets
+		// written back to it reach this socket and get relayed back forever (#3302, #3349).
+		// Keep the colliding socket open while listening again, so the kernel cannot reuse the same port.
+		if addr, ok := pc.LocalAddr().(interface{ AddrPort() netip.AddrPort }); ok && addr.AddrPort().Port() == metadata.SrcPort {
+			conflict := pc
+			defer conflict.Close()
+			if pc, err = packetDialer.ListenPacket(ctx, "udp", "", metadata.AddrPort()); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return d.loopBack.NewPacketConn(NewPacketConn(pc, d)), nil
 }
