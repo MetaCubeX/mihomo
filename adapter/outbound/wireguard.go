@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,6 +41,13 @@ const (
 	ipStackAuto   = "auto"
 	ipStackGVisor = "gvisor"
 	ipStackMips   = "mips"
+
+	// Bounded mipstack socket defaults for low-memory builds and iOS
+	// NetworkExtension (~50 MiB Jetsam limit). Kept above local TUN sizes to
+	// preserve WAN BDP while preventing multi-MiB per-flow queue growth.
+	lowMemoryIPStackTCPBuffer    = 32 << 10
+	lowMemoryIPStackTCPMaxBuffer = 256 << 10
+	lowMemoryIPStackUDPBuffer    = 256 << 10
 )
 
 type wireguardGoDevice interface {
@@ -192,6 +200,35 @@ type ipStack interface {
 	Close() error
 }
 
+func newMipstackConfig(option IPStackOption, localAddresses []netip.Prefix, mtu uint32, lowMemory bool) mipstack.Config {
+	cfg := mipstack.Config{
+		LocalAddresses: localAddresses,
+		MTU:            mtu,
+		TCP: mipstack.TCPSocketDefaults{
+			CongestionControl: option.CongestionController,
+			// Align with sing-wireguard: enable keepalive with 15-second
+			// idle/interval timing and gVisor's default probe count.
+			KeepAlive: true,
+			KeepAliveConfig: mipstack.KeepAliveConfig{
+				Idle: 15 * time.Second, Interval: 15 * time.Second, Count: 9,
+			},
+		},
+		IP: mipstack.IPSocketDefaults{
+			// Align with sing-wireguard: fellow its IP socket semantics
+			IPHeaderIncludedOnRead:  true,
+			IPHeaderIncludedOnWrite: true,
+		},
+	}
+	if lowMemory {
+		cfg.TCP.ReceiveBuffer = lowMemoryIPStackTCPBuffer
+		cfg.TCP.MaximumReceiveBuffer = lowMemoryIPStackTCPMaxBuffer
+		cfg.TCP.SendBuffer = lowMemoryIPStackTCPBuffer
+		cfg.TCP.MaximumSendBuffer = lowMemoryIPStackTCPMaxBuffer
+		cfg.UDP.ReceiveBuffer = lowMemoryIPStackUDPBuffer
+	}
+	return cfg
+}
+
 // newIPStack constructs the selected userspace IP stack.
 func newIPStack(option IPStackOption, localAddresses []netip.Prefix, mtu uint32) (ipStack, error) {
 	mode := option.Mode
@@ -202,24 +239,7 @@ func newIPStack(option IPStackOption, localAddresses []netip.Prefix, mtu uint32)
 	case ipStackGVisor:
 		return wireguard.NewStackDevice(localAddresses, mtu)
 	case ipStackMips:
-		return mipstack.New(mipstack.Config{
-			LocalAddresses: localAddresses,
-			MTU:            mtu,
-			TCP: mipstack.TCPSocketDefaults{
-				CongestionControl: option.CongestionController,
-				// Align with sing-wireguard: enable keepalive with 15-second
-				// idle/interval timing and gVisor's default probe count.
-				KeepAlive: true,
-				KeepAliveConfig: mipstack.KeepAliveConfig{
-					Idle: 15 * time.Second, Interval: 15 * time.Second, Count: 9,
-				},
-			},
-			IP: mipstack.IPSocketDefaults{
-				// Align with sing-wireguard: fellow its IP socket semantics
-				IPHeaderIncludedOnRead:  true,
-				IPHeaderIncludedOnWrite: true,
-			},
-		})
+		return mipstack.New(newMipstackConfig(option, localAddresses, mtu, features.WithLowMemory || runtime.GOOS == "ios"))
 	default:
 		return nil, errors.New("invalid IP stack mode")
 	}
