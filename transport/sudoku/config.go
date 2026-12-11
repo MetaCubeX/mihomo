@@ -36,6 +36,11 @@ type ProtocolConfig struct {
 	// When false, the connection uses the bandwidth-optimized packed downlink.
 	EnablePureDownlink bool
 
+	// Client-only: PackedUplink sends the client->server direction with the packed
+	// (bandwidth-optimized) layout instead of pure Sudoku. Servers detect the uplink
+	// layout from the handshake, so this needs no server setting.
+	PackedUplink bool
+
 	// Client-only: final target "host:port".
 	TargetAddress string
 

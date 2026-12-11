@@ -37,6 +37,7 @@ type SudokuOption struct {
 	PaddingMax         *int                   `proxy:"padding-max,omitempty"`
 	TableType          string                 `proxy:"table-type,omitempty"` // "prefer_ascii", "prefer_entropy", or directional "up_ascii_down_entropy"/"up_entropy_down_ascii"
 	EnablePureDownlink *bool                  `proxy:"enable-pure-downlink,omitempty"`
+	PackedUplink       bool                   `proxy:"packed-uplink,omitempty"` // client->server direction uses the packed layout; servers auto-detect it
 	HTTPMask           *bool                  `proxy:"http-mask,omitempty"`
 	HTTPMaskMode       string                 `proxy:"http-mask-mode,omitempty"`      // "legacy" (default), "stream", "poll", "auto", "ws"
 	HTTPMaskTLS        bool                   `proxy:"http-mask-tls,omitempty"`       // only for http-mask-mode stream/poll/auto
@@ -203,6 +204,7 @@ func NewSudoku(option SudokuOption) (*Sudoku, error) {
 		PaddingMin:              paddingMin,
 		PaddingMax:              paddingMax,
 		EnablePureDownlink:      enablePureDownlink,
+		PackedUplink:            option.PackedUplink,
 		HandshakeTimeoutSeconds: defaultConf.HandshakeTimeoutSeconds,
 		DisableHTTPMask:         disableHTTPMask,
 		HTTPMaskMode:            httpMaskMode,

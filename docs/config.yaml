@@ -1705,6 +1705,7 @@ proxies: # socks5
       # path-root: "" # 可选：HTTP 隧道端点一级路径前缀（双方需一致），例如 "aabbcc" 或 "/aabbcc/" => /aabbcc/session、/aabbcc/stream、/aabbcc/api/v1/upload、/aabbcc/ws
       # multiplex: "off" # 兼容旧配置；设置时优先于顶层 multiplex
     enable-pure-downlink: false # 可选：false=带宽优化下行；true=纯 Sudoku 下行
+    # packed-uplink: false # 可选：true=上行（客户端到服务端）也使用带宽优化编码，上传流量约减少 2/3；服务端自动识别，无需额外配置
 
   # anytls
   - name: anytls

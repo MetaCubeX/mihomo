@@ -21,6 +21,7 @@ func newHTTPMaskEarlyCodecConfig(cfg *ProtocolConfig, psk string) EarlyCodecConf
 		EnablePureDownlink: cfg.EnablePureDownlink,
 		PaddingMin:         cfg.PaddingMin,
 		PaddingMax:         cfg.PaddingMax,
+		PackedUplink:       cfg.PackedUplink,
 	}
 }
 

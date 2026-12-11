@@ -59,9 +59,9 @@ func drainBuffered(r *bufio.Reader) ([]byte, error) {
 	return out, err
 }
 
-func probeHandshakeBytes(probe []byte, cfg *ProtocolConfig, table *sudoku.Table) error {
+func probeHandshakeBytes(probe []byte, cfg *ProtocolConfig, table *sudoku.Table, packedUplink bool) error {
 	rc := &readOnlyConn{Reader: bytes.NewReader(probe)}
-	_, obfsConn := buildServerObfsConn(rc, cfg, table, false)
+	_, obfsConn := buildServerObfsConn(rc, cfg, table, packedUplink, false)
 	seed := ServerAEADSeed(cfg.Key)
 	pskC2S, pskS2C := derivePSKDirectionalBases(seed)
 	// Server side: recv is client->server, send is server->client.
@@ -88,32 +88,39 @@ func probeHandshakeBytes(probe []byte, cfg *ProtocolConfig, table *sudoku.Table)
 	return nil
 }
 
-func selectTableByProbe(r *bufio.Reader, cfg *ProtocolConfig, tables []*sudoku.Table) (*sudoku.Table, []byte, error) {
+// probeCandidate is one way the client may have encoded its handshake: a table and an uplink layout.
+type probeCandidate struct {
+	table        *sudoku.Table
+	packedUplink bool
+}
+
+// selectTableByProbe detects the table and the uplink layout (pure or packed) of the client handshake.
+func selectTableByProbe(r *bufio.Reader, cfg *ProtocolConfig, tables []*sudoku.Table) (*sudoku.Table, bool, []byte, error) {
 	const (
 		maxProbeBytes = 64 * 1024
 		readChunk     = 4 * 1024
 	)
 	if len(tables) == 0 {
-		return nil, nil, fmt.Errorf("no table candidates")
+		return nil, false, nil, fmt.Errorf("no table candidates")
 	}
 	if len(tables) > 255 {
-		return nil, nil, fmt.Errorf("too many table candidates: %d", len(tables))
+		return nil, false, nil, fmt.Errorf("too many table candidates: %d", len(tables))
 	}
 
-	// Copy so we can prune candidates without mutating the caller slice.
-	candidates := make([]*sudoku.Table, 0, len(tables))
+	// Every table is tried with both uplink layouts; candidates are pruned as they fail.
+	candidates := make([]probeCandidate, 0, len(tables)*2)
 	for _, t := range tables {
 		if t != nil {
-			candidates = append(candidates, t)
+			candidates = append(candidates, probeCandidate{table: t}, probeCandidate{table: t, packedUplink: true})
 		}
 	}
 	if len(candidates) == 0 {
-		return nil, nil, fmt.Errorf("no table candidates")
+		return nil, false, nil, fmt.Errorf("no table candidates")
 	}
 
 	probe, err := drainBuffered(r)
 	if err != nil {
-		return nil, nil, fmt.Errorf("drain buffered bytes failed: %w", err)
+		return nil, false, nil, fmt.Errorf("drain buffered bytes failed: %w", err)
 	}
 
 	// Most handshakes are decided by the bytes bufio already holds, so the read chunk is
@@ -124,37 +131,37 @@ func selectTableByProbe(r *bufio.Reader, cfg *ProtocolConfig, tables []*sudoku.T
 		if len(candidates) == 1 {
 			tail, err := drainBuffered(r)
 			if err != nil {
-				return nil, nil, fmt.Errorf("drain buffered bytes failed: %w", err)
+				return nil, false, nil, fmt.Errorf("drain buffered bytes failed: %w", err)
 			}
 			probe = append(probe, tail...)
-			return candidates[0], probe, nil
+			return candidates[0].table, candidates[0].packedUplink, probe, nil
 		}
 
 		needMore := false
 		next := candidates[:0]
-		for _, table := range candidates {
-			err := probeHandshakeBytes(probe, cfg, table)
+		for _, c := range candidates {
+			err := probeHandshakeBytes(probe, cfg, c.table, c.packedUplink)
 			if err == nil {
 				tail, err := drainBuffered(r)
 				if err != nil {
-					return nil, nil, fmt.Errorf("drain buffered bytes failed: %w", err)
+					return nil, false, nil, fmt.Errorf("drain buffered bytes failed: %w", err)
 				}
 				probe = append(probe, tail...)
-				return table, probe, nil
+				return c.table, c.packedUplink, probe, nil
 			}
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				needMore = true
-				next = append(next, table)
+				next = append(next, c)
 			}
 			// Definitive mismatch: drop table.
 		}
 		candidates = next
 
 		if len(candidates) == 0 || !needMore {
-			return nil, probe, fmt.Errorf("handshake table selection failed")
+			return nil, false, probe, fmt.Errorf("handshake table selection failed")
 		}
 		if len(probe) >= maxProbeBytes {
-			return nil, probe, fmt.Errorf("handshake probe exceeded %d bytes", maxProbeBytes)
+			return nil, false, probe, fmt.Errorf("handshake probe exceeded %d bytes", maxProbeBytes)
 		}
 
 		if chunk == nil {
@@ -165,7 +172,7 @@ func selectTableByProbe(r *bufio.Reader, cfg *ProtocolConfig, tables []*sudoku.T
 			probe = append(probe, chunk[:n]...)
 		}
 		if err != nil {
-			return nil, probe, fmt.Errorf("handshake probe read failed: %w", err)
+			return nil, false, probe, fmt.Errorf("handshake probe read failed: %w", err)
 		}
 	}
 }

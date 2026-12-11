@@ -22,6 +22,8 @@ type EarlyCodecConfig struct {
 	EnablePureDownlink bool
 	PaddingMin         int
 	PaddingMax         int
+	// PackedUplink is used by clients only; servers detect the uplink layout.
+	PackedUplink bool
 }
 
 type EarlyClientState struct {
@@ -40,10 +42,11 @@ type EarlyServerState struct {
 	ResponsePayload []byte
 	UserHash        string
 
-	cfg        EarlyCodecConfig
-	table      *sudokuobfs.Table
-	sessionC2S []byte
-	sessionS2C []byte
+	cfg          EarlyCodecConfig
+	table        *sudokuobfs.Table
+	packedUplink bool
+	sessionC2S   []byte
+	sessionS2C   []byte
 }
 
 type ReplayAllowFunc func(userHash string, nonce [kipHelloNonceSize]byte, now time.Time) bool
@@ -85,6 +88,9 @@ func (a earlyDummyAddr) Network() string { return string(a) }
 func (a earlyDummyAddr) String() string  { return string(a) }
 
 func buildEarlyClientObfsConn(raw net.Conn, cfg EarlyCodecConfig, table *sudokuobfs.Table) net.Conn {
+	if cfg.PackedUplink {
+		return newPackedUplinkClientObfsConn(raw, table, cfg.PaddingMin, cfg.PaddingMax, cfg.EnablePureDownlink)
+	}
 	base := sudokuobfs.NewConn(raw, table, cfg.PaddingMin, cfg.PaddingMax, false)
 	downlinkReader := newClientDownlinkReader(raw, table, cfg.PaddingMin, cfg.PaddingMax, cfg.EnablePureDownlink)
 	if downlinkReader == nil {
@@ -93,8 +99,13 @@ func buildEarlyClientObfsConn(raw net.Conn, cfg EarlyCodecConfig, table *sudokuo
 	return newDirectionalConn(raw, downlinkReader, base)
 }
 
-func buildEarlyServerObfsConn(raw net.Conn, cfg EarlyCodecConfig, table *sudokuobfs.Table) net.Conn {
-	uplink := sudokuobfs.NewConn(raw, table, cfg.PaddingMin, cfg.PaddingMax, false)
+func buildEarlyServerObfsConn(raw net.Conn, cfg EarlyCodecConfig, table *sudokuobfs.Table, packedUplink bool) net.Conn {
+	var uplink net.Conn
+	if packedUplink {
+		uplink = sudokuobfs.NewPackedConn(raw, table, cfg.PaddingMin, cfg.PaddingMax)
+	} else {
+		uplink = sudokuobfs.NewConn(raw, table, cfg.PaddingMin, cfg.PaddingMax, false)
+	}
 	downlinkWriter, closers := newServerDownlinkWriter(raw, table, cfg.PaddingMin, cfg.PaddingMax, cfg.EnablePureDownlink)
 	return newDirectionalConn(raw, uplink, downlinkWriter, closers...)
 }
@@ -222,12 +233,14 @@ func ProcessEarlyClientPayload(cfg EarlyCodecConfig, tables []*sudokuobfs.Table,
 
 	var firstErr error
 	for _, table := range tables {
-		state, err := processEarlyClientPayloadForTable(cfg, tables, table, payload, allowReplay)
-		if err == nil {
-			return state, nil
-		}
-		if firstErr == nil {
-			firstErr = err
+		for _, packedUplink := range [...]bool{false, true} {
+			state, err := processEarlyClientPayloadForTable(cfg, tables, table, packedUplink, payload, allowReplay)
+			if err == nil {
+				return state, nil
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 	if firstErr == nil {
@@ -236,9 +249,9 @@ func ProcessEarlyClientPayload(cfg EarlyCodecConfig, tables []*sudokuobfs.Table,
 	return nil, firstErr
 }
 
-func processEarlyClientPayloadForTable(cfg EarlyCodecConfig, tables []*sudokuobfs.Table, table *sudokuobfs.Table, payload []byte, allowReplay ReplayAllowFunc) (*EarlyServerState, error) {
+func processEarlyClientPayloadForTable(cfg EarlyCodecConfig, tables []*sudokuobfs.Table, table *sudokuobfs.Table, packedUplink bool, payload []byte, allowReplay ReplayAllowFunc) (*EarlyServerState, error) {
 	mem := newEarlyMemoryConn(payload)
-	obfsConn := buildEarlyServerObfsConn(mem, cfg, table)
+	obfsConn := buildEarlyServerObfsConn(mem, cfg, table, packedUplink)
 	pskC2S, pskS2C := derivePSKDirectionalBases(cfg.PSK)
 	rc, err := crypto.NewRecordConn(obfsConn, cfg.AEAD, pskS2C, pskC2S)
 	if err != nil {
@@ -292,7 +305,7 @@ func processEarlyClientPayloadForTable(cfg EarlyCodecConfig, tables []*sudokuobf
 	}
 
 	respMem := newEarlyMemoryConn(nil)
-	respObfs := buildEarlyServerObfsConn(respMem, cfg, resolvedTable)
+	respObfs := buildEarlyServerObfsConn(respMem, cfg, resolvedTable, packedUplink)
 	respConn, err := crypto.NewRecordConn(respObfs, cfg.AEAD, pskS2C, pskC2S)
 	if err != nil {
 		return nil, fmt.Errorf("server early crypto setup failed: %w", err)
@@ -306,6 +319,7 @@ func processEarlyClientPayloadForTable(cfg EarlyCodecConfig, tables []*sudokuobf
 		UserHash:        userHash,
 		cfg:             cfg,
 		table:           resolvedTable,
+		packedUplink:    packedUplink,
 		sessionC2S:      sessionC2S,
 		sessionS2C:      sessionS2C,
 	}, nil
@@ -315,7 +329,7 @@ func (s *EarlyServerState) WrapConn(raw net.Conn) (net.Conn, error) {
 	if s == nil {
 		return nil, fmt.Errorf("nil server state")
 	}
-	obfsConn := buildEarlyServerObfsConn(raw, s.cfg, s.table)
+	obfsConn := buildEarlyServerObfsConn(raw, s.cfg, s.table, s.packedUplink)
 	rc, err := crypto.NewRecordConn(obfsConn, s.cfg.AEAD, s.sessionS2C, s.sessionC2S)
 	if err != nil {
 		return nil, fmt.Errorf("setup server session crypto failed: %w", err)

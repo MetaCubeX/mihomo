@@ -298,6 +298,9 @@ func newServerDownlinkWriter(raw net.Conn, table *sudoku.Table, paddingMin, padd
 }
 
 func buildClientObfsConn(raw net.Conn, cfg *ProtocolConfig, table *sudoku.Table) net.Conn {
+	if cfg.PackedUplink {
+		return newPackedUplinkClientObfsConn(raw, table, cfg.PaddingMin, cfg.PaddingMax, cfg.EnablePureDownlink)
+	}
 	baseSudoku := sudoku.NewConn(raw, table, cfg.PaddingMin, cfg.PaddingMax, false)
 	downlinkReader := newClientDownlinkReader(raw, table, cfg.PaddingMin, cfg.PaddingMax, cfg.EnablePureDownlink)
 	if downlinkReader == nil {
@@ -306,10 +309,33 @@ func buildClientObfsConn(raw net.Conn, cfg *ProtocolConfig, table *sudoku.Table)
 	return newDirectionalConn(raw, downlinkReader, baseSudoku)
 }
 
-func buildServerObfsConn(raw net.Conn, cfg *ProtocolConfig, table *sudoku.Table, record bool) (*sudoku.Conn, net.Conn) {
-	uplinkSudoku := sudoku.NewConn(raw, table, cfg.PaddingMin, cfg.PaddingMax, record)
+// newPackedUplinkClientObfsConn writes the uplink with the packed layout and reads the
+// downlink exactly like the pure-uplink client does.
+func newPackedUplinkClientObfsConn(raw net.Conn, table *sudoku.Table, paddingMin, paddingMax int, pureDownlink bool) net.Conn {
+	uplink := sudoku.NewPackedConn(raw, table, paddingMin, paddingMax)
+	reader := newClientDownlinkReader(raw, table, paddingMin, paddingMax, pureDownlink)
+	if reader == nil {
+		reader = sudoku.NewConn(raw, table, paddingMin, paddingMax, false)
+	}
+	return newDirectionalConn(raw, reader, uplink, uplink.Flush)
+}
+
+// serverUplinkConn is the server-side uplink decoder: pure (*sudoku.Conn) or packed (*sudoku.PackedConn).
+type serverUplinkConn interface {
+	net.Conn
+	StopRecording()
+	GetBufferedAndRecorded() []byte
+}
+
+func buildServerObfsConn(raw net.Conn, cfg *ProtocolConfig, table *sudoku.Table, packedUplink bool, record bool) (serverUplinkConn, net.Conn) {
+	var uplink serverUplinkConn
+	if packedUplink {
+		uplink = sudoku.NewPackedConnWithRecord(raw, table, cfg.PaddingMin, cfg.PaddingMax, record)
+	} else {
+		uplink = sudoku.NewConn(raw, table, cfg.PaddingMin, cfg.PaddingMax, record)
+	}
 	downlinkWriter, closers := newServerDownlinkWriter(raw, table, cfg.PaddingMin, cfg.PaddingMax, cfg.EnablePureDownlink)
-	return uplinkSudoku, newDirectionalConn(raw, uplinkSudoku, downlinkWriter, closers...)
+	return uplink, newDirectionalConn(raw, uplink, downlinkWriter, closers...)
 }
 
 func isLegacyHTTPMaskMode(mode string) bool {
@@ -422,7 +448,7 @@ func ServerHandshake(rawConn net.Conn, cfg *ProtocolConfig) (net.Conn, *Handshak
 		return nil, nil, susp
 	}
 
-	selectedTable, preRead, err := selectTableByProbe(bufReader, cfg, cfg.tableCandidates())
+	selectedTable, packedUplink, preRead, err := selectTableByProbe(bufReader, cfg, cfg.tableCandidates())
 	if err != nil {
 		combined := make([]byte, 0, len(httpHeaderData)+len(preRead))
 		combined = append(combined, httpHeaderData...)
@@ -431,7 +457,7 @@ func ServerHandshake(rawConn net.Conn, cfg *ProtocolConfig) (net.Conn, *Handshak
 	}
 
 	baseConn := &preBufferedConn{Conn: rawConn, buf: preRead}
-	sConn, obfsConn := buildServerObfsConn(baseConn, cfg, selectedTable, true)
+	sConn, obfsConn := buildServerObfsConn(baseConn, cfg, selectedTable, packedUplink, true)
 
 	seed := ServerAEADSeed(cfg.Key)
 	pskC2S, pskS2C := derivePSKDirectionalBases(seed)

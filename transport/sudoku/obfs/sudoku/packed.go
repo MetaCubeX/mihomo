@@ -1,9 +1,11 @@
 package sudoku
 
 import (
+	"bytes"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 )
 
 const packedProtectedPrefixBytes = 14
@@ -14,6 +16,11 @@ type PackedConn struct {
 	net.Conn
 	table  *Table
 	reader *wireReader
+
+	// Handshake recording (server side), same model as Conn.
+	recorder   *bytes.Buffer
+	recording  atomic.Bool
+	recordLock sync.Mutex
 
 	// Write-side state.
 	writeMu  sync.Mutex
@@ -53,6 +60,12 @@ func (pc *PackedConn) CloseRead() error {
 }
 
 func NewPackedConn(c net.Conn, table *Table, pMin, pMax int) *PackedConn {
+	return NewPackedConnWithRecord(c, table, pMin, pMax, false)
+}
+
+// NewPackedConnWithRecord is NewPackedConn that can also record the wire bytes it reads,
+// so a server can fall back with them when the handshake fails.
+func NewPackedConnWithRecord(c net.Conn, table *Table, pMin, pMax int, record bool) *PackedConn {
 	localRng := newSeededRand()
 
 	pc := &PackedConn{
@@ -73,7 +86,45 @@ func NewPackedConn(c net.Conn, table *Table, pMin, pMax int) *PackedConn {
 	if len(pc.padPool) == 0 {
 		pc.padPool = append(pc.padPool, pc.padMarker)
 	}
+	if record {
+		pc.recorder = new(bytes.Buffer)
+		pc.recording.Store(true)
+	}
 	return pc
+}
+
+func (pc *PackedConn) StopRecording() {
+	if pc == nil {
+		return
+	}
+	pc.recordLock.Lock()
+	pc.recording.Store(false)
+	pc.recorder = nil
+	pc.recordLock.Unlock()
+}
+
+// GetBufferedAndRecorded returns every wire byte read so far that has not been
+// stopped from recording, plus bytes buffered but not yet decoded.
+func (pc *PackedConn) GetBufferedAndRecorded() []byte {
+	if pc == nil {
+		return nil
+	}
+
+	pc.recordLock.Lock()
+	defer pc.recordLock.Unlock()
+
+	var recorded []byte
+	if pc.recorder != nil {
+		recorded = pc.recorder.Bytes()
+	}
+	pending := pc.reader.pending()
+	if len(pending) == 0 {
+		return recorded
+	}
+	full := make([]byte, len(recorded)+len(pending))
+	copy(full, recorded)
+	copy(full[len(recorded):], pending)
+	return full
 }
 
 // appendByte feeds one plaintext byte into the 6-bit accumulator and emits every
@@ -290,6 +341,13 @@ func (pc *PackedConn) Read(p []byte) (int, error) {
 		if len(chunk) > 0 {
 			var consumed int
 			outN, consumed, rErr = pc.decode(p, chunk)
+			if pc.recording.Load() {
+				pc.recordLock.Lock()
+				if pc.recording.Load() && pc.recorder != nil {
+					pc.recorder.Write(chunk[:consumed])
+				}
+				pc.recordLock.Unlock()
+			}
 			pc.reader.discard(consumed)
 		}
 
