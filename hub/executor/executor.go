@@ -178,6 +178,8 @@ func GetGeneral() *config.General {
 		KeepAliveInterval: int(keepalive.KeepAliveInterval() / time.Second),
 		KeepAliveIdle:     int(keepalive.KeepAliveIdle() / time.Second),
 		DisableKeepAlive:  keepalive.DisableKeepAlive(),
+		TCPReceiveBuffer:  dialer.GetTcpReceiveBuffer(),
+		TCPSendBuffer:     dialer.GetTcpSendBuffer(),
 	}
 
 	return general
@@ -399,6 +401,15 @@ func updateGeneral(general *config.General, logging bool) {
 	dialer.SetTcpConcurrent(general.TCPConcurrent)
 	if logging && general.TCPConcurrent {
 		log.Infoln("Use tcp concurrent")
+	}
+
+	dialer.SetTcpReceiveBuffer(general.TCPReceiveBuffer)
+	if logging && runtime.GOOS == "windows" && general.TCPReceiveBuffer > 0 {
+		log.Infoln("Use tcp receive buffer: %d", general.TCPReceiveBuffer)
+	}
+	dialer.SetTcpSendBuffer(general.TCPSendBuffer)
+	if logging && runtime.GOOS == "windows" && general.TCPSendBuffer > 0 {
+		log.Infoln("Use tcp send buffer: %d", general.TCPSendBuffer)
 	}
 
 	inbound.SetTfo(general.InboundTfo)
