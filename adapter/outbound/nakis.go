@@ -226,6 +226,10 @@ func NewNakis(option NakisOption) (*Nakis, error) {
 		half = option.HalfCloseTimeout
 	}
 
+	tr := option.Transport
+	if tr == "" && strings.EqualFold(option.Security, "enc") {
+		tr = "nudp"
+	}
 	cfg := nakis.ClientConfig{
 		Server:           servers,
 		UUID:             option.UUID,
@@ -251,7 +255,7 @@ func NewNakis(option NakisOption) (*Nakis, error) {
 		ShapeUp:          shape,
 		ShapeWait:        time.Duration(wait) * time.Millisecond,
 		HalfCloseTimeout: time.Duration(half) * time.Second,
-		Transport:        option.Transport,
+		Transport:        tr,
 		Security:         option.Security,
 		WSPath:           option.WSPath,
 		WSHost:           option.WSHost,
