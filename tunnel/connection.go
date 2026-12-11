@@ -82,7 +82,7 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 
 		_ = preHandleMetadata(metadata) // error was pre-checked
 		metadata = metadata.Pure()
-		if metadata.Host != "" {
+		if metadata.Host != "" || metadata.DirectDNSHost != "" {
 			// TODO: ResolveUDP may take a long time to block the Process loop
 			//       but we want keep sequence sending so can't open a new goroutine
 			if err := pc.ResolveUDP(s.ctx, metadata); err != nil {
