@@ -273,7 +273,7 @@ func TestNUDPEcho(t *testing.T) {
 	if string(buf[:n]) != "ping" {
 		t.Fatalf("got %q", buf[:n])
 	}
-	if ua, ok := from.(muxAddr); !ok || ua.port != 5353 || ua.host != "127.0.0.1" {
+	if ua, ok := from.(*net.UDPAddr); !ok || ua.Port != 5353 || !ua.IP.Equal(net.IPv4(127, 0, 0, 1)) {
 		t.Fatalf("from %v", from)
 	}
 	if err := pc.Close(); err != nil {

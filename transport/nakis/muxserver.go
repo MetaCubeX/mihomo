@@ -85,6 +85,9 @@ func (p *muxStreamPacket) ReadFrom(b []byte) (int, net.Addr, error) {
 		}
 		port := binary.BigEndian.Uint16(d[:2])
 		n := copy(b, d[2:])
+		if ip := net.ParseIP(p.host); ip != nil {
+			return n, &net.UDPAddr{IP: ip, Port: int(port)}, nil
+		}
 		return n, muxAddr{host: p.host, port: int(port)}, nil
 	}
 }

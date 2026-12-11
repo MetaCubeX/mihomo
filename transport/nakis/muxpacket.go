@@ -79,6 +79,9 @@ func (p *muxPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	case item := <-p.recv:
 		n := copy(b, item.data)
 		PutBuf(item.data)
+		if ip := net.ParseIP(item.from.host); ip != nil {
+			return n, &net.UDPAddr{IP: ip, Port: item.from.port}, nil
+		}
 		return n, item.from, nil
 	case <-p.done:
 		return 0, nil, net.ErrClosed
