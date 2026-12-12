@@ -81,4 +81,4 @@ jobs:
           go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
           go-version: '1.26'
       - name: Test Naive outbound
-        run: go test -race -modfile=naive.mod -mod=readonly -tags with_naive ./adapter ./adapter/outbound ./constant/features
+        run: ./scripts/naive-go.sh test -race -mod=readonly ./adapter ./adapter/outbound ./constant/features
