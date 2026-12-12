@@ -14,12 +14,33 @@ type Tunnel interface {
 	Proxies() map[string]C.Proxy
 }
 
+type dialChainKey struct{}
+
+type dialChainNode struct {
+	name string
+	prev *dialChainNode
+}
+
+func pushDialChain(ctx context.Context, name string) (context.Context, error) {
+	head, _ := ctx.Value(dialChainKey{}).(*dialChainNode)
+	for n := head; n != nil; n = n.prev {
+		if n.name == name {
+			return nil, fmt.Errorf("circular dialer-proxy dependency detected at [%s]", name)
+		}
+	}
+	return context.WithValue(ctx, dialChainKey{}, &dialChainNode{name: name, prev: head}), nil
+}
+
 type byNameProxyDialer struct {
 	proxyName string
 	tunnel    C.Tunnel
 }
 
 func (d byNameProxyDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	ctx, err := pushDialChain(ctx, d.proxyName)
+	if err != nil {
+		return nil, err
+	}
 	tunnel, _ := d.tunnel.(Tunnel)
 	if tunnel == nil {
 		return nil, fmt.Errorf("tunnel is invalid, must be proxydialer.Tunnel, but got: %T", d.tunnel)
@@ -33,6 +54,10 @@ func (d byNameProxyDialer) DialContext(ctx context.Context, network, address str
 }
 
 func (d byNameProxyDialer) ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort) (net.PacketConn, error) {
+	ctx, err := pushDialChain(ctx, d.proxyName)
+	if err != nil {
+		return nil, err
+	}
 	tunnel, _ := d.tunnel.(Tunnel)
 	if tunnel == nil {
 		return nil, fmt.Errorf("tunnel is invalid, must be proxydialer.Tunnel, but got: %T", d.tunnel)
