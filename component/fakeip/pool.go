@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 
@@ -88,10 +89,19 @@ func (p *Pool) IPNet() netip.Prefix {
 
 // CloneFrom clone cache from old pool
 func (p *Pool) CloneFrom(o *Pool) {
-	p.mux.Lock()
-	defer p.mux.Unlock()
+	if o == nil || p == o {
+		return
+	}
 
-	o.mux.Lock()
+	// Acquire both mutexes in a canonical address order to avoid AB-BA deadlocks.
+	if uintptr(unsafe.Pointer(p)) < uintptr(unsafe.Pointer(o)) {
+		p.mux.Lock()
+		o.mux.Lock()
+	} else {
+		o.mux.Lock()
+		p.mux.Lock()
+	}
+	defer p.mux.Unlock()
 	defer o.mux.Unlock()
 
 	o.store.CloneTo(p.store)
@@ -119,6 +129,9 @@ func (p *Pool) get(host string) netip.Addr {
 }
 
 func (p *Pool) FlushFakeIP() error {
+	p.mux.Lock()
+	defer p.mux.Unlock()
+
 	err := p.store.FlushFakeIP()
 	if err == nil {
 		p.cycle = false
@@ -128,6 +141,9 @@ func (p *Pool) FlushFakeIP() error {
 }
 
 func (p *Pool) StoreState() {
+	p.mux.Lock()
+	defer p.mux.Unlock()
+
 	if s, ok := p.store.(*cachefileStore); ok {
 		s.PutByHost(offsetKey, p.offset)
 		if p.cycle {
