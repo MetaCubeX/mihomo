@@ -120,6 +120,30 @@ func (hc *HealthCheck) touch() {
 	hc.lastTouch.Store(time.Now())
 }
 
+func (hc *HealthCheck) snapshotExtra() map[string]*extraOption {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+
+	if len(hc.extra) == 0 {
+		return nil
+	}
+	snapshot := make(map[string]*extraOption, len(hc.extra))
+	for url, opt := range hc.extra {
+		var filtersCopy map[string]struct{}
+		if len(opt.filters) != 0 {
+			filtersCopy = make(map[string]struct{}, len(opt.filters))
+			for f := range opt.filters {
+				filtersCopy[f] = struct{}{}
+			}
+		}
+		snapshot[url] = &extraOption{
+			expectedStatus: opt.expectedStatus,
+			filters:        filtersCopy,
+		}
+	}
+	return snapshot
+}
+
 func (hc *HealthCheck) check() {
 	if len(hc.proxies) == 0 {
 		return
@@ -136,10 +160,8 @@ func (hc *HealthCheck) check() {
 		hc.execute(b, hc.url, id, option)
 
 		// execute extra health check
-		if len(hc.extra) != 0 {
-			for url, option := range hc.extra {
-				hc.execute(b, url, id, option)
-			}
+		for url, opt := range hc.snapshotExtra() {
+			hc.execute(b, url, id, opt)
 		}
 		_ = b.Wait()
 		log.Debugln("Finish A Health Checking {%s}", id)
@@ -164,7 +186,12 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 				filters = append(filters, filter)
 			}
 
-			filterReg = regexp2.MustCompile(strings.Join(filters, "|"), regexp2.None)
+			var err error
+			filterReg, err = regexp2.Compile(strings.Join(filters, "|"), regexp2.None)
+			if err != nil {
+				log.Warnln("invalid health check filter regex for %s: %s", url, err)
+				return
+			}
 		}
 	}
 
