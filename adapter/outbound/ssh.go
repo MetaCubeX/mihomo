@@ -46,7 +46,7 @@ func (s *Ssh) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, 
 	if err != nil {
 		return nil, err
 	}
-	c, err := client.DialContext(ctx, "tcp", metadata.RemoteAddress())
+	c, err := client.DialContext(ctx, "tcp", metadata.Pure().RemoteAddress())
 	if err != nil {
 		return nil, err
 	}
