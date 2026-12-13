@@ -1,6 +1,7 @@
 package inbound
 
 import (
+	"fmt"
 	"net"
 	"os"
 
@@ -10,14 +11,35 @@ import (
 
 const SupportNamedPipe = true
 
-// windowsSDDL is the Security Descriptor set on the namedpipe.
-// It provides read/write access to all users and the local system.
-const windowsSDDL = "D:PAI(A;OICI;GWGR;;;BU)(A;OICI;GWGR;;;SY)"
+// systemSDDL is the fallback Security Descriptor set on the namedpipe.
+// It provides read/write access only to the local system.
+const systemSDDL = "D:PAI(A;OICI;GWGR;;;SY)"
+
+// defaultWindowsSDDL builds the default Security Descriptor for the namedpipe,
+// restricting read/write access to the current process user SID and local system.
+func defaultWindowsSDDL() string {
+	token, err := windows.OpenCurrentProcessToken()
+	if err != nil {
+		return systemSDDL
+	}
+	defer token.Close()
+
+	tokenUser, err := token.GetTokenUser()
+	if err != nil || tokenUser == nil || tokenUser.User.Sid == nil {
+		return systemSDDL
+	}
+
+	sid := tokenUser.User.Sid.String()
+	if sid == "" || sid == "S-1-5-18" {
+		return systemSDDL
+	}
+	return fmt.Sprintf("D:PAI(A;OICI;GWGR;;;%s)(A;OICI;GWGR;;;SY)", sid)
+}
 
 func ListenNamedPipe(path string) (net.Listener, error) {
 	sddl := os.Getenv("LISTEN_NAMEDPIPE_SDDL")
 	if sddl == "" {
-		sddl = windowsSDDL
+		sddl = defaultWindowsSDDL()
 	}
 	securityDescriptor, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
