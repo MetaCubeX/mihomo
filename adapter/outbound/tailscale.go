@@ -222,12 +222,25 @@ func (t *Tailscale) watchBackendState() {
 		t.setBackendInitialized(err)
 		return
 	}
-	watcher, err := lc.WatchIPNBus(t.ctx, ipn.NotifyInitialState)
+	target, parseErr := netip.ParseAddr(t.option.ExitNode)
+	mask := ipn.NotifyInitialState
+	if parseErr == nil {
+		mask |= ipn.NotifyPeerChanges
+	}
+	watcher, err := lc.WatchIPNBus(t.ctx, mask)
 	if err != nil {
 		t.setBackendInitialized(err)
 		return
 	}
 	defer watcher.Close()
+	if parseErr == nil {
+		err := t.waitFixedIP(lc, target, watcher.Next)
+		if err != nil && t.ctx.Err() == nil {
+			log.Warnln("[Tailscale](%s) fixed exit initialization failed: %v", t.Name(), err)
+		}
+		t.setBackendInitialized(err)
+		return
+	}
 
 	backendInitialized := false
 	exitNodeNeedsStatus := tailscaleExitNodeNeedsStatus(t.option)
