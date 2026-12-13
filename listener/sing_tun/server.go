@@ -38,6 +38,7 @@ import (
 
 var InterfaceName = "Meta"
 var EnforceBindInterface = false
+var interfaceByName = net.InterfaceByName
 
 type Listener struct {
 	closed  bool
@@ -610,6 +611,27 @@ func (l *Listener) OnReload() {
 	if l.cDialerInterfaceFinder != nil {
 		dialer.DefaultInterfaceFinder.CompareAndSwap(nil, l.cDialerInterfaceFinder)
 	}
+}
+
+// InterfaceAlive reports whether the underlying TUN network interface is still
+// present and up in the OS. When using an externally supplied FileDescriptor
+// (e.g. Android VpnService), it always returns true because the interface
+// lifecycle is managed externally.
+func (l *Listener) InterfaceAlive() bool {
+	if l == nil || l.closed {
+		return false
+	}
+	if l.options.FileDescriptor > 0 {
+		return true
+	}
+	if l.tunName == "" {
+		return false
+	}
+	ifi, err := interfaceByName(l.tunName)
+	if err != nil {
+		return false
+	}
+	return ifi.Flags&net.FlagUp != 0
 }
 
 type cDialerInterfaceFinder struct {
