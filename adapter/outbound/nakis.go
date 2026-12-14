@@ -49,7 +49,6 @@ type NakisOption struct {
 	ShapeUp          string `proxy:"shape-up,omitempty"`
 	ShapeWait        int    `proxy:"shape-wait,omitempty"`
 	HalfCloseTimeout int    `proxy:"half-close-timeout,omitempty"`
-	UDPJitter        *int   `proxy:"udp-jitter,omitempty"`
 }
 
 func (t *Nakis) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
@@ -143,8 +142,8 @@ func NewNakis(option NakisOption) (*Nakis, error) {
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 
 	useTLS := true
-	if option.TLS != nil {
-		useTLS = *option.TLS
+	if option.TLS != nil && !*option.TLS {
+		return nil, fmt.Errorf("nakis: plaintext mode is gone")
 	}
 	sni := option.SNI
 	if sni == "" && net.ParseIP(option.Server) == nil {
@@ -207,15 +206,12 @@ func NewNakis(option NakisOption) (*Nakis, error) {
 	if option.SendPack != 0 {
 		pack = option.SendPack
 	}
-	tail, quiet, jitter := 512, 4, 8
+	tail, quiet := 512, 4
 	if option.SendTail != nil {
 		tail = *option.SendTail
 	}
 	if option.SendQuiet != nil {
 		quiet = *option.SendQuiet
-	}
-	if option.UDPJitter != nil {
-		jitter = *option.UDPJitter
 	}
 	wait := 20
 	if option.ShapeWait != 0 {
@@ -251,7 +247,6 @@ func NewNakis(option NakisOption) (*Nakis, error) {
 		ShapeUp:          shape,
 		ShapeWait:        time.Duration(wait) * time.Millisecond,
 		HalfCloseTimeout: time.Duration(half) * time.Second,
-		UDPJitter:        time.Duration(jitter) * time.Millisecond,
 	}
 	client, err := nakis.NewClient(cfg)
 	if err != nil {

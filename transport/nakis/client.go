@@ -45,7 +45,6 @@ type ClientConfig struct {
 	ShapeWait time.Duration
 
 	HalfCloseTimeout time.Duration
-	UDPJitter        time.Duration
 
 	noWarm bool
 }
@@ -216,7 +215,6 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if cfg.HalfCloseTimeout <= 0 {
 		cfg.HalfCloseTimeout = 120 * time.Second
 	}
-	cfg.UDPJitter = minDur(maxDur(cfg.UDPJitter, 0), 200*time.Millisecond)
 	if len(cfg.ShapeUp) > ShapeSlots {
 		return nil, fmt.Errorf("shape_up takes at most %d ranges", ShapeSlots)
 	}
@@ -425,7 +423,7 @@ func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
 	}
 	return &clientPacketConn{
 		Client:     c,
-		udpSession: newUDPSession(pc.tun, true, c.drainWindow(), c.cfg.UDPJitter, 0),
+		udpSession: newUDPSession(pc.tun, true, c.drainWindow(), 0, 0),
 		uses:       pc.uses,
 	}, nil
 }

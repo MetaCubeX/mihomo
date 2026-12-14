@@ -33,7 +33,6 @@ type ServerConfig struct {
 	SendQuiet int
 
 	UDP            bool
-	UDPJitter      time.Duration
 	UDPIdleTimeout time.Duration
 }
 
@@ -89,7 +88,6 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.UDPIdleTimeout <= 0 {
 		cfg.UDPIdleTimeout = 300 * time.Second
 	}
-	cfg.UDPJitter = minDur(maxDur(cfg.UDPJitter, 0), 200*time.Millisecond)
 	return &Server{
 		cfg:   cfg,
 		guard: NewGuard(id),
@@ -419,7 +417,7 @@ func (s *Server) serveUoT(ctx context.Context, mc *Tunnel, h Handler) bool {
 	if err := sendWithPad(mc, CozyByte); err != nil {
 		return false
 	}
-	u := newUDPSession(mc, false, ServerDrain, s.cfg.UDPJitter, s.cfg.UDPIdleTimeout)
+	u := newUDPSession(mc, false, ServerDrain, 0, s.cfg.UDPIdleTimeout)
 	h.HandleUDP(ctx, mc.RemoteAddr(), u)
 	return u.Reusable()
 }

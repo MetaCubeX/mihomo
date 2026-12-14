@@ -113,7 +113,6 @@ func startVPS(t *testing.T, useTLS, udp bool) (*testVPS, string) {
 		SendTail:         512,
 		SendQuiet:        0,
 		UDP:              udp,
-		UDPJitter:        0,
 	})
 	if err != nil {
 		t.Fatal(err)

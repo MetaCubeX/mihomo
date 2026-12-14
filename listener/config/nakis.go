@@ -21,7 +21,6 @@ type NakisServer struct {
 	SendTail         int    `json:"send-tail,omitempty"`
 	SendQuiet        int    `json:"send-quiet,omitempty"`
 	UDP              bool   `json:"udp"`
-	UDPJitter        int    `json:"udp-jitter,omitempty"`
 	UDPIdleTimeout   int    `json:"udp-idle-timeout,omitempty"`
 }
 

@@ -110,7 +110,7 @@ func (b *Box) Dispose() {
 
 const simmerTick = 250 * time.Microsecond
 
-const lullGap = 40 * time.Microsecond
+const lullGap = 36 * time.Microsecond
 
 type Range struct{ Min, Max int }
 
