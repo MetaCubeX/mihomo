@@ -125,8 +125,7 @@ func newTunnelTestTable(t *testing.T, key string) *ProtocolConfig {
 	cfg.Key = key
 	cfg.AEADMethod = "chacha20-poly1305"
 	cfg.Table = tables[0]
-	cfg.PaddingMin = 0
-	cfg.PaddingMax = 0
+	cfg.PaddingRate = 0
 	cfg.HandshakeTimeoutSeconds = 5
 	cfg.EnablePureDownlink = true
 	cfg.DisableHTTPMask = false

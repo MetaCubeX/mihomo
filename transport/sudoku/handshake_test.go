@@ -104,8 +104,7 @@ func newPackedConfig(table *sudokuobfs.Table) *ProtocolConfig {
 	cfg := DefaultConfig()
 	cfg.Key = "sudoku-test-key"
 	cfg.Table = table
-	cfg.PaddingMin = 10
-	cfg.PaddingMax = 30
+	cfg.PaddingRate = 0.30
 	cfg.EnablePureDownlink = false
 	cfg.ServerAddress = "example.com:443"
 	cfg.DisableHTTPMask = true
