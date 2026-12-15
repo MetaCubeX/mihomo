@@ -8,6 +8,7 @@ import (
 	. "github.com/metacubex/mihomo/common/convert"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // https://v2.hysteria.network/zh/docs/developers/URI-Scheme/
@@ -470,4 +471,27 @@ func TestConvertsV2RayTrojanHTTPUpgrade(t *testing.T) {
 
 	_, err = adapter.ParseProxy(proxies[0])
 	assert.NoError(t, err)
+}
+
+func TestConvertsV2RaySSLegacyBase64(t *testing.T) {
+	plain := "aes-256-gcm:~~~~@192.0.2.1:8888"
+	for name, enc := range map[string]*base64.Encoding{
+		"padded":       base64.StdEncoding,
+		"unpadded":     base64.RawStdEncoding,
+		"url-padded":   base64.URLEncoding,
+		"url-unpadded": base64.RawURLEncoding,
+	} {
+		t.Run(name, func(t *testing.T) {
+			proxies, err := ConvertsV2Ray([]byte("ss://" + enc.EncodeToString([]byte(plain)) + "#ss-legacy"))
+			require.NoError(t, err)
+			require.Len(t, proxies, 1)
+			assert.Equal(t, "192.0.2.1", proxies[0]["server"])
+			assert.Equal(t, "8888", proxies[0]["port"])
+			assert.Equal(t, "aes-256-gcm", proxies[0]["cipher"])
+			assert.Equal(t, "~~~~", proxies[0]["password"])
+
+			_, err = adapter.ParseProxy(proxies[0])
+			assert.NoError(t, err)
+		})
+	}
 }
