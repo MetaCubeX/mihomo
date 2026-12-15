@@ -65,6 +65,43 @@ func TestConvertsV2Ray_hysteria2AuthUserinfo(t *testing.T) {
 	}
 }
 
+func TestConvertsV2Ray_socksHTTPUserinfo(t *testing.T) {
+	tests := []struct {
+		name     string
+		uri      string
+		typ      string
+		username string
+		password string
+	}{
+		{"plain", "socks5://user:pass@192.0.2.1:1080#s", "socks5", "user", "pass"},
+		{"escaped password", "socks5://user:p%40ss%2Fw%3Ard@192.0.2.1:1080#s", "socks5", "user", "p@ss/w:rd"},
+		{"colon in password", "socks5h://user:pa:ss@192.0.2.1:1080#s", "socks5", "user", "pa:ss"},
+		{"escaped username", "socks://us%40er:pass@192.0.2.1:1080#s", "socks5", "us@er", "pass"},
+		{"username only", "http://user@192.0.2.1:8080#h", "http", "user", ""},
+		{"escaped colon in username only", "socks5://us%3Aer@192.0.2.1:1080#s", "socks5", "us:er", ""},
+		{"base64 userpass", "socks5://" + base64.StdEncoding.EncodeToString([]byte("user:pass")) + "@192.0.2.1:1080#s", "socks5", "user", "pass"},
+		{"base64 userpass unpadded", "socks5://" + base64.RawStdEncoding.EncodeToString([]byte("user:p@ss")) + "@192.0.2.1:1080#s", "socks5", "user", "p@ss"},
+		{"base64 empty auth", "socks5://Og==@192.0.2.1:1080#s", "socks5", "", ""},
+		{"base64 without colon", "socks5://dG9rZW4@192.0.2.1:1080#s", "socks5", "dG9rZW4", ""},
+		{"no auth", "socks5://192.0.2.1:1080#s", "socks5", "", ""},
+		{"empty password", "http://user:@192.0.2.1:8080#h", "http", "user", ""},
+		{"https", "https://user:p%25ss@192.0.2.1:8443#h", "http", "user", "p%ss"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			proxies, err := ConvertsV2Ray([]byte(tc.uri))
+			if !assert.NoError(t, err) || !assert.Len(t, proxies, 1) {
+				return
+			}
+			assert.Equal(t, tc.typ, proxies[0]["type"])
+			assert.Equal(t, tc.username, proxies[0]["username"])
+			assert.Equal(t, tc.password, proxies[0]["password"])
+			_, err = adapter.ParseProxy(proxies[0])
+			assert.NoError(t, err)
+		})
+	}
+}
+
 func TestConvertsV2Ray_hysteria2PortHopping(t *testing.T) {
 	uri := "hysteria2://letmein@example.com:443,5000-6000/?sni=example.com#hop"
 	proxies, err := ConvertsV2Ray([]byte(uri))
