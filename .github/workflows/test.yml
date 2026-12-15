@@ -89,6 +89,14 @@ jobs:
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
         with:
           go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
-          go-version: '1.26'
+          # sing-box v1.15.0-beta.1 requires Go 1.26.11.
+          go-version: '1.26.11'
       - name: Test Naive outbound
         run: ./scripts/naive-go.sh test -race -mod=readonly ./adapter ./adapter/outbound ./constant/features
+      - name: Build loopback interoperability binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/naive-interop-bin"
+          GOBIN="$RUNNER_TEMP/naive-interop-bin" go install -tags with_quic github.com/sagernet/sing-box/cmd/sing-box@v1.15.0-beta.1
+          ./scripts/naive-go.sh build -o "$RUNNER_TEMP/naive-interop-bin/mihomo" .
+      - name: Test HTTP/2 and HTTP/3 interoperability
+        run: python3 scripts/naive-interop.py --mihomo "$RUNNER_TEMP/naive-interop-bin/mihomo" --sing-box "$RUNNER_TEMP/naive-interop-bin/sing-box"
