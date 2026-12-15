@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 )
@@ -182,5 +183,89 @@ func TestRelayHalfCloseActivityResetsIdleTimeout(t *testing.T) {
 		requireRelayData(t, left, right, byte(i))
 	}
 	requireRelayStopped(t, done)
+	requireRelayEOF(t, left)
+}
+
+// blockingRelayConn models a logical stream whose Write only returns after Close.
+// The timeout must close it to unblock the copy goroutine.
+type blockingRelayConn struct {
+	net.Conn
+	blocked chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (c *blockingRelayConn) Write(p []byte) (int, error) {
+	select {
+	case <-c.blocked:
+	default:
+		close(c.blocked)
+	}
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c *blockingRelayConn) CloseWrite() error { return c.Conn.(*net.TCPConn).CloseWrite() }
+func (c *blockingRelayConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+type closeWriteErrorConn struct{ net.Conn }
+
+func (c *closeWriteErrorConn) CloseWrite() error { return errors.New("simulated CloseWrite failure") }
+
+func TestRelayHalfCloseUnblocksPendingWrite(t *testing.T) {
+	left, relayLeft := relayTCPPair(t)
+	right, relayRight := relayTCPPair(t)
+	blocked := &blockingRelayConn{Conn: relayLeft, blocked: make(chan struct{}), closed: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RelayWithHalfCloseTimeout(blocked, relayRight, time.Second, 0)
+	}()
+	defer func() {
+		left.Close()
+		right.Close()
+		blocked.Close()
+		relayRight.Close()
+	}()
+	if err := left.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	requireRelayEOF(t, right)
+	if _, err := right.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-blocked.blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("write did not block")
+	}
+	requireRelayStopped(t, done)
+	select {
+	case <-blocked.closed:
+	default:
+		t.Fatal("timed out relay did not close the blocked stream")
+	}
+}
+
+func TestRelayHalfCloseWriteFailureClosesBoth(t *testing.T) {
+	left, relayLeft := relayTCPPair(t)
+	right, relayRight := relayTCPPair(t)
+	defer left.Close()
+	defer right.Close()
+	defer relayLeft.Close()
+	defer relayRight.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RelayWithHalfCloseTimeout(relayLeft, &closeWriteErrorConn{relayRight}, time.Second, 0)
+	}()
+	if err := left.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	requireRelayStopped(t, done)
+	requireRelayEOF(t, right)
 	requireRelayEOF(t, left)
 }
