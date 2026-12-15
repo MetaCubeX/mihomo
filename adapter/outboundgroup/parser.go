@@ -75,12 +75,24 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 		if err := decoder.Decode(config, &fallbackOption); err != nil {
 			return nil, err
 		}
+		if fallbackOption.DestinationTLSProbe {
+			if !fallbackOption.DestinationAware {
+				return nil, fmt.Errorf("%s: destination-tls-probe requires destination-aware", groupName)
+			}
+			if groupOption.EmptyFallback != "" && groupOption.EmptyFallback != "REJECT" {
+				return nil, fmt.Errorf("%s: destination-tls-probe requires REJECT as its empty fallback", groupName)
+			}
+			groupOption.EmptyFallback = "REJECT"
+		}
 		if fallbackOption.DestinationAware {
 			ps, err := getProxies(proxyMap, groupOption.Proxies)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", groupName, err)
 			}
-			if len(groupOption.Use) != 0 || groupOption.IncludeAll || groupOption.IncludeAllProxies || groupOption.IncludeAllProviders || !destinationCandidates(ps) {
+			if len(groupOption.Use) != 0 || groupOption.IncludeAll || groupOption.IncludeAllProxies || groupOption.IncludeAllProviders || !destinationCandidates(ps, fallbackOption.DestinationTLSProbe) {
+				if fallbackOption.DestinationTLSProbe {
+					return nil, fmt.Errorf("%s: destination-tls-probe requires two distinct explicit HTTP CONNECT, SOCKS5, Hysteria2, VLESS or VMess proxies; VLESS/VMess require TCP or WebSocket; DIRECT, dialer-proxy, TCP fast open and multiplexing are not supported", groupName)
+				}
 				return nil, fmt.Errorf("%s: destination-aware fallback requires two distinct explicit direct, HTTP CONNECT or SOCKS5 outbounds without dialer-proxy, TCP fast open or multiplexing", groupName)
 			}
 		}

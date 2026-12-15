@@ -15,7 +15,8 @@ import (
 )
 
 type FallbackOption struct {
-	DestinationAware bool `group:"destination-aware,omitempty"`
+	DestinationAware    bool `group:"destination-aware,omitempty"`
+	DestinationTLSProbe bool `group:"destination-tls-probe,omitempty"`
 }
 
 type Fallback struct {
@@ -186,8 +187,9 @@ func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyF
 	}
 	if fallbackOption.DestinationAware {
 		proxies := f.GetProxies(false)
-		if destinationCandidates(proxies) {
+		if destinationCandidates(proxies, fallbackOption.DestinationTLSProbe) {
 			f.destination = newDestinationFallback([2]C.Proxy{proxies[0], proxies[1]})
+			f.destination.tlsProbe = fallbackOption.DestinationTLSProbe
 		}
 	}
 	return f, nil

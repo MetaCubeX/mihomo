@@ -51,6 +51,37 @@ configured URL and schedule. The ordinary controller schema is sufficient
 for clients to display the fallback group and report the winning
 connection's proxy chain.
 
+## Optional TLS probes for additional proxy protocols
+
+Set `destination-tls-probe: true` with `destination-aware: true` to compare
+two explicitly named proxies on named HTTPS destinations. Candidates may
+be HTTP CONNECT, SOCKS5, Hysteria2, VLESS or VMess. VLESS and VMess are
+limited to TCP and WebSocket transports. DIRECT, dialer chains, TCP Fast
+Open, multiplexing and dynamically selected candidates are excluded.
+The empty-group fallback is REJECT.
+
+```yaml
+proxy-groups:
+  - name: adaptive
+    type: fallback
+    destination-aware: true
+    destination-tls-probe: true
+    proxies: [my-hysteria2, my-vless]
+rules:
+  - MATCH,adaptive
+```
+
+On a cache miss for a domain on TCP port 443, both proxies may see the
+destination and receive a certificate-verified TLS handshake. Neither
+probe sends an HTTP request or forwards user payload. After a successful
+probe the client receives a new connection through the winning proxy.
+Probes and the fresh dial share the existing adaptive deadline; if they
+do not yield a connection, ordinary fallback still applies within the
+configured proxy group. A successful TLS handshake does not establish
+HTTP health, throughput or the geographic location of an exit. Other
+ports, IP literals, UDP, explicit rules and fixed selections keep the
+existing behavior. The preference cache remains memory-only.
+
 ## Verification
 
 ```sh
