@@ -9,9 +9,11 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/metacubex/mihomo/common/contextutils"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -221,12 +223,28 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		UdpMTU:             option.UdpMTU,
 		ServerAddress:      M.ParseSocksaddr(addr),
 		PacketListener:     outbound.dialer,
-		QuicDialer: qtls.QuicDialerFunc(func(ctx context.Context, addr string, dialer qtls.PacketDialer, tlsCfg *tls.Config, cfg *quic.Config, early bool) (net.PacketConn, *quic.Conn, error) {
+		QuicDialer: qtls.QuicDialerFunc(func(ctx context.Context, addr string, packetDialer qtls.PacketDialer, tlsCfg *tls.Config, cfg *quic.Config, early bool) (net.PacketConn, *quic.Conn, error) {
+			var network context.Context
+			if option.DialerProxy != "" {
+				network = dialer.NetworkContext()
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				defer cancel()
+				stop := contextutils.AfterFunc(network, cancel)
+				defer stop()
+			}
 			err := echConfig.ClientHandle(ctx, tlsCfg)
 			if err != nil {
 				return nil, nil, err
 			}
-			return common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
+			pc, conn, err := common.DialQuic(ctx, addr, outbound.DialOptions(), packetDialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
+			if err == nil && network != nil {
+				// The proxy's UDP path can go stale while QUIC still appears active.
+				// Close only this connection, never a replacement on the new network.
+				stop := contextutils.AfterFunc(network, func() { _ = conn.CloseWithError(0, "") })
+				contextutils.AfterFunc(conn.Context(), func() { stop() })
+			}
+			return pc, conn, err
 		}),
 		SetBBRCongestion: func(quicConn *quic.Conn) {
 			common.SetCongestionController(quicConn, "bbr", option.CWND, option.BBRProfile)
