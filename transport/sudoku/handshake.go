@@ -298,8 +298,8 @@ func newServerDownlinkWriter(raw net.Conn, table *sudoku.Table, paddingMin, padd
 }
 
 func buildClientObfsConn(raw net.Conn, cfg *ProtocolConfig, table *sudoku.Table) net.Conn {
-	baseSudoku := sudoku.NewConn(raw, table, cfg.PaddingMin, cfg.PaddingMax, false)
-	downlinkReader := newClientDownlinkReader(raw, table, cfg.PaddingMin, cfg.PaddingMax, cfg.EnablePureDownlink)
+	baseSudoku := sudoku.NewConn(raw, table, 0, cfg.paddingMax(), false)
+	downlinkReader := newClientDownlinkReader(raw, table, 0, cfg.paddingMax(), cfg.EnablePureDownlink)
 	if downlinkReader == nil {
 		return baseSudoku
 	}
@@ -307,8 +307,8 @@ func buildClientObfsConn(raw net.Conn, cfg *ProtocolConfig, table *sudoku.Table)
 }
 
 func buildServerObfsConn(raw net.Conn, cfg *ProtocolConfig, table *sudoku.Table, record bool) (*sudoku.Conn, net.Conn) {
-	uplinkSudoku := sudoku.NewConn(raw, table, cfg.PaddingMin, cfg.PaddingMax, record)
-	downlinkWriter, closers := newServerDownlinkWriter(raw, table, cfg.PaddingMin, cfg.PaddingMax, cfg.EnablePureDownlink)
+	uplinkSudoku := sudoku.NewConn(raw, table, 0, cfg.paddingMax(), record)
+	downlinkWriter, closers := newServerDownlinkWriter(raw, table, 0, cfg.paddingMax(), cfg.EnablePureDownlink)
 	return uplinkSudoku, newDirectionalConn(raw, uplinkSudoku, downlinkWriter, closers...)
 }
 
@@ -465,7 +465,7 @@ func ServerHandshake(rawConn net.Conn, cfg *ProtocolConfig) (net.Conn, *Handshak
 		return nil, nil, &SuspiciousError{Err: fmt.Errorf("resolve table hint failed: %w", err), Conn: &prefixedRecorderConn{Conn: sConn, prefix: httpHeaderData}}
 	}
 	if resolvedTable != selectedTable {
-		downlinkWriter, closers := sudoku.NewServerDownlinkWriter(baseConn, resolvedTable.OppositeDirection(), cfg.PaddingMin, cfg.PaddingMax, cfg.EnablePureDownlink)
+		downlinkWriter, closers := sudoku.NewServerDownlinkWriter(baseConn, resolvedTable.OppositeDirection(), 0, cfg.paddingMax(), cfg.EnablePureDownlink)
 		switchable, ok := obfsConn.(*directionalConn)
 		if !ok {
 			return nil, nil, &SuspiciousError{Err: fmt.Errorf("switch downlink writer failed"), Conn: &prefixedRecorderConn{Conn: sConn, prefix: httpHeaderData}}

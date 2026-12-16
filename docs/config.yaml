@@ -1686,28 +1686,30 @@ proxies: # socks5
     # 一个 base64 字符串用于微调网络行为
     # traffic-pattern: ""
 
-  # sudoku
+  # sudoku，v1 与 v2 共用：出站填写 server-key 即为 v2，不填为 v1
   - name: sudoku
     type: sudoku
     server: server_ip/domain # 1.2.3.4 or domain
     port: 443 
-    key: "<client_key>" # 如果你使用sudoku生成的ED25519密钥对，请填写密钥对中的私钥，否则填入和服务端相同的uuid
-    aead-method: chacha20-poly1305 # 可选：chacha20-poly1305、aes-128-gcm、none（不建议；none 不提供 AEAD 保护）
-    padding-min: 2 # 最小填充率（0-100）
-    padding-max: 7 # 最大填充率（0-100，必须 >= padding-min）
-    table-type: prefer_ascii    # 可选值：prefer_ascii、prefer_entropy、up_ascii_down_entropy、up_entropy_down_ascii
-    # custom-table: xpxvvpvv    # 可选，自定义字节布局，必须包含2个x、2个p、4个v，可随意组合；只对 entropy 方向生效
-    # custom-tables: ["xpxvvpvv", "vxpvxvvp"] # 可选，自定义字节布局列表（x/v/p），非空时覆盖 custom-table
-    # multiplex: "off" # 可选：off（默认）、auto（仅复用 HTTPMask 底层连接）、on（在原始 TCP 或 HTTPMask 上启用 Sudoku 单会话多目标 mux）
-    # 推荐：使用 httpmask 对象统一管理 HTTPMask 相关字段：
+    key: "<client_key>" # v1：sudoku 生成的 ED25519 密钥对的私钥，或与服务端相同的 uuid；v2：用户私钥（mihomo generate sudoku-v2-user 的 PrivateKey）
+    # server-key: "<server_public_key>" # 仅 v2：服务端公钥（mihomo generate sudoku-v2-keypair 的 PublicKey），填写即为 v2
+    aead-method: chacha20-poly1305 # 仅 v1：chacha20-poly1305、aes-128-gcm、none（不建议；none 不提供 AEAD 保护）
+    # padding-rate: 0 # v1 与 v2 通用：填充率，0-1，默认 0。每次写入在 0 到该值之间随机取一个填充概率
+    # udp-mode: "on" # 仅 v2：on（默认，UDP 走原生 UDP/QUIC）、off（UDP 也走 TCP 会话）、force（TCP 与 UDP 都走原生 UDP/QUIC）
+    # conns: 2 # 仅 v2：会话池大小，默认 2
+    table-type: prefer_ascii # v1：prefer_ascii、prefer_entropy、up_ascii_down_entropy、up_entropy_down_ascii；v2：只能 prefer_ascii 或 prefer_entropy，整条会话统一
+    # custom-table: xpxvvpvv    # 仅 v1：自定义字节布局，必须包含2个x、2个p、4个v，可随意组合；只对 entropy 方向生效
+    # custom-tables: ["xpxvvpvv", "vxpvxvvp"] # 仅 v1：自定义字节布局列表（x/v/p），非空时覆盖 custom-table
+    # multiplex: "off" # 仅 v1：off（默认）、auto（仅复用 HTTPMask 底层连接）、on（在原始 TCP 或 HTTPMask 上启用 Sudoku 单会话多目标 mux）
+    # 推荐：使用 httpmask 对象统一管理 HTTPMask 相关字段（v1 默认开启；v2 写出本项且未 disable 时才开启，且只认 disable、tls、host）：
     httpmask:
       disable: false # true 禁用所有 HTTP 伪装/隧道
-      mode: legacy # 可选：legacy（默认）、stream（split-stream）、poll、auto（先 stream 再 poll）、ws（WebSocket 隧道）
+      mode: legacy # 仅 v1：legacy（默认）、stream（split-stream）、poll、auto（先 stream 再 poll）、ws（WebSocket 隧道）
       # tls: true # 可选：按需开启 HTTPS/WSS
-      # host: "" # 可选：覆盖 Host/SNI（支持 example.com 或 example.com:443）；仅在 mode 为 stream/poll/auto/ws 时生效
-      # path-root: "" # 可选：HTTP 隧道端点一级路径前缀（双方需一致），例如 "aabbcc" 或 "/aabbcc/" => /aabbcc/session、/aabbcc/stream、/aabbcc/api/v1/upload、/aabbcc/ws
-      # multiplex: "off" # 兼容旧配置；设置时优先于顶层 multiplex
-    enable-pure-downlink: false # 可选：false=带宽优化下行；true=纯 Sudoku 下行
+      # host: "" # 可选：覆盖 Host/SNI（支持 example.com 或 example.com:443）；v1 仅在 mode 为 stream/poll/auto/ws 时生效，v2 只影响域名，实际仍连 server:port
+      # path-root: "" # 仅 v1：HTTP 隧道端点一级路径前缀（双方需一致），例如 "aabbcc" 或 "/aabbcc/" => /aabbcc/session、/aabbcc/stream、/aabbcc/api/v1/upload、/aabbcc/ws
+      # multiplex: "off" # 仅 v1：兼容旧配置；设置时优先于顶层 multiplex
+    enable-pure-downlink: false # 仅 v1：false=带宽优化下行；true=纯 Sudoku 下行
 
   # anytls
   - name: anytls
@@ -2613,29 +2615,31 @@ listeners:
     # 在上行和下行同时空闲这个秒数后，关闭底层TCP连接。最小值为60。
     # tcp-idle-timeout: 1800
 
+  # sudoku，v1 与 v2 共用：入站填写 users 即为 v2，不填为 v1
   - name: sudoku-in-1
     type: sudoku
-    port: 8443 # 仅支持单端口
+    port: 8443 # 仅支持单端口；v2 还会在同一端口监听原生 UDP
     listen: 0.0.0.0
     # routing-mark: 0 # 为监听socket设置routing-mark（仅支持linux）
-    key: "<server_key>" # 如果你使用sudoku生成的ED25519密钥对，此处是密钥对中的公钥，当然，你也可以仅仅使用任意uuid充当key
-    aead-method: chacha20-poly1305 # 可选：chacha20-poly1305、aes-128-gcm、none（不建议；none 不提供 AEAD 保护）
-    padding-min: 1 # 最小填充率（0-100）
-    padding-max: 15 # 最大填充率（0-100，必须 >= padding-min）
-    table-type: prefer_ascii # 可选值：prefer_ascii、prefer_entropy、up_ascii_down_entropy、up_entropy_down_ascii
-    # custom-table: xpxvvpvv # 可选，自定义字节布局，必须包含2个x、2个p、4个v，可随意组合；只对 entropy 方向生效
-    # custom-tables: ["xpxvvpvv", "vxpvxvvp"] # 可选，自定义字节布局列表（x/v/p），用于多表轮换；非空时覆盖 custom-table
-    handshake-timeout: 5   # 可选（秒）
-    enable-pure-downlink: false # 可选：false=带宽优化下行；true=纯 Sudoku 下行
-    # 推荐：使用 httpmask 对象统一管理 HTTPMask 相关字段：
+    key: "<server_key>" # v1：sudoku 生成的 ED25519 密钥对的公钥，或任意 uuid；v2：服务端私钥（mihomo generate sudoku-v2-keypair 的 PrivateKey）
+    # users: # 仅 v2：用户列表，写了即为 v2
+    #   - key: "<user_credential>" # 用户凭据（mihomo generate sudoku-v2-user 的 Credential）
+    #     alias: alice # 可选：用户名，用于日志和 IN-USER 规则；默认为 UID 的十六进制
+    aead-method: chacha20-poly1305 # 仅 v1：chacha20-poly1305、aes-128-gcm、none（不建议；none 不提供 AEAD 保护）
+    # padding-rate: 0 # v1 与 v2 通用：填充率，0-1，默认 0。每次写入在 0 到该值之间随机取一个填充概率
+    # udp-mode: "on" # 仅 v2：on（默认，同端口提供原生 UDP）、off、force（只提供原生 UDP，不监听 TCP，仅供 udp-mode: force 的客户端；不能开启 httpmask，fallback 不起作用）
+    table-type: prefer_ascii # v1：prefer_ascii、prefer_entropy、up_ascii_down_entropy、up_entropy_down_ascii；v2 不读此项
+    # custom-table: xpxvvpvv # 仅 v1：自定义字节布局，必须包含2个x、2个p、4个v，可随意组合；只对 entropy 方向生效
+    # custom-tables: ["xpxvvpvv", "vxpvxvvp"] # 仅 v1：自定义字节布局列表（x/v/p），用于多表轮换；非空时覆盖 custom-table
+    handshake-timeout: 5 # 仅 v1，可选（秒）
+    enable-pure-downlink: false # 仅 v1：false=带宽优化下行；true=纯 Sudoku 下行
+    # 推荐：使用 httpmask 对象统一管理 HTTPMask 相关字段（v1 默认开启；v2 写出本项且未 disable 时才开启，且只认 disable）：
     httpmask:
       disable: false # true 禁用所有 HTTP 伪装/隧道
-      mode: legacy # 可选：legacy（默认）、stream（split-stream）、poll、auto（先 stream 再 poll）、ws（WebSocket 隧道）
-      # path-root: "" # 可选：HTTP 隧道端点一级路径前缀（双方需一致），例如 "aabbcc" 或 "/aabbcc/" => /aabbcc/session、/aabbcc/stream、/aabbcc/api/v1/upload、/aabbcc/ws
+      mode: legacy # 仅 v1：legacy（默认）、stream（split-stream）、poll、auto（先 stream 再 poll）、ws（WebSocket 隧道）
+      # path-root: "" # 仅 v1：HTTP 隧道端点一级路径前缀（双方需一致），例如 "aabbcc" 或 "/aabbcc/" => /aabbcc/session、/aabbcc/stream、/aabbcc/api/v1/upload、/aabbcc/ws
     #
-    # fallback: "127.0.0.1:80" # 可选：用于可连接请求的回落转发，可与其他服务共端口
-
-
+    # fallback: "127.0.0.1:80" # 可选：v1 用于可连接请求的回落转发；v2 用于握手失败的连接，可与其他服务共端口
 
   - name: trojan-in-1
     type: trojan
