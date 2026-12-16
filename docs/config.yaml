@@ -1377,6 +1377,9 @@ proxies: # socks5
     type: tailscale
     # hostname: mihomo # Tailscale 设备名，默认由 tsnet 处理
     # auth-key: tskey-auth-xxxx # 可选；不填写时首次启动会输出交互式登录 URL
+    # 也可填写不会过期的 OAuth client secret，此时必须配置 advertise-tags；
+    # 生成的 auth key 默认为 ephemeral，可追加参数：tskey-client-xxxx?ephemeral=false&preauthorized=true
+    # advertise-tags: [tag:mihomo] # 可选；注册时申请的 ACL tags
     # control-url: https://controlplane.tailscale.com # 可选；自定义 Headscale/Tailscale control server
     # state-dir: ./tailscale # tsnet 状态目录，默认 tailscale
     # ephemeral: false # 是否作为 ephemeral node 登录，默认 false
@@ -2618,8 +2621,7 @@ listeners:
       username2: password2
     # 一个 base64 字符串用于微调网络行为
     # traffic-pattern: ""
-    # 如果开启，且客户端不发送用户提示，代理服务器将拒绝连接
-    # user-hint-is-mandatory: false
+    # user-hint-is-mandatory: false # 已废弃
     # 在上行和下行同时空闲这个秒数后，关闭底层TCP连接。最小值为60。
     # tcp-idle-timeout: 1800
 

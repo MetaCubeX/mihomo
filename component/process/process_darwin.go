@@ -110,6 +110,23 @@ func findProcessName(network string, ip netip.Addr, port int) (uint32, string, e
 }
 
 func getExecPathFromPID(pid uint32) (string, error) {
+	path, err := getExecPathFromProcInfo(pid)
+	if err == nil && path != "" {
+		return path, nil
+	}
+
+	// proc_pidpath resolves the path from the process's vnode, which fails
+	// once the running binary has been replaced and unlinked (e.g. by a
+	// self-updater). KERN_PROCARGS2 still holds the path the process was
+	// started with, so use it as a fallback.
+	if fallback, ferr := getExecPathFromProcArgs(pid); ferr == nil && fallback != "" {
+		return fallback, nil
+	}
+
+	return path, err
+}
+
+func getExecPathFromProcInfo(pid uint32) (string, error) {
 	buf := make([]byte, procpidpathinfosize)
 	_, _, errno := syscall.Syscall6(
 		syscall.SYS_PROC_INFO,
@@ -124,6 +141,31 @@ func getExecPathFromPID(pid uint32) (string, error) {
 	}
 
 	return unix.ByteSliceToString(buf), nil
+}
+
+func getExecPathFromProcArgs(pid uint32) (string, error) {
+	buf, err := unix.SysctlRaw("kern.procargs2", int(pid))
+	if err != nil {
+		return "", err
+	}
+	return parseProcArgsExecPath(buf)
+}
+
+// parseProcArgsExecPath extracts exec_path from a KERN_PROCARGS2 buffer,
+// which starts with an int32 argc followed by the NUL-terminated exec_path.
+func parseProcArgsExecPath(buf []byte) (string, error) {
+	if len(buf) <= 4 {
+		return "", ErrNotFound
+	}
+	buf = buf[4:]
+	end := 0
+	for end < len(buf) && buf[end] != 0 {
+		end++
+	}
+	if end == 0 {
+		return "", ErrNotFound
+	}
+	return string(buf[:end]), nil
 }
 
 func readNativeUint32(b []byte) uint32 {
