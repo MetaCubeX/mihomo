@@ -48,6 +48,13 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 			break
 		}
 		proxy, err = outbound.NewSocks5(*socksOption)
+	case "naive":
+		naiveOption := &outbound.NaiveOption{BasicOption: basicOption}
+		err = decoder.Decode(mapping, naiveOption)
+		if err != nil {
+			break
+		}
+		proxy, err = outbound.NewNaive(*naiveOption)
 	case "http":
 		httpOption := &outbound.HttpOption{BasicOption: basicOption}
 		err = decoder.Decode(mapping, httpOption)

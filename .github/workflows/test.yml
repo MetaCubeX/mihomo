@@ -65,7 +65,38 @@ jobs:
           rm -rf listener/inbound/*_test.go
 
       - name: Test
-        run: go test ./... -v -count=1
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            go test -p 1 -parallel 1 ./... -v -count=1
+          else
+            go test ./... -v -count=1
+          fi
 
       - name: Test with tag with_gvisor
-        run: go test ./... -v -count=1 -tags "with_gvisor"
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            go test -p 1 -parallel 1 ./... -v -count=1 -tags "with_gvisor"
+          else
+            go test ./... -v -count=1 -tags "with_gvisor"
+          fi
+  naive:
+    runs-on: macos-latest
+    env:
+      CGO_ENABLED: 1
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          # sing-box v1.15.0-beta.1 requires Go 1.26.11; use the official
+          # distribution because MetaCubeX/go publishes only the 1.26 alias.
+          go-version: '1.26.11'
+      - name: Test Naive outbound
+        run: ./scripts/naive-go.sh test -race -mod=readonly ./adapter ./adapter/outbound ./constant/features
+      - name: Build loopback interoperability binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/naive-interop-bin"
+          GOBIN="$RUNNER_TEMP/naive-interop-bin" go install -tags with_quic github.com/sagernet/sing-box/cmd/sing-box@v1.15.0-beta.1
+          ./scripts/naive-go.sh build -o "$RUNNER_TEMP/naive-interop-bin/mihomo" .
+      - name: Test HTTP/2 and HTTP/3 interoperability
+        run: python3 scripts/naive-interop.py --mihomo "$RUNNER_TEMP/naive-interop-bin/mihomo" --sing-box "$RUNNER_TEMP/naive-interop-bin/sing-box"
