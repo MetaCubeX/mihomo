@@ -25,6 +25,16 @@ func (set *IpCidrSet) AddIpCidrForString(ipCidr string) error {
 	return set.AddIpCidr(prefix)
 }
 
+// Grow reserves capacity for n ranges, avoiding repeated slice re-allocation
+// when the caller knows roughly how many prefixes it will add.
+func (set *IpCidrSet) Grow(n int) {
+	if n > cap(set.rr) {
+		rr := make([]netipx.IPRange, len(set.rr), n)
+		copy(rr, set.rr)
+		set.rr = rr
+	}
+}
+
 func (set *IpCidrSet) AddIpCidr(ipCidr netip.Prefix) (err error) {
 	if r := netipx.RangeOfPrefix(ipCidr); r.IsValid() {
 		set.rr = append(set.rr, r)
