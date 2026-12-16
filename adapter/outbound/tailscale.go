@@ -160,6 +160,9 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 		Ephemeral:     option.Ephemeral,
 		AdvertiseTags: option.AdvertiseTags,
 		SystemDialer: func(ctx context.Context, network, address string) (net.Conn, error) {
+			if err := tailscaleCheckIPVersion(network, address, option.IPVersion); err != nil {
+				return nil, err
+			}
 			log.Debugln("[Tailscale](%s) SystemDialer: start dial %s %s", option.Name, network, address)
 			conn, err := outbound.dialer.DialContext(ctx, network, address)
 			log.Debugln("[Tailscale](%s) SystemDialer: finish dial %s %s, err: %v", option.Name, network, address, err)
@@ -180,7 +183,7 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 		ExtraRootCAs: ca.GetCertPool(),
 		LookupHook: func(ctx context.Context, host string) ([]netip.Addr, error) {
 			log.Debugln("[Tailscale](%s) LookupHook: start lookup %s", option.Name, host)
-			ips, err := resolver.LookupIPWithResolver(ctx, host, resolver.ProxyServerHostResolver)
+			ips, err := tailscaleLookupIP(ctx, host, option.IPVersion)
 			log.Debugln("[Tailscale](%s) LookupHook: finish lookup %s, ips: %v, err: %v", option.Name, host, ips, err)
 			return ips, err
 		},
@@ -358,6 +361,36 @@ func tailscaleExitNodeNeedsStatus(option TailscaleOption) bool {
 	}
 	_, ok := ipn.ParseAutoExitNodeString(option.ExitNode)
 	return !ok
+}
+
+func tailscaleLookupIP(ctx context.Context, host string, prefer C.DNSPrefer) ([]netip.Addr, error) {
+	switch prefer {
+	case C.IPv4Only:
+		return resolver.LookupIPv4WithResolver(ctx, host, resolver.ProxyServerHostResolver)
+	case C.IPv6Only:
+		return resolver.LookupIPv6WithResolver(ctx, host, resolver.ProxyServerHostResolver)
+	default:
+		return resolver.LookupIPWithResolver(ctx, host, resolver.ProxyServerHostResolver)
+	}
+}
+
+func tailscaleCheckIPVersion(network, address string, prefer C.DNSPrefer) error {
+	if prefer != C.IPv4Only && prefer != C.IPv6Only {
+		return nil
+	}
+	is6 := strings.HasSuffix(network, "6")
+	if !is6 && !strings.HasSuffix(network, "4") {
+		host, _, _ := net.SplitHostPort(address)
+		ip, err := netip.ParseAddr(host)
+		if err != nil {
+			return nil
+		}
+		is6 = !ip.Unmap().Is4()
+	}
+	if is6 == (prefer == C.IPv4Only) {
+		return resolver.ErrIPVersion
+	}
+	return nil
 }
 
 func (t *Tailscale) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
