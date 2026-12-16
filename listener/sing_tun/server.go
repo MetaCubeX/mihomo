@@ -134,6 +134,19 @@ func checkTunName(tunName string) (ok bool) {
 }
 
 func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Listener, err error) {
+	// When an external TUN file descriptor is supplied (options.FileDescriptor > 0),
+	// New takes exclusive ownership on entry:
+	//   - Once tunNew succeeds, ownership transfers immediately to l.tunIf
+	//     (closed once by l.Close()).
+	//   - On any error before that transfer (config validation or tunNew failure),
+	//     this defer closes options.FileDescriptor once.
+	var fdTransferred bool
+	defer func() {
+		if err != nil && options.FileDescriptor > 0 && !fdTransferred {
+			closeSuppliedTunFD(options.FileDescriptor)
+		}
+	}()
+
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-TUN"),
@@ -489,6 +502,8 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		err = E.Cause(err, "configure tun interface")
 		return
 	}
+	l.tunIf = tunIf
+	fdTransferred = true
 
 	l.dnsServerIp = dnsServerIp
 	// after tun.New sing-tun has set DNS to TUN interface
@@ -508,7 +523,6 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		TCPCongestionControl:   options.CongestionController,
 		EnforceBindInterface:   EnforceBindInterface,
 	}
-	l.tunIf = tunIf
 
 	tunStack, err := tun.NewStack(strings.ToLower(options.Stack.String()), stackOptions)
 	if err != nil {
