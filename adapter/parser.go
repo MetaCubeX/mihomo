@@ -5,6 +5,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/structure"
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 )
 
@@ -20,6 +21,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		DialerForAPI: opt.DialerForAPI,
 		TunnelForAPI: opt.TunnelForAPI,
 		ProviderName: opt.ProviderName,
+		ServerDNS:    opt.ServerDNS,
 	}
 
 	var (
@@ -255,6 +257,7 @@ type proxyOption struct {
 	DialerForAPI C.Dialer
 	TunnelForAPI C.Tunnel
 	ProviderName string
+	ServerDNS    resolver.Resolver
 }
 
 func applyProxyOptions(options ...ProxyOption) proxyOption {
@@ -276,6 +279,12 @@ func WithDialerForAPI(dialer C.Dialer) ProxyOption {
 func WithTunnelForAPI(tunnel C.Tunnel) ProxyOption {
 	return func(opt *proxyOption) {
 		opt.TunnelForAPI = tunnel
+	}
+}
+
+func WithServerDNS(r resolver.Resolver) ProxyOption {
+	return func(opt *proxyOption) {
+		opt.ServerDNS = r
 	}
 }
 
