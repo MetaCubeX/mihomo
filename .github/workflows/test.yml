@@ -88,8 +88,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
         with:
-          go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
-          # sing-box v1.15.0-beta.1 requires Go 1.26.11.
+          # sing-box v1.15.0-beta.1 requires Go 1.26.11; use the official
+          # distribution because MetaCubeX/go publishes only the 1.26 alias.
           go-version: '1.26.11'
       - name: Test Naive outbound
         run: ./scripts/naive-go.sh test -race -mod=readonly ./adapter ./adapter/outbound ./constant/features
