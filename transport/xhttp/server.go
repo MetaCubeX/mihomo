@@ -110,6 +110,20 @@ type requestHandler struct {
 }
 
 func NewServerHandler(opt ServerOption) (http.Handler, error) {
+	if opt.Config.XPaddingObfsMode {
+		if opt.Config.XPaddingPlacement == "" {
+			opt.Config.XPaddingPlacement = PlacementQueryInHeader
+		}
+		if opt.Config.XPaddingKey == "" {
+			opt.Config.XPaddingKey = "x_padding"
+		}
+		if opt.Config.XPaddingHeader == "" {
+			opt.Config.XPaddingHeader = "X-Padding"
+		}
+		if opt.Config.XPaddingMethod == "" {
+			opt.Config.XPaddingMethod = string(PaddingMethodRepeatX)
+		}
+	}
 	xPaddingBytes, err := opt.Config.GetNormalizedXPaddingBytes()
 	if err != nil {
 		return nil, err
