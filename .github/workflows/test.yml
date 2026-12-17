@@ -65,7 +65,18 @@ jobs:
           rm -rf listener/inbound/*_test.go
 
       - name: Test
-        run: go test ./... -v -count=1
+        run: |
+          # Avoid loopback socket contention across Windows tests.
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            go test -p 1 -parallel 1 ./... -v -count=1
+          else
+            go test ./... -v -count=1
+          fi
 
       - name: Test with tag with_gvisor
-        run: go test ./... -v -count=1 -tags "with_gvisor"
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            go test -p 1 -parallel 1 ./... -v -count=1 -tags "with_gvisor"
+          else
+            go test ./... -v -count=1 -tags "with_gvisor"
+          fi

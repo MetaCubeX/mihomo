@@ -3,10 +3,13 @@ package mekya
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -25,7 +28,7 @@ func TestRoundTrip(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := listenALPNTestTCP()
 	require.NoError(t, err)
 	cfg := testConfig()
 	server, err := Listen(ctx, ln, cfg)
@@ -44,8 +47,7 @@ func TestRoundTrip(t *testing.T) {
 	}()
 
 	client, err := NewClient(ctx, func(ctx context.Context) (net.Conn, error) {
-		var d net.Dialer
-		return d.DialContext(ctx, "tcp", server.Addr().String())
+		return dialALPNTestLoopback(ctx, server.Addr().String())
 	}, cfg)
 	require.NoError(t, err)
 	defer client.Close()
@@ -373,7 +375,7 @@ func requireNoALPNRequest(t *testing.T, seenProto <-chan string) {
 }
 
 func newTLSALPNTestConn(ctx context.Context, addr string, protocols []string, negotiated string) (net.Conn, error) {
-	rawConn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	rawConn, err := dialALPNTestLoopback(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -393,7 +395,7 @@ func newTLSALPNTestConn(ctx context.Context, addr string, protocols []string, ne
 }
 
 func newUTLSALPNTestConn(ctx context.Context, addr string, protocols []string, negotiated string) (net.Conn, error) {
-	rawConn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	rawConn, err := dialALPNTestLoopback(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -412,9 +414,25 @@ func newUTLSALPNTestConn(ctx context.Context, addr string, protocols []string, n
 	return conn, nil
 }
 
+func dialALPNTestLoopback(ctx context.Context, addr string) (net.Conn, error) {
+	const maxAttempts = 8
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		if err == nil {
+			return conn, nil
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			return nil, err
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("dial ALPN test loopback after %d attempts: %w", maxAttempts, lastErr)
+}
+
 func startALPNTestHTTPServer(t *testing.T, nextProtos ...string) (string, <-chan string) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := listenALPNTestTCP()
 	require.NoError(t, err)
 	if len(nextProtos) == 0 {
 		nextProtos = []string{http2NextProtoTLS, "http/1.1"}
@@ -456,6 +474,25 @@ func startALPNTestHTTPServer(t *testing.T, nextProtos ...string) (string, <-chan
 		}
 	})
 	return ln.Addr().String(), seenProto
+}
+
+func listenALPNTestTCP() (net.Listener, error) {
+	if runtime.GOOS != "windows" {
+		return net.Listen("tcp", "127.0.0.1:0")
+	}
+
+	// Windows outbound connections use ports starting at 49152 by default.
+	// Keep test listeners below that range so a loopback dial cannot select
+	// the listener's own port as its local ephemeral port.
+	var lastErr error
+	for port := 30000; port < 40000; port++ {
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err == nil {
+			return ln, nil
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("no available Windows ALPN test listener port in 30000-39999: %w", lastErr)
 }
 
 func alpnTestClientProtocols(protocol string) []string {
