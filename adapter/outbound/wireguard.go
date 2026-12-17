@@ -487,8 +487,9 @@ func NewWireGuard(option WireGuardOption) (*WireGuard, error) {
 			nss[i].ProxyAdapter = outbound
 		}
 		outbound.resolver = dns.NewResolver(dns.Config{
-			Main: nss,
-			IPv6: has6,
+			WaitForTimeoutRetry: true,
+			Main:                nss,
+			IPv6:                has6,
 		})
 	}
 

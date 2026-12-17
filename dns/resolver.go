@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"time"
 
@@ -37,6 +38,7 @@ type result struct {
 }
 
 type Resolver struct {
+	waitForTimeoutRetry   bool
 	ipv6                  bool
 	ipv6Timeout           time.Duration
 	main                  []dnsClient
@@ -244,7 +246,17 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 	}
 
 	ret, err, shared := result.Val, result.Err, result.Shared
-	if err != nil && !shared && ret.Opcode < retryMax { // retry
+	var timeout net.Error
+	if r.waitForTimeoutRetry && errors.As(err, &timeout) && timeout.Timeout() && ctx.Err() == nil {
+		// A tunnel handshake can outlast the first DNS exchange. Let the
+		// caller use the retry while its own deadline still permits it.
+		select {
+		case retry := <-r.group.DoChan(q.String(), fn):
+			ret, err, shared = retry.Val, retry.Err, retry.Shared
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	} else if err != nil && !shared && ret.Opcode < retryMax { // retry
 		r.group.DoChan(q.String(), fn)
 	}
 
@@ -476,6 +488,7 @@ type Policy struct {
 }
 
 type Config struct {
+	WaitForTimeoutRetry  bool
 	Main, Fallback       []NameServer
 	Default              []NameServer
 	ProxyServer          []NameServer
@@ -602,11 +615,12 @@ func NewResolver(config Config) (rs Resolvers) {
 	}
 
 	r := &Resolver{
-		ipv6:        config.IPv6,
-		main:        cacheTransform(config.Main),
-		cache:       config.newCache(),
-		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
-		policy:      makePolicy(config.Policy),
+		waitForTimeoutRetry: config.WaitForTimeoutRetry,
+		ipv6:                config.IPv6,
+		main:                cacheTransform(config.Main),
+		cache:               config.newCache(),
+		ipv6Timeout:         time.Duration(config.IPv6Timeout) * time.Millisecond,
+		policy:              makePolicy(config.Policy),
 	}
 	r.defaultResolver = defaultResolver
 	rs.Resolver = r
