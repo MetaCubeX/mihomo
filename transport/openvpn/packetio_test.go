@@ -776,11 +776,17 @@ func TestDroppedDataPacketDoesNotMarkSendActivity(t *testing.T) {
 		t.Fatal(err)
 	}
 	client.installDataChannel(data)
-	client.lastSendNano.Store(1)
+	sentinel := activityStamp{mono: 1, wall: 1}
+	client.activityMu.Lock()
+	client.lastSend = sentinel
+	client.activityMu.Unlock()
 	if err := client.WriteIPPacket(context.Background(), []byte{0x45, 0, 0, 20}); err != nil {
 		t.Fatal(err)
 	}
-	if got := client.lastSendNano.Load(); got != 1 {
-		t.Fatalf("dropped data packet updated send activity to %d", got)
+	client.activityMu.Lock()
+	got := client.lastSend
+	client.activityMu.Unlock()
+	if got != sentinel {
+		t.Fatalf("dropped data packet updated send activity to %+v", got)
 	}
 }
