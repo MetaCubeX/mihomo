@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"net"
 	"net/netip"
-	"strings"
+	"runtime"
+	"syscall"
 	"testing"
 	"time"
 
@@ -97,7 +99,17 @@ func listenV2(t *testing.T, in *inbound.Sudoku, tunnel C.Tunnel) bool {
 		if err = in.Listen(tunnel); err == nil {
 			return true
 		}
-		if !strings.Contains(err.Error(), "address already in use") {
+		// Windows can report either error when UDP cannot bind
+		// the ephemeral port selected for TCP.
+		const (
+			wsaAccessDenied = syscall.Errno(10013)
+			wsaAddrInUse    = syscall.Errno(10048)
+		)
+		var op *net.OpError
+		windowsConflict := runtime.GOOS == "windows" && errors.As(err, &op) &&
+			op.Op == "listen" && op.Net == "udp" &&
+			(errors.Is(op.Err, wsaAccessDenied) || errors.Is(op.Err, wsaAddrInUse))
+		if !errors.Is(err, syscall.EADDRINUSE) && !windowsConflict {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
