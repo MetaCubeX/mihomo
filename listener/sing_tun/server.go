@@ -30,6 +30,7 @@ import (
 	E "github.com/metacubex/sing/common/exceptions"
 	F "github.com/metacubex/sing/common/format"
 	"github.com/metacubex/sing/common/ranges"
+	"github.com/metacubex/sing/common/x/list"
 
 	"go4.org/netipx"
 	"golang.org/x/exp/maps"
@@ -55,6 +56,11 @@ type Listener struct {
 	autoRedirect            tun.AutoRedirect
 	autoRedirectOutputMark  int32
 
+	interfaceOptionsMu      sync.Mutex
+	interfaceOptionsClosed  bool
+	interfaceOptionsTimer   *time.Timer
+	interfaceOptionsElement *list.Element[tun.NetworkUpdateCallback]
+
 	cDialerInterfaceFinder dialer.InterfaceFinder
 
 	ruleUpdateCallbackCloser io.Closer
@@ -73,6 +79,7 @@ type ListenerHandler struct {
 	Inet4Address          []netip.Prefix
 	Inet6Address          []netip.Prefix
 	DisableICMPForwarding bool
+	icmpLoopback          *icmpLoopbackGuard
 }
 
 var emptyAddressSet = []*netipx.IPSet{{}}
@@ -330,6 +337,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		handler: handler,
 		tunName: tunName,
 	}
+	handler.icmpLoopback = newICMPLoopbackGuard(l.scheduleInterfaceOptionsCheck)
 	defer func() {
 		if err != nil {
 			l.Close()
@@ -353,6 +361,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			err = E.Cause(err, "start NetworkUpdateMonitor")
 			return
 		}
+		l.interfaceOptionsElement = networkUpdateMonitor.RegisterCallback(l.scheduleInterfaceOptionsCheck)
 
 		overrideAndroidVPN := true
 		if disable, _ := strconv.ParseBool(os.Getenv("DISABLE_OVERRIDE_ANDROID_VPN")); disable {
@@ -367,6 +376,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		defaultInterfaceMonitor.RegisterCallback(func(defaultInterface *control.Interface, event int) {
 			if defaultInterface != nil {
 				log.Warnln("[TUN] default interface changed by monitor, => %s", defaultInterface.Name)
+				l.scheduleInterfaceOptionsCheck()
 			} else {
 				log.Errorln("[TUN] default interface lost by monitor")
 			}
@@ -520,6 +530,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		return
 	}
 	l.tunStack = tunStack
+	l.checkInterfaceOptions()
 
 	if l.autoRedirect != nil {
 		if len(l.options.RouteAddressSet) > 0 && len(l.routeAddressSet) == 0 {
@@ -610,6 +621,46 @@ func (l *Listener) OnReload() {
 	if l.cDialerInterfaceFinder != nil {
 		dialer.DefaultInterfaceFinder.CompareAndSwap(nil, l.cDialerInterfaceFinder)
 	}
+	l.scheduleInterfaceOptionsCheck()
+}
+
+const interfaceOptionsDebounce = 200 * time.Millisecond
+
+func (l *Listener) scheduleInterfaceOptionsCheck() {
+	l.interfaceOptionsMu.Lock()
+	defer l.interfaceOptionsMu.Unlock()
+	if l.interfaceOptionsClosed {
+		return
+	}
+	if l.interfaceOptionsTimer == nil {
+		l.interfaceOptionsTimer = time.AfterFunc(interfaceOptionsDebounce, l.checkInterfaceOptions)
+	} else {
+		l.interfaceOptionsTimer.Reset(interfaceOptionsDebounce)
+	}
+}
+
+func (l *Listener) checkInterfaceOptions() {
+	l.interfaceOptionsMu.Lock()
+	closed := l.interfaceOptionsClosed
+	l.interfaceOptionsMu.Unlock()
+	if closed || l.tunName == "" {
+		return
+	}
+	if interfaceName := dialer.DefaultInterface.Load(); interfaceName != "" {
+		interfaceIndex := 0
+		if interfaceObj, err := iface.ResolveInterface(interfaceName); err == nil {
+			interfaceIndex = interfaceObj.Index
+		}
+		checkPlatformInterfaceOptions(l.tunName, interfaceName, interfaceIndex)
+		return
+	}
+	if l.defaultInterfaceMonitor != nil {
+		if defaultInterface := l.defaultInterfaceMonitor.DefaultInterface(); defaultInterface != nil {
+			checkPlatformInterfaceOptions(l.tunName, defaultInterface.Name, defaultInterface.Index)
+			return
+		}
+	}
+	checkPlatformInterfaceOptions(l.tunName, "", 0)
 }
 
 type cDialerInterfaceFinder struct {
@@ -677,6 +728,17 @@ func parseRange[T constraints.Integer](uidRanges []ranges.Range[T], rangeList []
 
 func (l *Listener) Close() error {
 	l.closed = true
+	l.interfaceOptionsMu.Lock()
+	l.interfaceOptionsClosed = true
+	if l.interfaceOptionsTimer != nil {
+		l.interfaceOptionsTimer.Stop()
+		l.interfaceOptionsTimer = nil
+	}
+	l.interfaceOptionsMu.Unlock()
+	if l.networkUpdateMonitor != nil && l.interfaceOptionsElement != nil {
+		l.networkUpdateMonitor.UnregisterCallback(l.interfaceOptionsElement)
+		l.interfaceOptionsElement = nil
+	}
 	resolver.RemoveSystemDnsBlacklist(l.dnsServerIp...)
 	if l.autoRedirectOutputMark != 0 {
 		dialer.DefaultRoutingMark.CompareAndSwap(l.autoRedirectOutputMark, 0)
