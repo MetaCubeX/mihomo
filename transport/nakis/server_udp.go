@@ -22,6 +22,7 @@ type serverUoTPacketConn struct {
 	wmu sync.Mutex
 
 	mu        sync.Mutex
+	buf       []byte
 	closed    bool
 	rdl, wdl  time.Time
 	active    atomic.Int64
@@ -32,7 +33,7 @@ func newServerUoTPacketConn(st *nmux.Stream, idle time.Duration) *serverUoTPacke
 	if idle <= 0 {
 		idle = uotIdle
 	}
-	pc := &serverUoTPacketConn{st: st, br: bufio.NewReaderSize(st, 32<<10), idle: idle}
+	pc := &serverUoTPacketConn{st: st, br: bufio.NewReaderSize(st, 32<<10), idle: idle, buf: make([]byte, 66000)}
 	pc.active.Store(time.Now().UnixNano())
 	return pc
 }
@@ -40,7 +41,7 @@ func newServerUoTPacketConn(st *nmux.Stream, idle time.Duration) *serverUoTPacke
 func (pc *serverUoTPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	pc.rmu.Lock()
 	defer pc.rmu.Unlock()
-	buf := make([]byte, 66000)
+	buf := pc.buf
 	for {
 		pc.mu.Lock()
 		closed := pc.closed

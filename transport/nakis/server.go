@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/metacubex/mihomo/component/keepalive"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/tls"
 
@@ -164,6 +165,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener, h Handler) error {
 			}
 		}
 		backoff = 0
+		keepalive.TCPKeepAlive(raw)
 		select {
 		case s.slots <- struct{}{}:
 		default:
@@ -342,11 +344,10 @@ func (s *Server) handleStream(ctx context.Context, st *nmux.Stream, h Handler) {
 		s.handleUoT(ctx, st, h)
 		return
 	}
-	if _, err := st.Write([]byte{protocol.Cozy}); err != nil {
-		return
-	}
 	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
-	h.HandleTCP(ctx, target, st)
+	cc := newCozyConn(st)
+	h.HandleTCP(ctx, target, cc)
+	_ = cc.Close()
 }
 
 func (s *Server) handleUoT(ctx context.Context, st *nmux.Stream, h Handler) {

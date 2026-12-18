@@ -39,6 +39,7 @@ type uotPacketConn struct {
 	wmu sync.Mutex
 
 	mu        sync.Mutex
+	buf       []byte
 	closed    bool
 	rdl, wdl  time.Time
 	active    atomic.Int64
@@ -47,7 +48,7 @@ type uotPacketConn struct {
 }
 
 func newUoTPacketConn(client *Client, st *nmux.Stream, car *carrier) *uotPacketConn {
-	pc := &uotPacketConn{client: client, st: st, car: car, br: bufio.NewReaderSize(st, 32<<10)}
+	pc := &uotPacketConn{client: client, st: st, car: car, br: bufio.NewReaderSize(st, 32<<10), buf: make([]byte, 66000)}
 	pc.active.Store(time.Now().UnixNano())
 	return pc
 }
@@ -86,7 +87,7 @@ func (pc *uotPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 func (pc *uotPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	pc.rmu.Lock()
 	defer pc.rmu.Unlock()
-	buf := make([]byte, 66000)
+	buf := pc.buf
 	for {
 		pc.mu.Lock()
 		closed := pc.closed

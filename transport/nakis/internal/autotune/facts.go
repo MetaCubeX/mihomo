@@ -112,3 +112,21 @@ func durEWMA(old, cur time.Duration, shift int) time.Duration {
 	}
 	return old + (cur-old)/time.Duration(shift)
 }
+
+func min[T ~int | ~int64 | ~uint | ~uint64 | ~float64](a T, rest ...T) T {
+	for _, b := range rest {
+		if b < a {
+			a = b
+		}
+	}
+	return a
+}
+
+func max[T ~int | ~int64 | ~uint | ~uint64 | ~float64](a T, rest ...T) T {
+	for _, b := range rest {
+		if b > a {
+			a = b
+		}
+	}
+	return a
+}
