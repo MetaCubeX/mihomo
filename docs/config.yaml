@@ -1711,6 +1711,28 @@ proxies: # socks5
       # multiplex: "off" # 仅 v1：兼容旧配置；设置时优先于顶层 multiplex
     enable-pure-downlink: false # 仅 v1：false=带宽优化下行；true=纯 Sudoku 下行
 
+  # nakis
+  - name: nakis
+    type: nakis
+    server: 1.2.3.4
+    port: 8443
+    uuid: "<32 hex chars, the same on both ends>"
+    # sni: example.com # 不填时用 server；走系统 CA 时必填，配了 tls-pins 可以留空
+    # tls-pins:
+    #   - "sha256 of the server certificate SPKI, 64 hex chars"
+    # ech-opts:
+    #   enable: true
+    #   config: "<ECHConfigList base64>"
+    # alt-servers: ["backup.example.com:8443"]
+    # doh: ["https://1.1.1.1/dns-query"] # 解析 server 域名用；留空交给 mihomo 自己的 DNS
+    # max-carriers: 32
+    # max-streams: 128
+    # window: 262144
+    # max-window: 8388608
+    # send-pack: 20480
+    # send-tail: 512
+    # shape-up: "120-300,300-900,500-1200" # 最多 8 段 lo-hi，1-16382
+
   # anytls
   - name: anytls
     type: anytls
@@ -2599,6 +2621,23 @@ listeners:
     ### 注意，anytls listener, 如果 "allow-insecure" 不为 true, 至少需要填写 “certificate和private-key” 或 “shadow-tls” 或 “res-tls” 或 “jls-config” 的其中一项 ###
     # allow-insecure: false # 是否允许不开启tls加密（注意：仅用于有 nginx, caddy 前置的情况）
     # padding-scheme: "" # https://github.com/anytls/anytls-go/blob/main/docs/protocol.md#cmdupdatepaddingscheme
+
+  - name: nakis-in-1
+    type: nakis
+    port: 8443
+    listen: 0.0.0.0
+    uuid: "<32 hex chars, the same on the client>"
+    certificate: ./server.crt # 证书 PEM 格式，或者证书路径
+    private-key: ./server.key
+    # ech-key: | # 可由 mihomo generate ech-keypair <明文域名> 生成
+    #   -----BEGIN ECH KEYS-----
+    #   ...
+    # max-streams: 1024
+    # window: 262144
+    # max-window: 8388608
+    # send-pack: 32768
+    # send-tail: 512
+    # shape-up: "120-300,300-900" # 最多 8 段 lo-hi，1-16382
 
   - name: mieru-in-1
     type: mieru
