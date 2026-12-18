@@ -66,6 +66,8 @@ type TailscaleOption struct {
 	AcceptRoutes           *bool  `proxy:"accept-routes,omitempty"`
 	ExitNode               string `proxy:"exit-node,omitempty"`
 	ExitNodeAllowLANAccess *bool  `proxy:"exit-node-allow-lan-access,omitempty"`
+
+	RemoteDnsResolve bool `proxy:"remote-dns-resolve,omitempty"`
 }
 
 func init() {
@@ -387,7 +389,11 @@ func (t *Tailscale) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 		return tcpConn, nil
 	})))
 	var conn net.Conn
-	conn, err = dialer.NewDialer(options...).DialContext(ctx, "tcp", metadata.RemoteAddress())
+	address := metadata.RemoteAddress()
+	if !tailscaleNeedResolve(metadata, t.prefer, t.option.RemoteDnsResolve) {
+		address = metadata.AddrPort().String()
+	}
+	conn, err = dialer.NewDialer(options...).DialContext(ctx, "tcp", address)
 	if err != nil {
 		return nil, err
 	}
@@ -420,7 +426,7 @@ func (t *Tailscale) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 }
 
 func (t *Tailscale) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
-	if metadata.Host != "" {
+	if tailscaleNeedResolve(metadata, t.prefer, t.option.RemoteDnsResolve) {
 		ip, err := resolveIPWithResolver(ctx, metadata.Host, t.prefer, t.dnsResolver)
 		if err != nil {
 			return fmt.Errorf("can't resolve ip: %w", err)
@@ -428,6 +434,24 @@ func (t *Tailscale) ResolveUDP(ctx context.Context, metadata *C.Metadata) error 
 		metadata.DstIP = ip
 	}
 	return nil
+}
+
+// tailscaleNeedResolve reports whether metadata.Host should be resolved through the tailnet's DNS.
+// An already-resolved DstIP is reused, unless remote-dns-resolve is set or its family is excluded by ip-version.
+func tailscaleNeedResolve(metadata *C.Metadata, prefer C.DNSPrefer, remoteDnsResolve bool) bool {
+	if metadata.Host == "" {
+		return false
+	}
+	if remoteDnsResolve || !metadata.Resolved() {
+		return true
+	}
+	switch prefer {
+	case C.IPv4Only:
+		return !metadata.DstIP.Unmap().Is4()
+	case C.IPv6Only:
+		return !metadata.DstIP.Unmap().Is6()
+	}
+	return false
 }
 
 type tailscaleDNSTransport struct {
