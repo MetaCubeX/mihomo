@@ -3,11 +3,9 @@ package nakis
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,65 +13,245 @@ import (
 
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/tls"
+
+	"github.com/metacubex/mihomo/transport/nakis/internal/autotune"
+	"github.com/metacubex/mihomo/transport/nakis/internal/doh"
+	"github.com/metacubex/mihomo/transport/nakis/internal/nmux"
+	"github.com/metacubex/mihomo/transport/nakis/internal/protocol"
+	"github.com/metacubex/mihomo/transport/nakis/internal/race"
 )
 
 type ClientConfig struct {
 	Server      []string
 	UUID        string
-	TLS         bool
 	SNI         string
-	SkipVerify  bool
 	Pins        []string
-	ALPN        []string
-	Certificate string
-	PrivateKey  string
-	ECH         func(ctx context.Context) ([]byte, error)
+	ECHConfig   []byte
 	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
+	DoH         []string
 
-	RaceCount        int
-	PoolLo           int
-	PoolHi           int
-	PoolMaxAge       time.Duration
-	PoolMaxUses      int
-	DialTimeout      time.Duration
-	HandshakeTimeout time.Duration
-
-	SendPack  int
-	SendTail  int
-	SendQuiet int
-	ShapeUp   [][2]int
-	ShapeWait time.Duration
-
-	HalfCloseTimeout time.Duration
-
-	noWarm bool
+	MaxCarriers int
+	MaxStreams  int
+	Window      int
+	MaxWindow   int
+	SendPack    int
+	SendTail    int
+	ShapeUp     [][2]int
 }
 
-type SessionConfig struct {
-	SendPack         int
-	SendTail         int
-	SendQuiet        int
-	ShapeUp          [][2]int
-	ShapeWait        time.Duration
-	HalfCloseTimeout time.Duration
-	DrainWindow      time.Duration
+type carrier struct {
+	sess     *nmux.Session
+	seq      uint64
+	reserved atomic.Int32
+	opened   time.Time
 }
 
-func (s *SessionConfig) flight(client, inner bool, first int) (plan []Range, pad bool, fill time.Duration) {
-	if client && len(s.ShapeUp) > 0 {
-		plan = make([]Range, len(s.ShapeUp))
-		for i, r := range s.ShapeUp {
-			plan[i] = Range{Min: r[0], Max: r[1]}
-		}
-		if plan[0].Min < first {
-			plan[0].Min = first
-		}
-		if plan[0].Max < plan[0].Min {
-			plan[0].Max = plan[0].Min
-		}
-		return plan, false, s.ShapeWait
+func (c *carrier) alive() bool { return c.sess != nil && c.sess.Err() == nil }
+
+type furPool struct {
+	maxCarriers int
+	maxStreams  int
+	mu          sync.Mutex
+	all         []*carrier
+	closed      bool
+	seq         atomic.Uint64
+	changed     chan struct{}
+	onAdd       func(*carrier)
+}
+
+func newFurPool(maxCarriers, maxStreams int) *furPool {
+	return &furPool{maxCarriers: maxCarriers, maxStreams: maxStreams, changed: make(chan struct{})}
+}
+
+func (p *furPool) notifyLocked() {
+	if p.changed == nil {
+		p.changed = make(chan struct{})
+		return
 	}
-	return personaPlan(client, inner, first), true, personaFill
+	close(p.changed)
+	p.changed = make(chan struct{})
+}
+
+func (p *furPool) notify() {
+	p.mu.Lock()
+	p.notifyLocked()
+	p.mu.Unlock()
+}
+
+func (p *furPool) waitCh() <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.changed
+}
+
+func (p *furPool) add(c *carrier) bool {
+	if c == nil {
+		return false
+	}
+	c.seq = p.seq.Add(1)
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = c.sess.Close()
+		return false
+	}
+	live := p.all[:0]
+	for _, old := range p.all {
+		if old.alive() {
+			live = append(live, old)
+		} else {
+			_ = old.sess.Close()
+		}
+	}
+	p.all = live
+	if len(p.all) >= p.maxCarriers {
+		for i, old := range p.all {
+			if old.sess.NumStreams() == 0 && old.reserved.Load() == 0 {
+				p.all = append(p.all[:i], p.all[i+1:]...)
+				_ = old.sess.Close()
+				break
+			}
+		}
+	}
+	if len(p.all) >= p.maxCarriers {
+		p.mu.Unlock()
+		_ = c.sess.Close()
+		return false
+	}
+	p.all = append(p.all, c)
+	onAdd := p.onAdd
+	p.notifyLocked()
+	p.mu.Unlock()
+	if onAdd != nil {
+		go onAdd(c)
+	}
+	return true
+}
+
+func (p *furPool) pick() *carrier {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var best, fallback *carrier
+	var bestWait, fallbackWait time.Duration
+	var bestRTT time.Duration
+	for _, c := range p.all {
+		if !c.alive() || c.sess.Draining() {
+			continue
+		}
+		if c.sess.NumStreams()+int(c.reserved.Load()) >= p.maxStreams {
+			continue
+		}
+		r := c.sess.RTT()
+		if r > 0 && (bestRTT == 0 || r < bestRTT) {
+			bestRTT = r
+		}
+	}
+	for _, c := range p.all {
+		if !c.alive() || c.sess.Draining() {
+			continue
+		}
+		n := c.sess.NumStreams() + int(c.reserved.Load())
+		if n >= p.maxStreams {
+			continue
+		}
+		rtt := c.sess.RTT()
+		if rtt <= 0 {
+			rtt = 100 * time.Millisecond
+		}
+		wait := rtt + time.Duration(n)*rtt/4
+		if fallback == nil || wait < fallbackWait {
+			fallback, fallbackWait = c, wait
+		}
+		if bestRTT > 0 && rtt > bestRTT*3/2+50*time.Millisecond {
+			continue
+		}
+		if best == nil || wait < bestWait || (wait == bestWait && c.seq > best.seq) {
+			best, bestWait = c, wait
+		}
+	}
+	if best == nil {
+		best = fallback
+	}
+	if best != nil {
+		best.reserved.Add(1)
+	}
+	return best
+}
+
+func (p *furPool) drop(c *carrier) {
+	p.mu.Lock()
+	for i, x := range p.all {
+		if x == c {
+			p.all = append(p.all[:i], p.all[i+1:]...)
+			break
+		}
+	}
+	p.notifyLocked()
+	p.mu.Unlock()
+	_ = c.sess.Close()
+}
+
+func (p *furPool) counts() (total, idle int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	live := p.all[:0]
+	for _, c := range p.all {
+		if !c.alive() {
+			_ = c.sess.Close()
+			continue
+		}
+		live = append(live, c)
+		if c.sess.NumStreams() == 0 && c.reserved.Load() == 0 {
+			idle++
+		}
+	}
+	p.all = live
+	return len(live), idle
+}
+
+func (p *furPool) sweep(maxAge time.Duration) {
+	var stale []*carrier
+	p.mu.Lock()
+	now := time.Now()
+	live := p.all[:0]
+	for _, c := range p.all {
+		if !c.alive() {
+			stale = append(stale, c)
+			continue
+		}
+		if c.sess.NumStreams() == 0 && c.reserved.Load() == 0 && now.Sub(c.opened) > maxAge {
+			stale = append(stale, c)
+			continue
+		}
+		live = append(live, c)
+	}
+	changed := len(stale) > 0
+	p.all = live
+	if changed {
+		p.notifyLocked()
+	}
+	p.mu.Unlock()
+	for _, c := range stale {
+		_ = c.sess.Close()
+	}
+}
+
+func (p *furPool) closeAll() {
+	p.mu.Lock()
+	p.closed = true
+	p.notifyLocked()
+	all := p.all
+	p.all = nil
+	p.mu.Unlock()
+	for _, c := range all {
+		_ = c.sess.Close()
+	}
+}
+
+type scoreCard struct {
+	lat       int64
+	fails     int
+	coolUntil time.Time
 }
 
 type tuning struct {
@@ -82,78 +260,48 @@ type tuning struct {
 }
 
 type Client struct {
-	cfg    ClientConfig
-	sess   SessionConfig
-	id     []byte
-	tlsCfg *tls.Config
+	cfg     ClientConfig
+	id      []byte
+	tlsCfg  *tls.Config
+	muxOpts nmux.Options
+	tuner   *autotune.Machine
+	doh     *doh.Resolver
+	pool    *furPool
 
-	pool *purrPool
-	sem  chan struct{}
-	kick chan struct{}
+	ctx     context.Context
+	cancel  context.CancelFunc
+	loop    sync.WaitGroup
+	kick    chan struct{}
+	started sync.Once
+	closed  atomic.Bool
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	loop   sync.WaitGroup
-	start  sync.Once
-	closed atomic.Bool
-
+	mu       sync.Mutex
+	want     int
+	used     int
+	miss     int
+	calm     int
+	fails    int
+	flying   int
+	hold     time.Time
+	hits     uint64
+	misses   uint64
+	book     map[string]*scoreCard
+	rtt      int64
+	tuneLap  int
 	tuneNow  atomic.Pointer[tuning]
-	tuneMid  tuning
 	tuneFast tuning
+	tuneMid  tuning
 	tuneSlow tuning
 
-	mu      sync.Mutex
-	want    int
-	flying  int
-	used    int
-	miss    int
-	calm    int
-	fails   int
-	hold    time.Time
-	hits    uint64
-	misses  uint64
-	tuneLap int
-	hinted  atomic.Int64
-	book    map[string]*scoreCard
-	rtt     int64
-
 	smu     sync.Mutex
-	active  map[*Tunnel]struct{}
+	active  map[io.Closer]struct{}
 	closing bool
 }
 
-type clientConn struct {
-	*Client
-	*session
-	uses int
-	once sync.Once
-}
-
-func (c *clientConn) Close() error {
-	c.once.Do(func() {
-		c.session.Close()
-		c.Client.release(c.session.tun, c.uses, c.session.Reusable())
-	})
-	return nil
-}
-
-type clientPacketConn struct {
-	*Client
-	*udpSession
-	uses int
-	once sync.Once
-}
-
-func (c *clientPacketConn) Close() error {
-	c.once.Do(func() {
-		c.udpSession.Close()
-		c.Client.release(c.udpSession.tun, c.uses, c.udpSession.Reusable())
-	})
-	return nil
-}
+func ParseUUID(s string) ([]byte, error) { return protocol.ParseUUID(s) }
 
 func NewClient(cfg ClientConfig) (*Client, error) {
-	id, err := ParseUUID(cfg.UUID)
+	id, err := protocol.ParseUUID(cfg.UUID)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +316,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 			continue
 		}
 		if _, _, err := net.SplitHostPort(item); err != nil {
-			return nil, fmt.Errorf("server %q: %w", item, err)
+			return nil, err
 		}
 		if !seen[item] {
 			seen[item] = true
@@ -179,88 +327,78 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		return nil, errors.New("nakis: server is required")
 	}
 	cfg.Server = servers
-	var tlsCfg *tls.Config
-	if cfg.TLS {
-		tlsCfg, err = BuildClientTLS(TLSClientOptions{
-			ServerName:  cfg.SNI,
-			SkipVerify:  cfg.SkipVerify,
-			Pins:        cfg.Pins,
-			ALPN:        cfg.ALPN,
-			Certificate: cfg.Certificate,
-			PrivateKey:  cfg.PrivateKey,
-		})
-		if err != nil {
-			return nil, err
-		}
+	if cfg.MaxCarriers == 0 {
+		cfg.MaxCarriers = DefaultMaxCarriers
 	}
-	cfg.RaceCount = clampInt(cfg.RaceCount, 2, 12)
-	cfg.PoolLo = clampInt(cfg.PoolLo, 1, 1024)
-	cfg.PoolHi = clampInt(cfg.PoolHi, cfg.PoolLo+1, 4096)
-	cfg.PoolMaxUses = clampInt(cfg.PoolMaxUses, 0, 100)
-	cfg.SendPack = clampInt(cfg.SendPack, 1024, PackCap)
-	cfg.SendTail = clampInt(cfg.SendTail, 0, cfg.SendPack-1)
-	cfg.SendQuiet = clampInt(cfg.SendQuiet, 0, 64)
-	if cfg.PoolMaxAge <= 0 {
-		cfg.PoolMaxAge = 45 * time.Second
+	if cfg.MaxCarriers < 1 || cfg.MaxCarriers > 256 {
+		return nil, errors.New("max_carriers must be 1-256")
 	}
-	if cfg.DialTimeout <= 0 {
-		cfg.DialTimeout = 8 * time.Second
+	if cfg.MaxStreams == 0 {
+		cfg.MaxStreams = DefaultMaxStreamsClient
 	}
-	if cfg.HandshakeTimeout <= 0 {
-		cfg.HandshakeTimeout = 10 * time.Second
+	if cfg.Window == 0 {
+		cfg.Window = DefaultWindow
 	}
-	if cfg.ShapeWait <= 0 {
-		cfg.ShapeWait = 20 * time.Millisecond
+	if cfg.MaxWindow == 0 {
+		cfg.MaxWindow = DefaultMaxWindow
 	}
-	if cfg.HalfCloseTimeout <= 0 {
-		cfg.HalfCloseTimeout = 120 * time.Second
+	if cfg.SendPack == 0 {
+		cfg.SendPack = DefaultSendPackClient
 	}
-	if len(cfg.ShapeUp) > ShapeSlots {
-		return nil, fmt.Errorf("shape_up takes at most %d ranges", ShapeSlots)
+	if cfg.SendTail == 0 {
+		cfg.SendTail = DefaultSendTail
 	}
-	for i, r := range cfg.ShapeUp {
-		if r[0] < 1 || r[1] < r[0] || r[1] > ShapeCap {
-			return nil, fmt.Errorf("shape_up[%d]: need 1 <= min <= max <= %d", i, ShapeCap)
-		}
+	if err := checkShape(cfg.ShapeUp); err != nil {
+		return nil, err
 	}
-
+	cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail = clampStreamConfig(cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail)
+	tlsCfg, err := BuildClientTLS(TLSClientOptions{ServerName: cfg.SNI, Pins: cfg.Pins, ECHConfig: cfg.ECHConfig})
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Client{
-		cfg:      cfg,
-		id:       id,
-		tlsCfg:   tlsCfg,
-		pool:     newPurrPool(cfg.PoolHi, cfg.PoolMaxAge, cfg.PoolMaxUses),
-		sem:      make(chan struct{}, SpawnCap),
-		kick:     make(chan struct{}, 1),
-		want:     cfg.PoolLo,
-		ctx:      ctx,
-		cancel:   cancel,
-		active:   map[*Tunnel]struct{}{},
-		book:     map[string]*scoreCard{},
-		tuneFast: tuning{poolHi: cfg.PoolHi, raceN: 10},
-		tuneMid:  tuning{poolHi: cfg.PoolHi, raceN: cfg.RaceCount},
-		tuneSlow: tuning{poolHi: minInt(cfg.PoolLo+8, cfg.PoolHi), raceN: 3},
-		sess: SessionConfig{
-			SendPack:         cfg.SendPack,
-			SendTail:         cfg.SendTail,
-			SendQuiet:        cfg.SendQuiet,
-			ShapeUp:          cfg.ShapeUp,
-			ShapeWait:        cfg.ShapeWait,
-			HalfCloseTimeout: cfg.HalfCloseTimeout,
-			DrainWindow:      ClientDrain,
-		},
+		cfg:    cfg,
+		id:     id,
+		tlsCfg: tlsCfg,
+		pool:   newFurPool(cfg.MaxCarriers, cfg.MaxStreams),
+		ctx:    ctx,
+		cancel: cancel,
+		kick:   make(chan struct{}, 1),
+		want:   min(cfg.MaxCarriers, 2),
+		active: map[io.Closer]struct{}{},
+		book:   map[string]*scoreCard{},
 	}
+	c.tuner = autotune.New(boundsFor(cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack))
+	c.muxOpts = buildMuxOptions(true, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp, c.tuner)
+	if len(cfg.DoH) > 0 {
+		c.doh = doh.New(cfg.DoH)
+	}
+	c.tuneFast = tuning{poolHi: cfg.MaxCarriers, raceN: 10}
+	c.tuneMid = tuning{poolHi: cfg.MaxCarriers, raceN: 3}
+	c.tuneSlow = tuning{poolHi: min(cfg.MaxCarriers, 10), raceN: 3}
 	mid := c.tuneMid
 	c.tuneNow.Store(&mid)
 	return c, nil
 }
 
 func (c *Client) ensure() {
-	c.start.Do(func() {
+	c.started.Do(func() {
 		c.loop.Add(1)
 		go func() {
 			defer c.loop.Done()
-			c.run()
+			tk := time.NewTicker(time.Second)
+			defer tk.Stop()
+			for {
+				select {
+				case <-c.ctx.Done():
+					return
+				case <-c.kick:
+				case <-tk.C:
+					c.tick()
+				}
+				c.topUp()
+			}
 		}()
 		c.poke()
 	})
@@ -278,6 +416,17 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.cancel()
+	c.smu.Lock()
+	c.closing = true
+	act := make([]io.Closer, 0, len(c.active))
+	for x := range c.active {
+		act = append(act, x)
+	}
+	c.smu.Unlock()
+	for _, x := range act {
+		_ = x.Close()
+	}
+	c.pool.closeAll()
 	done := make(chan struct{})
 	go func() {
 		c.loop.Wait()
@@ -285,252 +434,43 @@ func (c *Client) Close() error {
 	}()
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Second):
 	}
-	c.abortSessions()
-	c.pool.closeAll()
 	return nil
 }
 
-func (c *Client) abortSessions() {
-	c.smu.Lock()
-	c.closing = true
-	tuns := make([]*Tunnel, 0, len(c.active))
-	for tun := range c.active {
-		tuns = append(tuns, tun)
-	}
-	c.smu.Unlock()
-	for _, tun := range tuns {
-		_ = tun.Close()
-	}
-}
-
-func (c *Client) track(tun *Tunnel) bool {
+func (c *Client) track(x io.Closer) bool {
 	c.smu.Lock()
 	defer c.smu.Unlock()
 	if c.closing {
 		return false
 	}
-	c.active[tun] = struct{}{}
+	c.active[x] = struct{}{}
 	return true
 }
 
-func (c *Client) untrack(tun *Tunnel) {
+func (c *Client) untrack(x io.Closer) {
 	c.smu.Lock()
-	delete(c.active, tun)
+	delete(c.active, x)
 	c.smu.Unlock()
-}
-
-func (c *Client) replyFailed(target string, err error) {
-	var mew *MewError
-	if errors.As(err, &mew) {
-		log.Warnln("[Nakis] the server wouldn't connect to %s: %v", target, err)
-		return
-	}
-	if !errors.Is(err, io.EOF) && !isClosedErr(err) {
-		return
-	}
-	now := time.Now().UnixNano()
-	last := c.hinted.Load()
-	if now-last < int64(30*time.Second) || !c.hinted.CompareAndSwap(last, now) {
-		return
-	}
-	log.Warnln("[Nakis] the server hung up on a tunnel without answering. Usually that means a wrong uuid, or clocks more than 30s apart")
-}
-
-func (c *Client) release(tun *Tunnel, uses int, ok bool) {
-	c.untrack(tun)
-	if !ok || c.closed.Load() {
-		_ = tun.Close()
-		return
-	}
-	if tun.life.spent(uses, tun.Moved()) {
-		_ = tun.Close()
-		return
-	}
-	if c.cfg.PoolMaxUses > 0 && uses >= c.cfg.PoolMaxUses {
-		_ = tun.Close()
-		return
-	}
-	c.pool.put(tun, uses)
-}
-
-func (c *Client) drainWindow() time.Duration {
-	d := ClientDrain
-	if rtt := time.Duration(c.avgRTT()) * 2; rtt > d {
-		d = minDur(rtt, MaxDrain)
-	}
-	if d > MaxDrain {
-		d = MaxDrain
-	}
-	return d
-}
-
-func (c *Client) DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
-	c.ensure()
-	hello, err := HelloBytes(host, port)
-	if err != nil {
-		return nil, err
-	}
-	pc, err := c.lease(ctx)
-	if err != nil {
-		return nil, err
-	}
-	first := hello
-	if !pc.tun.sealed {
-		first = append(MakeProof(c.id, pc.tun.bind), hello...)
-		pc.tun.sealed = true
-	}
-	inner := tlsLike(strconv.Itoa(int(port)))
-	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
-	if !c.track(pc.tun) {
-		_ = pc.tun.Close()
-		return nil, net.ErrClosed
-	}
-	ss := newSession(pc.tun, true, target, first, inner, &c.sess)
-	ss.fail = c.replyFailed
-	ss.drain = c.drainWindow()
-	ss.start()
-	return &clientConn{Client: c, session: ss, uses: pc.uses}, nil
-}
-
-func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
-	c.ensure()
-	pc, err := c.lease(ctx)
-	if err != nil {
-		return nil, err
-	}
-	hello, _ := HelloBytes(uotHost, 0)
-	first := hello
-	if !pc.tun.sealed {
-		first = append(MakeProof(c.id, pc.tun.bind), hello...)
-		pc.tun.sealed = true
-	}
-	if err := sendWithPad(pc.tun, first); err != nil {
-		_ = pc.tun.Close()
-		return nil, err
-	}
-	_ = pc.tun.SetReadDeadline(time.Now().Add(c.cfg.HandshakeTimeout))
-	err = pc.tun.ReadReply()
-	_ = pc.tun.SetReadDeadline(time.Time{})
-	if err != nil {
-		_ = pc.tun.Close()
-		return nil, err
-	}
-	if !c.track(pc.tun) {
-		_ = pc.tun.Close()
-		return nil, net.ErrClosed
-	}
-	return &clientPacketConn{
-		Client:     c,
-		udpSession: newUDPSession(pc.tun, true, c.drainWindow(), 0, 0),
-		uses:       pc.uses,
-	}, nil
-}
-
-type purrConn struct {
-	tun  *Tunnel
-	uses int
-}
-
-func (c *Client) lease(ctx context.Context) (*purrConn, error) {
-	if tun, uses, ok := c.pool.take(); ok {
-		c.mu.Lock()
-		c.hits++
-		c.mu.Unlock()
-		return c.fresh(&purrConn{tun: tun, uses: uses + 1}), nil
-	}
-	c.mu.Lock()
-	c.miss++
-	c.misses++
-	tune := *c.tuneNow.Load()
-	c.mu.Unlock()
-	tun, err := c.race(ctx, tune.raceN)
-	if err != nil {
-		return nil, err
-	}
-	return c.fresh(&purrConn{tun: tun, uses: 1}), nil
-}
-
-func (c *Client) fresh(pc *purrConn) *purrConn {
-	if !pc.tun.life.drawn() {
-		pc.tun.life = newLife(c.cfg.PoolMaxUses)
-	}
-	return pc
-}
-
-func (c *Client) run() {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	last := time.Now()
-	for {
-		select {
-		case <-c.ctx.Done():
-			return
-		case <-c.kick:
-		case <-ticker.C:
-		}
-		if time.Since(last) >= time.Second {
-			c.tick()
-			last = time.Now()
-		}
-		c.topUp()
-	}
-}
-
-func (c *Client) spawn() {
-	select {
-	case c.sem <- struct{}{}:
-	case <-c.ctx.Done():
-		c.mu.Lock()
-		c.flying--
-		c.mu.Unlock()
-		return
-	}
-	defer func() { <-c.sem }()
-
-	pause := time.NewTimer(time.Duration(randInt63n(int64(120 * time.Millisecond))))
-	select {
-	case <-pause.C:
-	case <-c.ctx.Done():
-		pause.Stop()
-	}
-	tun, err := c.dialOne(c.ctx)
-
-	c.mu.Lock()
-	c.flying--
-	was := c.fails
-	if err != nil {
-		c.fails++
-		c.hold = time.Now().Add(500 * time.Millisecond << uint(minInt(c.fails, 6)))
-	} else {
-		c.fails = 0
-	}
-	fails := c.fails
-	c.mu.Unlock()
-	if err != nil {
-		if c.ctx.Err() == nil && (fails == 1 || fails%10 == 0) {
-			log.Warnln("[Nakis] couldn't open a tunnel to the server (%d failed in a row), will keep retrying with a growing pause: %v", fails, err)
-		}
-		return
-	}
-	if was >= 3 {
-		log.Infoln("[Nakis] tunnels to the server are working again")
-	}
-	c.pool.put(tun, 0)
+	c.pool.notify()
 }
 
 func (c *Client) topUp() {
-	if c.cfg.noWarm {
-		return
-	}
+	total, idle := c.pool.counts()
 	c.mu.Lock()
 	if time.Now().Before(c.hold) {
 		c.mu.Unlock()
 		return
 	}
-	idle := c.pool.size()
-	n := minInt(minInt(c.want, c.pool.maxSize)-idle-c.flying, SpawnCap-c.flying)
+	target := min(c.want, c.cfg.MaxCarriers)
+	n := target - total
+	if n == 0 && idle == 0 && total < c.cfg.MaxCarriers {
+		n = 1
+	}
+	if n > 16-c.flying {
+		n = 16 - c.flying
+	}
 	if n <= 0 {
 		c.mu.Unlock()
 		return
@@ -542,43 +482,274 @@ func (c *Client) topUp() {
 	}
 }
 
+func (c *Client) spawn() {
+	car, err := c.race(c.ctx, c.tuneNow.Load().raceN, false)
+	c.mu.Lock()
+	c.flying--
+	if err != nil {
+		c.fails++
+		c.hold = time.Now().Add(500 * time.Millisecond << uint(min(c.fails, 6)))
+	} else {
+		c.fails = 0
+	}
+	c.mu.Unlock()
+	if err != nil {
+		if c.ctx.Err() == nil {
+			log.Debugln("[Nakis] failed to open a carrier: %v", err)
+		}
+		return
+	}
+	if !c.pool.add(car) {
+		_ = car.sess.Close()
+	}
+}
+
+func (c *Client) candidates(ctx context.Context) []string {
+	var out []string
+	for _, srv := range c.cfg.Server {
+		host, port, err := net.SplitHostPort(srv)
+		if err != nil {
+			continue
+		}
+		if c.doh != nil && net.ParseIP(host) == nil {
+			ips, err := c.doh.Lookup(ctx, host)
+			if err == nil && len(ips) > 0 {
+				for _, ip := range ips {
+					out = append(out, net.JoinHostPort(ip.String(), port))
+				}
+				continue
+			}
+		}
+		out = append(out, net.JoinHostPort(host, port))
+	}
+	if len(out) == 0 {
+		out = append(out, c.cfg.Server...)
+	}
+	c.mu.Lock()
+	costs := make(map[string]int64, len(out))
+	now := time.Now()
+	for _, a := range out {
+		card := c.book[a]
+		switch {
+		case card == nil:
+			costs[a] = int64(100 * time.Millisecond)
+		case now.Before(card.coolUntil):
+			costs[a] = card.lat + int64(2*time.Second)
+		case card.lat > 0:
+			costs[a] = card.lat
+		default:
+			costs[a] = int64(100 * time.Millisecond)
+		}
+	}
+	c.mu.Unlock()
+	sort.SliceStable(out, func(i, j int) bool { return costs[out[i]] < costs[out[j]] })
+	return out
+}
+
+func (c *Client) grade(addr string, d time.Duration, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	card := c.book[addr]
+	if card == nil {
+		if len(c.book) >= 4096 {
+			for k := range c.book {
+				delete(c.book, k)
+				break
+			}
+		}
+		card = &scoreCard{}
+		c.book[addr] = card
+	}
+	if !ok {
+		card.fails = min(card.fails+1, 10)
+		card.coolUntil = time.Now().Add(min(time.Duration(card.fails)*2*time.Second, time.Minute))
+		card.lat = min(card.lat*2+int64(time.Second), int64(30*time.Second))
+		return
+	}
+	card.fails = 0
+	card.coolUntil = time.Time{}
+	if card.lat == 0 || card.lat >= int64(time.Second) {
+		card.lat = int64(d)
+	} else {
+		card.lat += (int64(d) - card.lat) / 4
+	}
+	if d > 0 {
+		if c.rtt == 0 {
+			c.rtt = int64(d)
+		} else {
+			c.rtt += (int64(d) - c.rtt) / 8
+		}
+	}
+}
+
+func (c *Client) avgRTT() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.rtt
+}
+
+func (c *Client) dialOne(ctx context.Context, addr string) (*carrier, error) {
+	dctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	conn, err := c.cfg.DialContext(dctx, "tcp", addr)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(handshakeTimeout)
+	_ = conn.SetDeadline(deadline)
+	tc := tls.Client(conn, c.tlsCfg)
+	if err := tc.HandshakeContext(ctx); err != nil {
+		_ = conn.Close()
+		c.grade(addr, 0, false)
+		return nil, err
+	}
+	bind, err := bindOf(tc.ConnectionState())
+	if err != nil {
+		_ = tc.Close()
+		c.grade(addr, 0, false)
+		return nil, err
+	}
+	if _, err := tc.Write(protocol.AuthHello(c.id, bind)); err != nil {
+		_ = tc.Close()
+		c.grade(addr, 0, false)
+		return nil, err
+	}
+	var ack [2]byte
+	if _, err := io.ReadFull(tc, ack[:]); err != nil {
+		_ = tc.Close()
+		c.grade(addr, 0, false)
+		return nil, err
+	}
+	if ack[0] != protocol.AuthVersion || ack[1] != 0 {
+		_ = tc.Close()
+		c.grade(addr, 0, false)
+		return nil, errors.New("nakis: auth rejected")
+	}
+	_ = tc.SetDeadline(time.Time{})
+	start := time.Now()
+	sess := nmux.ClientWith(tc, c.muxOpts)
+	c.grade(addr, time.Since(start), true)
+	return &carrier{sess: sess, opened: time.Now()}, nil
+}
+
+func (c *Client) race(ctx context.Context, width int, adopt bool) (*carrier, error) {
+	cands := c.candidates(ctx)
+	if width > 0 && len(cands) > width {
+		cands = cands[:width]
+	}
+	if len(cands) == 0 {
+		return nil, errors.New("nakis: no server candidates")
+	}
+	car, err := race.First(ctx, len(cands), 50*time.Millisecond, func(rctx context.Context, i int) (*carrier, error) {
+		car, err := c.dialOne(rctx, cands[i])
+		if err != nil {
+			return nil, err
+		}
+		return car, nil
+	}, func(lost *carrier) {
+		if lost == nil || lost.sess == nil {
+			return
+		}
+		if adopt && c.pool.add(lost) {
+			return
+		}
+		_ = lost.sess.Close()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return car, nil
+}
+
+func (c *Client) lease(ctx context.Context) (*carrier, error) {
+	for {
+		if car := c.pool.pick(); car != nil {
+			c.mu.Lock()
+			c.hits++
+			c.mu.Unlock()
+			return car, nil
+		}
+		total, _ := c.pool.counts()
+		if total >= c.cfg.MaxCarriers {
+			ch := c.pool.waitCh()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-c.ctx.Done():
+				return nil, c.ctx.Err()
+			case <-ch:
+			}
+			continue
+		}
+		c.mu.Lock()
+		c.miss++
+		c.misses++
+		c.mu.Unlock()
+		car, err := c.race(ctx, c.tuneNow.Load().raceN, true)
+		if err != nil {
+			return nil, err
+		}
+		if !c.pool.add(car) {
+			_ = car.sess.Close()
+			ch := c.pool.waitCh()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-c.ctx.Done():
+				return nil, c.ctx.Err()
+			case <-ch:
+			}
+			continue
+		}
+		car.reserved.Add(1)
+		return car, nil
+	}
+}
+
+func (c *Client) openStream(ctx context.Context, kind byte, addr []byte) (*nmux.Stream, *carrier, error) {
+	var last error
+	for i := 0; i < 2; i++ {
+		car, err := c.lease(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		st, err := car.sess.Open(kind, addr)
+		car.reserved.Add(-1)
+		if err == nil {
+			c.poke()
+			return st, car, nil
+		}
+		last = err
+		c.pool.drop(car)
+	}
+	return nil, nil, last
+}
+
 func (c *Client) tick() {
 	c.mu.Lock()
 	need := c.used + 1
 	c.used = 0
-	if c.miss > 0 {
-		c.want += maxInt(c.miss*4, 4)
+	prev := c.want
+	switch {
+	case c.miss > 0:
+		c.want += max(c.miss*4, 4)
 		c.calm = 0
-	} else if need > c.want {
+	case need > c.want:
 		c.want = need + need/2
 		c.calm = 0
-	} else {
+	default:
 		c.calm++
-		if c.calm >= 10 && c.want > c.cfg.PoolLo && c.want > need*2 {
-			c.want = maxInt(c.want-c.want/8, c.cfg.PoolLo)
+		if c.calm >= 10 && c.want > min(2, c.cfg.MaxCarriers) && c.want > need*2 {
+			c.want = max(c.want-c.want/8, min(2, c.cfg.MaxCarriers))
 			c.calm = 0
 		}
 	}
-	hi := c.tuneNow.Load().poolHi
-	c.want = minInt(maxInt(c.want, c.cfg.PoolLo), minInt(hi, c.pool.maxSize))
+	c.want = min(max(c.want, min(2, c.cfg.MaxCarriers)), min(c.tuneNow.Load().poolHi, c.cfg.MaxCarriers))
 	c.miss = 0
+	_ = prev
 	c.mu.Unlock()
-
-	c.pool.sweep()
+	c.pool.sweep(45 * time.Second)
 	c.retune()
-}
-
-func approach(cur, target int) int {
-	step := (target - cur) / 3
-	if step == 0 {
-		switch {
-		case target > cur:
-			step = 1
-		case target < cur:
-			step = -1
-		}
-	}
-	return cur + step
 }
 
 func (c *Client) retune() {
@@ -592,7 +763,6 @@ func (c *Client) retune() {
 	fails := c.fails
 	hits, misses := c.hits, c.misses
 	c.mu.Unlock()
-
 	total := int(hits + misses)
 	rate := -1.0
 	if total >= 8 {
@@ -612,238 +782,70 @@ func (c *Client) retune() {
 		goal = c.tuneMid
 	}
 	cur := c.tuneNow.Load()
-	next := tuning{
-		poolHi: approach(cur.poolHi, goal.poolHi),
-		raceN:  approach(cur.raceN, goal.raceN),
-	}
-	next.poolHi = minInt(maxInt(next.poolHi, minInt(c.cfg.PoolLo+4, c.cfg.PoolHi)), c.cfg.PoolHi)
-	next.raceN = clampInt(next.raceN, 2, 12)
+	next := tuning{poolHi: approach(cur.poolHi, goal.poolHi), raceN: approach(cur.raceN, goal.raceN)}
+	floorHi := min(6, c.cfg.MaxCarriers)
+	next.poolHi = min(max(next.poolHi, floorHi), c.cfg.MaxCarriers)
+	next.raceN = clamp(next.raceN, 2, 12)
 	c.tuneNow.Store(&next)
 }
 
-type scoreCard struct {
-	lat       int64
-	fails     int
-	coolUntil time.Time
-}
-
-func (c *Client) grade(addr string, d time.Duration, ok bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	card := c.book[addr]
-	if card == nil {
-		if len(c.book) >= 4096 {
-			for k := range c.book {
-				delete(c.book, k)
-				break
-			}
-		}
-		card = &scoreCard{}
-		c.book[addr] = card
-	}
-	if !ok {
-		card.fails = minInt(card.fails+1, 10)
-		card.coolUntil = time.Now().Add(minDur(time.Duration(card.fails)*2*time.Second, time.Minute))
-		card.lat = minInt64(card.lat*2+int64(time.Second), int64(30*time.Second))
-		return
-	}
-	card.fails = 0
-	card.coolUntil = time.Time{}
-	if card.lat == 0 || card.lat >= int64(time.Second) {
-		card.lat = int64(d)
-	} else {
-		card.lat += (int64(d) - card.lat) / 4
-	}
-	if d > 0 {
-		if c.rtt == 0 {
-			c.rtt = int64(d)
-		} else {
-			c.rtt += (int64(d) - c.rtt) / 8
-		}
-	}
-}
-
-func minInt64(a, b int64) int64 {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func (c *Client) avgRTT() int64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.rtt
-}
-
-func (c *Client) candidates() []string {
-	addrs := append([]string(nil), c.cfg.Server...)
-	mrandShuffle(addrs)
-	c.mu.Lock()
-	costs := make(map[string]int64, len(addrs))
-	now := time.Now()
-	for _, a := range addrs {
-		card := c.book[a]
+func approach(cur, target int) int {
+	step := (target - cur) / 3
+	if step == 0 {
 		switch {
-		case card == nil:
-			costs[a] = int64(100 * time.Millisecond)
-		case now.Before(card.coolUntil):
-			costs[a] = card.lat + int64(2*time.Second)
-		case card.lat > 0:
-			costs[a] = card.lat
-		default:
-			costs[a] = int64(100 * time.Millisecond)
+		case target > cur:
+			step = 1
+		case target < cur:
+			step = -1
 		}
 	}
+	return cur + step
+}
+
+func (c *Client) DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
+	c.ensure()
+	addr, err := protocol.EncodeAddr(host, port)
+	if err != nil {
+		return nil, err
+	}
+	actx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	st, car, err := c.openStream(actx, nmux.KindStream, addr)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	connCtx, connCancel := context.WithCancel(c.ctx)
+	rc := newReplayConn(c, connCtx, connCancel, addr, st, car)
+	if !c.track(rc) {
+		_ = rc.Abort()
+		connCancel()
+		return nil, net.ErrClosed
+	}
+	c.mu.Lock()
+	c.used++
 	c.mu.Unlock()
-	sort.SliceStable(addrs, func(i, j int) bool { return costs[addrs[i]] < costs[addrs[j]] })
-	return addrs
+	return rc, nil
 }
 
-func mrandShuffle(list []string) {
-	for i := len(list) - 1; i > 0; i-- {
-		j := randIntN(i + 1)
-		list[i], list[j] = list[j], list[i]
-	}
-}
-
-func (c *Client) tlsForDial(ctx context.Context) (*tls.Config, error) {
-	cfg := c.tlsCfg
-	if c.cfg.ECH == nil {
-		return cfg, nil
-	}
-	list, err := c.cfg.ECH(ctx)
+func (c *Client) ListenPacket(ctx context.Context) (net.PacketConn, error) {
+	c.ensure()
+	addr, err := protocol.EncodeAddr(protocol.UoTHost, 0)
 	if err != nil {
-		return nil, fmt.Errorf("resolve ECH config: %w", err)
-	}
-	cfg = cfg.Clone()
-	cfg.EncryptedClientHelloConfigList = list
-	if cfg.MinVersion < tls.VersionTLS13 {
-		cfg.MinVersion = tls.VersionTLS13
-	}
-	return cfg, nil
-}
-
-func (c *Client) dialTo(ctx context.Context, addr string) (*Tunnel, error) {
-	start := time.Now()
-	dctx, dcancel := context.WithTimeout(ctx, c.cfg.DialTimeout)
-	raw, err := c.cfg.DialContext(dctx, "tcp", addr)
-	dcancel()
-	if err != nil {
-		if ctx.Err() == nil {
-			c.grade(addr, 0, false)
-		}
 		return nil, err
 	}
-	if !c.cfg.TLS {
-		c.grade(addr, time.Since(start), true)
-		return WrapTunnel(raw, nil), nil
-	}
-	cfg, err := c.tlsForDial(ctx)
+	actx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	st, car, err := c.openStream(actx, nmux.KindStream, addr)
+	cancel()
 	if err != nil {
-		_ = raw.Close()
 		return nil, err
 	}
-	b := NewBatcher(raw)
-	tc := tls.Client(b, cfg)
-	hctx, cancel := context.WithTimeout(ctx, c.cfg.HandshakeTimeout)
-	err = tc.HandshakeContext(hctx)
-	cancel()
-	if err != nil {
-		_ = raw.Close()
-		if ctx.Err() == nil {
-			c.grade(addr, 0, false)
-		}
-		return nil, fmt.Errorf("tls: %w", err)
+	pc := newUoTPacketConn(c, st, car)
+	if !c.track(pc) {
+		_ = pc.Close()
+		return nil, net.ErrClosed
 	}
-	bind, err := bindOf(tc.ConnectionState())
-	if err != nil {
-		_ = raw.Close()
-		return nil, err
-	}
-	tun := WrapTunnel(tc, b)
-	tun.bind = bind
-	c.grade(addr, time.Since(start), true)
-	return tun, nil
-}
-
-func (c *Client) dialOne(ctx context.Context) (*Tunnel, error) {
-	addrs := c.candidates()
-	last := errors.New("all dials failed")
-	for _, addr := range addrs {
-		tun, err := c.dialTo(ctx, addr)
-		if err == nil {
-			return tun, nil
-		}
-		last = err
-	}
-	return nil, last
-}
-
-type raceResult struct {
-	tun *Tunnel
-	err error
-}
-
-func (c *Client) race(ctx context.Context, width int) (*Tunnel, error) {
-	addrs := c.candidates()
-	if len(addrs) > width {
-		addrs = addrs[:width]
-	}
-	if len(addrs) == 0 {
-		return nil, errors.New("no server address")
-	}
-
-	raceCtx, cancel := context.WithCancel(ctx)
-	results := make(chan raceResult, len(addrs))
-	for i, addr := range addrs {
-		go func(i int, addr string) {
-			res := raceResult{err: errSkipped}
-			defer func() {
-				if r := recover(); r != nil {
-					res = raceResult{err: fmt.Errorf("dial panic: %v", r)}
-				}
-				results <- res
-			}()
-			if i >= 2 {
-				t := time.NewTimer(time.Duration(i-1) * RaceStep)
-				defer t.Stop()
-				select {
-				case <-t.C:
-				case <-raceCtx.Done():
-					return
-				}
-			}
-			tun, err := c.dialTo(raceCtx, addr)
-			res = raceResult{tun: tun, err: err}
-		}(i, addr)
-	}
-
-	var lastErr error
-	for i := range addrs {
-		r := <-results
-		if r.err == nil {
-			go c.adoptLosers(results, len(addrs)-i-1, cancel)
-			return r.tun, nil
-		}
-		if !errors.Is(r.err, errSkipped) {
-			lastErr = r.err
-		}
-	}
-	cancel()
-	if lastErr == nil {
-		lastErr = errors.New("all dials skipped")
-	}
-	return nil, lastErr
-}
-
-func (c *Client) adoptLosers(results <-chan raceResult, left int, cancel context.CancelFunc) {
-	for ; left > 0; left-- {
-		r := <-results
-		if r.err != nil || r.tun == nil {
-			continue
-		}
-		c.pool.put(r.tun, 0)
-	}
-	cancel()
+	c.mu.Lock()
+	c.used++
+	c.mu.Unlock()
+	return pc, nil
 }

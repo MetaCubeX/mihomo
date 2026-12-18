@@ -1712,33 +1712,21 @@ proxies: # socks5
     server: 1.2.3.4
     port: 8443
     uuid: "<32 hex chars, the same on both ends>"
-    # tls: true # 默认 true；false 为明文（不要用在公网）
-    # sni: example.com # 留空时使用 server；tls 下必须能通过 sni 或 tls-pins 校验服务端
+    # sni: example.com # 不填时用 server；走系统 CA 时必填，配了 tls-pins 可以留空
     # tls-pins:
     #   - "sha256 of the server certificate SPKI, 64 hex chars"
-    # skip-cert-verify: false
-    # alpn: [h2, http/1.1]
-    # certificate: ./client.crt # mTLS, optional
-    # private-key: ./client.key
     # ech-opts:
     #   enable: true
     #   config: "<ECHConfigList base64>"
-    udp: true
     # alt-servers: ["backup.example.com:8443"]
-    # race-count: 3
-    # pool-lo: 2
-    # pool-hi: 32
-    # pool-max-age: 45 # seconds
-    # pool-max-uses: 8 # 0 = unlimited
-    # dial-timeout: 8 # seconds
-    # handshake-timeout: 10 # seconds
+    # doh: ["https://1.1.1.1/dns-query"] # 解析 server 域名用；留空交给 mihomo 自己的 DNS
+    # max-carriers: 32
+    # max-streams: 128
+    # window: 262144
+    # max-window: 8388608
     # send-pack: 20480
     # send-tail: 512
-    # send-quiet: 4
-    # shape-up: "100-300,400-1200" # overrides the automatic upstream shaping plan
-    # shape-wait: 20 # milliseconds
-    # half-close-timeout: 120 # seconds
-    # udp-jitter: 8 # milliseconds, 0 disables
+    # shape-up: [[120,300],[300,900],[500,1200]] # 最多 8 组 [min,max]，1-16382
 
   # anytls
   - name: anytls
@@ -2633,25 +2621,18 @@ listeners:
     type: nakis
     port: 8443
     listen: 0.0.0.0
-    # routing-mark: 0 # 为监听socket设置routing-mark（仅支持linux）
     uuid: "<32 hex chars, the same on the client>"
-    # tls: true # 默认 true；false 为明文
-    certificate: ./server.crt # 证书 PEM 格式，或者 证书的路径
+    certificate: ./server.crt # 证书 PEM 格式，或者证书路径
     private-key: ./server.key
     # ech-key: | # 可由 mihomo generate ech-keypair <明文域名> 生成
     #   -----BEGIN ECH KEYS-----
     #   ...
-    udp: true
-    # handshake-timeout: 10 # seconds
-    # idle-timeout: 120 # seconds between two sessions on one tunnel
-    # shutdown-timeout: 20 # seconds
-    # half-close-timeout: 120 # seconds
-    # max-conns: 4096
+    # max-streams: 1024
+    # window: 262144
+    # max-window: 8388608
     # send-pack: 32768
     # send-tail: 512
-    # send-quiet: 4
-    # udp-jitter: 8 # milliseconds
-    # udp-idle-timeout: 300 # seconds
+    # shape-up: [[120,300],[300,900]] # 最多 8 组 [min,max]，1-16382
 
   - name: mieru-in-1
     type: mieru

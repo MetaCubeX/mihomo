@@ -1,10 +1,9 @@
 package nakis
 
 import (
+	"bufio"
 	"context"
-	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"strconv"
@@ -12,28 +11,28 @@ import (
 	"sync/atomic"
 	"time"
 
-	N "github.com/metacubex/mihomo/common/net"
-	"github.com/metacubex/mihomo/component/keepalive"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/tls"
+
+	"github.com/metacubex/mihomo/transport/nakis/internal/autotune"
+	"github.com/metacubex/mihomo/transport/nakis/internal/nmux"
+	"github.com/metacubex/mihomo/transport/nakis/internal/protocol"
 )
 
 type ServerConfig struct {
 	UUID             string
-	TLS              bool
 	TLSConfig        *tls.Config
 	HandshakeTimeout time.Duration
-	IdleTimeout      time.Duration
 	ShutdownTimeout  time.Duration
-	HalfCloseTimeout time.Duration
 	MaxConns         int
+	UOTIdleTimeout   time.Duration
 
-	SendPack  int
-	SendTail  int
-	SendQuiet int
-
-	UDP            bool
-	UDPIdleTimeout time.Duration
+	MaxStreams int
+	Window     int
+	MaxWindow  int
+	SendPack   int
+	SendTail   int
+	ShapeUp    [][2]int
 }
 
 type Handler interface {
@@ -41,66 +40,95 @@ type Handler interface {
 	HandleUDP(ctx context.Context, remote net.Addr, conn net.PacketConn)
 }
 
-type Server struct {
-	cfg   ServerConfig
-	sess  SessionConfig
-	guard *Guard
-
-	slots chan struct{}
-	mu    sync.Mutex
-	conns map[net.Conn]*connMark
-	down  bool
-
-	wg       sync.WaitGroup
-	turned   atomic.Int64
-	turnNote atomic.Bool
-	skewNote atomic.Bool
+type connMark struct {
+	busy atomic.Int32
 }
 
-type connMark struct{ busy atomic.Bool }
+type Server struct {
+	cfg     ServerConfig
+	id      []byte
+	tuner   *autotune.Machine
+	muxOpts nmux.Options
+
+	slots     chan struct{}
+	hsSlots   chan struct{}
+	streamMem atomic.Int64
+	uotMem    atomic.Int64
+
+	mu       sync.Mutex
+	conns    map[net.Conn]*connMark
+	sessions map[*nmux.Session]struct{}
+	closing  bool
+	wg       sync.WaitGroup
+}
 
 func NewServer(cfg ServerConfig) (*Server, error) {
-	id, err := ParseUUID(cfg.UUID)
+	id, err := protocol.ParseUUID(cfg.UUID)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.TLS && cfg.TLSConfig == nil {
-		return nil, errors.New("nakis: tls is on but no tls config")
+	if cfg.TLSConfig == nil {
+		return nil, errors.New("nakis: tls config is required")
 	}
-	cfg.SendPack = clampInt(cfg.SendPack, 1024, PackCap)
-	cfg.SendTail = clampInt(cfg.SendTail, 0, cfg.SendPack-1)
-	cfg.SendQuiet = clampInt(cfg.SendQuiet, 0, 64)
 	if cfg.HandshakeTimeout <= 0 {
-		cfg.HandshakeTimeout = 10 * time.Second
-	}
-	if cfg.IdleTimeout <= 0 {
-		cfg.IdleTimeout = 120 * time.Second
+		cfg.HandshakeTimeout = handshakeTimeout
 	}
 	if cfg.ShutdownTimeout <= 0 {
-		cfg.ShutdownTimeout = 20 * time.Second
-	}
-	if cfg.HalfCloseTimeout <= 0 {
-		cfg.HalfCloseTimeout = 120 * time.Second
+		cfg.ShutdownTimeout = shutdownTimeout
 	}
 	if cfg.MaxConns <= 0 {
-		cfg.MaxConns = 4096
+		cfg.MaxConns = maxConnsDefault
 	}
-	if cfg.UDPIdleTimeout <= 0 {
-		cfg.UDPIdleTimeout = 300 * time.Second
+	if cfg.UOTIdleTimeout <= 0 {
+		cfg.UOTIdleTimeout = uotIdle
 	}
-	return &Server{
-		cfg:   cfg,
-		guard: NewGuard(id),
-		sess: SessionConfig{
-			SendPack:         cfg.SendPack,
-			SendTail:         cfg.SendTail,
-			SendQuiet:        cfg.SendQuiet,
-			HalfCloseTimeout: cfg.HalfCloseTimeout,
-			DrainWindow:      ServerDrain,
-		},
-		slots: make(chan struct{}, cfg.MaxConns),
-		conns: map[net.Conn]*connMark{},
-	}, nil
+	if cfg.MaxStreams == 0 {
+		cfg.MaxStreams = DefaultMaxStreamsServer
+	}
+	if cfg.Window == 0 {
+		cfg.Window = DefaultWindow
+	}
+	if cfg.MaxWindow == 0 {
+		cfg.MaxWindow = DefaultMaxWindow
+	}
+	if cfg.SendPack == 0 {
+		cfg.SendPack = DefaultSendPackServer
+	}
+	if cfg.SendTail == 0 {
+		cfg.SendTail = DefaultSendTail
+	}
+	if err := checkShape(cfg.ShapeUp); err != nil {
+		return nil, err
+	}
+	cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail = clampStreamConfig(cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail)
+	s := &Server{
+		cfg:      cfg,
+		id:       id,
+		slots:    make(chan struct{}, cfg.MaxConns),
+		hsSlots:  make(chan struct{}, handshakeSlots),
+		conns:    map[net.Conn]*connMark{},
+		sessions: map[*nmux.Session]struct{}{},
+	}
+	s.tuner = autotune.New(boundsFor(cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack))
+	s.muxOpts = buildMuxOptions(false, cfg.MaxStreams, cfg.Window, cfg.MaxWindow, cfg.SendPack, cfg.SendTail, cfg.ShapeUp, s.tuner)
+	s.muxOpts.Budget = s.chargeMem
+	return s, nil
+}
+
+func (s *Server) chargeMem(delta int64) bool {
+	for {
+		cur := s.streamMem.Load()
+		next := cur + delta
+		if next < 0 {
+			next = 0
+		}
+		if delta > 0 && next > streamMemBudget {
+			return false
+		}
+		if s.streamMem.CompareAndSwap(cur, next) {
+			return true
+		}
+	}
 }
 
 func (s *Server) Serve(ctx context.Context, ln net.Listener, h Handler) error {
@@ -116,308 +144,219 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener, h Handler) error {
 	}()
 	defer s.drain()
 
-	var pause acceptPause
+	var backoff time.Duration
 	for {
-		conn, err := ln.Accept()
+		raw, err := ln.Accept()
 		if err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
-			if !pause.wait(ctx, err) {
-				if ctx.Err() != nil {
-					return nil
-				}
-				return err
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else if backoff *= 2; backoff > time.Second {
+				backoff = time.Second
 			}
-			continue
+			select {
+			case <-time.After(backoff):
+				continue
+			case <-ctx.Done():
+				return nil
+			}
 		}
-		pause.reset()
-		keepalive.TCPKeepAlive(conn)
+		backoff = 0
 		select {
 		case s.slots <- struct{}{}:
 		default:
-			log.Warnln("[Nakis] already at the limit of %d connections, dropping new ones until some finish", s.cfg.MaxConns)
-			_ = conn.Close()
+			_ = raw.Close()
 			continue
 		}
-		if !s.track(conn) {
+		s.mu.Lock()
+		if s.closing {
+			s.mu.Unlock()
 			<-s.slots
-			_ = conn.Close()
+			_ = raw.Close()
 			continue
 		}
+		mark := &connMark{}
+		s.conns[raw] = mark
+		s.mu.Unlock()
 		s.wg.Add(1)
-		go func() {
+		go func(raw net.Conn, mark *connMark) {
 			defer s.wg.Done()
-			defer s.untrack(conn)
-			defer func() { <-s.slots }()
-			s.handleConn(ctx, conn, h)
-		}()
-	}
-}
-
-type acceptPause struct{ d time.Duration }
-
-func (p *acceptPause) reset() { p.d = 0 }
-
-func (p *acceptPause) wait(ctx context.Context, err error) bool {
-	if errors.Is(err, net.ErrClosed) {
-		return false
-	}
-	if p.d == 0 {
-		p.d = 5 * time.Millisecond
-	} else {
-		p.d = minDur(p.d*2, time.Second)
-	}
-	t := time.NewTimer(p.d)
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return true
-	case <-ctx.Done():
-		return false
-	}
-}
-
-func (s *Server) track(c net.Conn) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.down {
-		return false
-	}
-	s.conns[c] = &connMark{}
-	return true
-}
-
-func (s *Server) untrack(c net.Conn) {
-	s.mu.Lock()
-	delete(s.conns, c)
-	s.mu.Unlock()
-}
-
-func (s *Server) closeIdle() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for c, m := range s.conns {
-		if !m.busy.Load() {
-			_ = c.Close()
-		}
+			defer func() {
+				s.mu.Lock()
+				delete(s.conns, raw)
+				s.mu.Unlock()
+				<-s.slots
+			}()
+			s.handleConn(ctx, raw, mark, h)
+		}(raw, mark)
 	}
 }
 
 func (s *Server) drain() {
+	s.mu.Lock()
+	s.closing = true
+	for sess := range s.sessions {
+		sess.GoAway()
+	}
+	s.mu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()
 		close(done)
 	}()
+	select {
+	case <-done:
+		return
+	case <-time.After(shutdownGrace):
+	}
 	s.closeIdle()
 	select {
 	case <-done:
 		return
 	case <-time.After(s.cfg.ShutdownTimeout):
-		log.Warnln("[Nakis] some sessions were still running when the shutdown wait ran out; closing them")
+		log.Warnln("[Nakis] shutdown wait timed out, closing remaining connections")
 	}
 	s.mu.Lock()
-	s.down = true
-	for c := range s.conns {
-		_ = c.Close()
+	for raw := range s.conns {
+		_ = raw.Close()
 	}
 	s.mu.Unlock()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		log.Errorln("[Nakis] some connections did not stop even after being closed")
+		log.Errorln("[Nakis] some connections did not stop after shutdown close")
 	}
 }
 
-func (s *Server) welcome(ctx context.Context, raw net.Conn) (*Tunnel, error) {
-	if s.cfg.TLSConfig == nil {
-		return WrapTunnel(raw, nil), nil
+func (s *Server) closeIdle() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for raw, mark := range s.conns {
+		if mark.busy.Load() == 0 {
+			_ = raw.Close()
+		}
 	}
-	b := NewBatcher(raw)
-	tc := tls.Server(b, s.cfg.TLSConfig)
-	hctx, cancel := context.WithTimeout(ctx, s.cfg.HandshakeTimeout)
-	err := tc.HandshakeContext(hctx)
-	cancel()
-	if err != nil {
-		return nil, fmt.Errorf("tls: %w", err)
+}
+
+func (s *Server) handleConn(ctx context.Context, raw net.Conn, mark *connMark, h Handler) {
+	defer raw.Close()
+	select {
+	case s.hsSlots <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
+	hsHeld := true
+	defer func() {
+		if hsHeld {
+			<-s.hsSlots
+		}
+	}()
+	deadline := time.Now().Add(s.cfg.HandshakeTimeout)
+	_ = raw.SetDeadline(deadline)
+	tc := tls.Server(raw, s.cfg.TLSConfig)
+	if err := tc.HandshakeContext(ctx); err != nil {
+		log.Debugln("[Nakis] tls handshake failed from %s: %v", raw.RemoteAddr(), err)
+		return
 	}
 	bind, err := bindOf(tc.ConnectionState())
 	if err != nil {
-		return nil, err
-	}
-	tun := WrapTunnel(tc, b)
-	tun.bind = bind
-	return tun, nil
-}
-
-var errTurnedAway = errors.New("turned away")
-
-func (s *Server) admit(mc *Tunnel) error {
-	frame, _, err := mc.ReadFirst(s.cfg.IdleTimeout, minDur(s.cfg.HandshakeTimeout, 3*time.Second))
-	if err != nil {
-		return err
-	}
-	if frame == nil {
-		s.refuse(errors.New("not a nakis frame"))
-		mc.QuietClose()
-		return errTurnedAway
-	}
-	var verdict error
-	if len(frame) < ProofSize {
-		verdict = ErrBadMac
-	} else {
-		verdict = s.guard.Accept(frame[:ProofSize], mc.bind)
-	}
-	if verdict != nil {
-		PutBuf(frame)
-		s.refuse(verdict)
-		mc.QuietClose()
-		return errTurnedAway
-	}
-	if len(frame) == ProofSize {
-		PutBuf(frame)
-		return nil
-	}
-	mc.Unread(frame, ProofSize)
-	return nil
-}
-
-func (s *Server) refuse(err error) {
-	s.turned.Add(1)
-	if s.turnNote.CompareAndSwap(false, true) {
-		time.AfterFunc(time.Minute, func() {
-			n := s.turned.Swap(0)
-			s.turnNote.Store(false)
-			log.Warnln("[Nakis] turned away %d connection(s) in the last minute that didn't present a valid proof; if one of them is yours, check the uuid and the clock", n)
-		})
-	}
-	var stale *StaleError
-	if errors.As(err, &stale) && s.skewNote.CompareAndSwap(false, true) {
-		log.Warnln("[Nakis] a client's clock is %v away from mine; the allowed gap is %v", stale.Skew.Round(time.Second), ProofWindow)
-		time.AfterFunc(10*time.Second, func() { s.skewNote.Store(false) })
 		return
 	}
-	log.Debugln("[Nakis] proof refused: %v", err)
-}
-
-func (s *Server) handleConn(ctx context.Context, raw net.Conn, h Handler) {
-	defer raw.Close()
-	defer func() {
-		if r := recover(); r != nil {
-			log.Errorln("[Nakis] handleConn panic: %v", r)
-		}
-	}()
-	mark := s.markOf(raw)
-	tun, err := s.welcome(ctx, raw)
-	if err != nil {
-		log.Debugln("[Nakis] handshake failed from %s: %v", raw.RemoteAddr(), err)
+	peek := time.Now().Add(min(s.cfg.HandshakeTimeout, 3*time.Second))
+	_ = tc.SetReadDeadline(peek)
+	br := bufio.NewReaderSize(tc, 16<<10)
+	var hello [protocol.AuthSize + 1]byte
+	if _, err := io.ReadFull(br, hello[:]); err != nil || !protocol.CheckAuth(s.id, bind, hello[:]) {
+		log.Debugln("[Nakis] auth rejected from %s", raw.RemoteAddr())
+		_ = tc.Close()
 		return
 	}
-	defer tun.Close()
-	if err := s.admit(tun); err != nil {
+	_ = tc.SetDeadline(time.Time{})
+	if _, err := tc.Write([]byte{protocol.AuthVersion, 0}); err != nil {
+		_ = tc.Close()
 		return
 	}
-
-	for {
-		_ = raw.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
-		again, err := s.serveOne(ctx, tun, mark, h)
-		mark.busy.Store(false)
-		if err != nil {
-			if !errors.Is(err, io.EOF) && !errors.Is(err, ErrNap) && ctx.Err() == nil {
-				log.Debugln("[Nakis] request ended from %s: %v", raw.RemoteAddr(), err)
-			}
-			return
-		}
-		if !again {
-			return
-		}
-	}
-}
-
-func (s *Server) markOf(c net.Conn) *connMark {
+	<-s.hsSlots
+	hsHeld = false
+	ac := &authConn{Conn: tc, r: br}
+	sess := nmux.ServerWith(ac, s.muxOpts)
+	defer sess.Close()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if m := s.conns[c]; m != nil {
-		return m
-	}
-	return &connMark{}
-}
-
-func readN(mc *Tunnel, n int) ([]byte, error) {
-	buf := make([]byte, n)
-	_, err := io.ReadFull(mc, buf)
-	return buf, err
-}
-
-func (s *Server) serveOne(ctx context.Context, mc *Tunnel, mark *connMark, h Handler) (bool, error) {
-	version, err := mc.ReadByte()
-	if err != nil {
-		return false, err
-	}
-	mark.busy.Store(true)
-	if ctx.Err() != nil {
-		return false, ctx.Err()
-	}
-	if version != HelloVersion {
-		return false, fmt.Errorf("nakis: invalid protocol version 0x%x", version)
-	}
-	cmd, err := mc.ReadByte()
-	if err != nil {
-		return false, err
-	}
-	if cmd != CmdHug {
-		return false, fmt.Errorf("nakis: unknown command 0x%x", cmd)
-	}
-	idLen, err := mc.ReadByte()
-	if err != nil {
-		return false, err
-	}
-	if idLen > 0 {
-		if _, err := readN(mc, int(idLen)); err != nil {
-			return false, err
+	s.sessions[sess] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.sessions, sess)
+		s.mu.Unlock()
+	}()
+	var open atomic.Int32
+	for {
+		st, err := sess.Accept()
+		if err != nil {
+			return
 		}
+		s.mu.Lock()
+		if s.closing {
+			s.mu.Unlock()
+			_ = st.Abort()
+			continue
+		}
+		if open.Add(1) > int32(s.cfg.MaxStreams) {
+			open.Add(-1)
+			s.mu.Unlock()
+			_ = st.Abort()
+			continue
+		}
+		mark.busy.Add(1)
+		s.mu.Unlock()
+		go func(st *nmux.Stream) {
+			defer func() {
+				open.Add(-1)
+				s.mu.Lock()
+				mark.busy.Add(-1)
+				s.mu.Unlock()
+				if r := recover(); r != nil {
+					log.Errorln("[Nakis] stream panic: %v", r)
+				}
+			}()
+			s.handleStream(ctx, st, h)
+		}(st)
 	}
-	hostLen, err := mc.ReadByte()
-	if err != nil {
-		return false, err
-	}
-	if hostLen == 0 {
-		return false, errors.New("nakis: connect host empty")
-	}
-	host, err := readN(mc, int(hostLen))
-	if err != nil {
-		return false, err
-	}
-	pb, err := readN(mc, 2)
-	if err != nil {
-		return false, err
-	}
-	_ = mc.SetReadDeadline(time.Time{})
-
-	if string(host) == uotHost {
-		return s.serveUoT(ctx, mc, h), nil
-	}
-	target := net.JoinHostPort(string(host), strconv.Itoa(int(binary.BigEndian.Uint16(pb))))
-	return s.serveTCP(ctx, mc, target, tlsLike(strconv.Itoa(int(binary.BigEndian.Uint16(pb)))), h), nil
 }
 
-func (s *Server) serveTCP(ctx context.Context, mc *Tunnel, target string, inner bool, h Handler) bool {
-	ss := newSession(mc, false, target, nil, inner, &s.sess)
-	ss.start()
-	h.HandleTCP(ctx, target, N.NewDeadlineConn(ss))
-	return ss.Reusable()
+func (s *Server) handleStream(ctx context.Context, st *nmux.Stream, h Handler) {
+	defer st.Close()
+	if st.Kind() != nmux.KindStream {
+		_ = st.Abort()
+		return
+	}
+	host, port, _, err := protocol.DecodeAddr(st.Addr())
+	if err != nil {
+		_, _ = st.Write(protocol.OopsBytes(0, "bad request"))
+		_ = st.CloseWrite()
+		return
+	}
+	if host == protocol.UoTHost {
+		s.handleUoT(ctx, st, h)
+		return
+	}
+	if _, err := st.Write([]byte{protocol.Cozy}); err != nil {
+		return
+	}
+	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
+	h.HandleTCP(ctx, target, st)
 }
 
-func (s *Server) serveUoT(ctx context.Context, mc *Tunnel, h Handler) bool {
-	if !s.cfg.UDP {
-		_ = mc.Send(nil, OopsBytes(0, "udp is switched off on this server"))
-		return false
+func (s *Server) handleUoT(ctx context.Context, st *nmux.Stream, h Handler) {
+	if s.uotMem.Add(uotStreamCost) > uotBudget {
+		s.uotMem.Add(-uotStreamCost)
+		_ = st.Abort()
+		return
 	}
-	if err := sendWithPad(mc, CozyByte); err != nil {
-		return false
-	}
-	u := newUDPSession(mc, false, ServerDrain, 0, s.cfg.UDPIdleTimeout)
-	h.HandleUDP(ctx, mc.RemoteAddr(), u)
-	return u.Reusable()
+	defer s.uotMem.Add(-uotStreamCost)
+	pc := newServerUoTPacketConn(st, s.cfg.UOTIdleTimeout)
+	h.HandleUDP(ctx, st.RemoteAddr(), pc)
+	_ = pc.Close()
 }

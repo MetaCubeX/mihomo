@@ -1,27 +1,20 @@
 package config
 
-import (
-	"encoding/json"
-)
+import "encoding/json"
 
 type NakisServer struct {
-	Enable           bool   `json:"enable"`
-	Listen           string `json:"listen"`
-	UUID             string `json:"uuid"`
-	TLS              bool   `json:"tls"`
-	Certificate      string `json:"certificate,omitempty"`
-	PrivateKey       string `json:"private-key,omitempty"`
-	ECHKey           string `json:"ech-key,omitempty"`
-	HandshakeTimeout int    `json:"handshake-timeout,omitempty"`
-	IdleTimeout      int    `json:"idle-timeout,omitempty"`
-	ShutdownTimeout  int    `json:"shutdown-timeout,omitempty"`
-	HalfCloseTimeout int    `json:"half-close-timeout,omitempty"`
-	MaxConns         int    `json:"max-conns,omitempty"`
-	SendPack         int    `json:"send-pack,omitempty"`
-	SendTail         int    `json:"send-tail,omitempty"`
-	SendQuiet        int    `json:"send-quiet,omitempty"`
-	UDP              bool   `json:"udp"`
-	UDPIdleTimeout   int    `json:"udp-idle-timeout,omitempty"`
+	Enable      bool     `json:"enable"`
+	Listen      string   `json:"listen"`
+	UUID        string   `json:"uuid"`
+	Certificate string   `json:"certificate,omitempty"`
+	PrivateKey  string   `json:"private-key,omitempty"`
+	ECHKey      string   `json:"ech-key,omitempty"`
+	MaxStreams  int      `json:"max-streams,omitempty"`
+	Window      int      `json:"window,omitempty"`
+	MaxWindow   int      `json:"max-window,omitempty"`
+	SendPack    int      `json:"send-pack,omitempty"`
+	SendTail    int      `json:"send-tail,omitempty"`
+	ShapeUp     [][2]int `json:"shape-up,omitempty"`
 }
 
 func (s NakisServer) String() string {

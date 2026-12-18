@@ -4,7 +4,6 @@ import (
 	"context"
 	"net"
 	"sync/atomic"
-	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	C "github.com/metacubex/mihomo/constant"
@@ -17,7 +16,6 @@ import (
 
 	"github.com/metacubex/sing/common/bufio"
 	M "github.com/metacubex/sing/common/metadata"
-	"github.com/metacubex/tls"
 )
 
 type Listener struct {
@@ -35,33 +33,24 @@ func New(config LC.NakisServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 			inbound.WithSpecialRules(""),
 		}
 	}
-	var tlsCfg *tls.Config
-	if config.TLS {
-		cfg, err := nakis.BuildServerTLS(nakis.TLSServerOptions{
-			Certificate: config.Certificate,
-			PrivateKey:  config.PrivateKey,
-			ECHKey:      config.ECHKey,
-		})
-		if err != nil {
-			return nil, err
-		}
-		cfg.Time = ntp.Now
-		tlsCfg = cfg
+	tlsCfg, err := nakis.BuildServerTLS(nakis.TLSServerOptions{
+		Certificate: config.Certificate,
+		PrivateKey:  config.PrivateKey,
+		ECHKey:      config.ECHKey,
+	})
+	if err != nil {
+		return nil, err
 	}
+	tlsCfg.Time = ntp.Now
 	srv, err := nakis.NewServer(nakis.ServerConfig{
-		UUID:             config.UUID,
-		TLS:              config.TLS,
-		TLSConfig:        tlsCfg,
-		HandshakeTimeout: time.Duration(config.HandshakeTimeout) * time.Second,
-		IdleTimeout:      time.Duration(config.IdleTimeout) * time.Second,
-		ShutdownTimeout:  time.Duration(config.ShutdownTimeout) * time.Second,
-		HalfCloseTimeout: time.Duration(config.HalfCloseTimeout) * time.Second,
-		MaxConns:         config.MaxConns,
-		SendPack:         config.SendPack,
-		SendTail:         config.SendTail,
-		SendQuiet:        config.SendQuiet,
-		UDP:              config.UDP,
-		UDPIdleTimeout:   time.Duration(config.UDPIdleTimeout) * time.Second,
+		UUID:       config.UUID,
+		TLSConfig:  tlsCfg,
+		MaxStreams: config.MaxStreams,
+		Window:     config.Window,
+		MaxWindow:  config.MaxWindow,
+		SendPack:   config.SendPack,
+		SendTail:   config.SendTail,
+		ShapeUp:    config.ShapeUp,
 	})
 	if err != nil {
 		return nil, err
@@ -106,13 +95,8 @@ func (l *Listener) Address() string {
 	return l.listener.Addr().String()
 }
 
-func (l *Listener) RawAddress() string {
-	return l.config.Listen
-}
-
-func (l *Listener) Config() string {
-	return l.config.String()
-}
+func (l *Listener) RawAddress() string { return l.config.Listen }
+func (l *Listener) Config() string     { return l.config.String() }
 
 func (l *Listener) HandleTCP(ctx context.Context, target string, conn net.Conn) {
 	addr := socks5.ParseAddr(target)

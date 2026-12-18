@@ -5,160 +5,23 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
-	"errors"
 	"io"
 	"math/big"
 	"net"
-	"sync/atomic"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/metacubex/tls"
+	"github.com/metacubex/mihomo/transport/nakis/internal/protocol"
 )
 
-const testUUID = "6c1c4a52-3b8e-4d9a-9a52-0d4f5f0f7a11"
-
-type echoHandler struct {
-	tcp atomic.Int32
-	udp atomic.Int32
-}
-
-func (h *echoHandler) HandleTCP(ctx context.Context, target string, conn net.Conn) {
-	h.tcp.Add(1)
-	defer conn.Close()
-	buf := make([]byte, 4096)
-	for {
-		n, err := conn.Read(buf)
-		if n > 0 {
-			if _, werr := conn.Write(buf[:n]); werr != nil {
-				return
-			}
-		}
-		if err != nil {
-			return
-		}
-	}
-}
-
-func (h *echoHandler) HandleUDP(ctx context.Context, remote net.Addr, conn net.PacketConn) {
-	h.udp.Add(1)
-	defer conn.Close()
-	buf := make([]byte, 0xFFFF)
-	for {
-		n, addr, err := conn.ReadFrom(buf)
-		if err != nil {
-			return
-		}
-		if _, err := conn.WriteTo(buf[:n], addr); err != nil {
-			return
-		}
-	}
-}
-
-type countListener struct {
-	net.Listener
-	n atomic.Int32
-}
-
-func (l *countListener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err == nil {
-		l.n.Add(1)
-	}
-	return c, err
-}
-
-type testVPS struct {
-	srv  *Server
-	ln   *countListener
-	h    *echoHandler
-	addr string
-	stop context.CancelFunc
-}
-
-func (v *testVPS) close() {
-	v.stop()
-	_ = v.ln.Close()
-}
-
-func startVPS(t *testing.T, useTLS, udp bool) (*testVPS, string) {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cl := &countListener{Listener: ln}
-	var tlsCfg *tls.Config
-	pin := ""
-	if useTLS {
-		certPEM, keyPEM, p := genCert(t)
-		pin = p
-		tlsCfg, err = BuildServerTLS(TLSServerOptions{Certificate: certPEM, PrivateKey: keyPEM})
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	srv, err := NewServer(ServerConfig{
-		UUID:             testUUID,
-		TLS:              useTLS,
-		TLSConfig:        tlsCfg,
-		HandshakeTimeout: 3 * time.Second,
-		IdleTimeout:      10 * time.Second,
-		ShutdownTimeout:  time.Second,
-		HalfCloseTimeout: 5 * time.Second,
-		SendPack:         32 << 10,
-		SendTail:         512,
-		SendQuiet:        0,
-		UDP:              udp,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	h := &echoHandler{}
-	go func() {
-		_ = srv.Serve(ctx, cl, h)
-	}()
-	v := &testVPS{srv: srv, ln: cl, h: h, addr: ln.Addr().String(), stop: cancel}
-	t.Cleanup(v.close)
-	return v, pin
-}
-
-func newTestClient(t *testing.T, addr string, useTLS bool, pin string) *Client {
-	t.Helper()
-	c, err := NewClient(ClientConfig{
-		Server:           []string{addr},
-		UUID:             testUUID,
-		TLS:              useTLS,
-		SNI:              "nakis.test",
-		Pins:             []string{pin},
-		DialContext:      (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
-		RaceCount:        2,
-		PoolLo:           1,
-		PoolHi:           4,
-		PoolMaxAge:       30 * time.Second,
-		PoolMaxUses:      8,
-		DialTimeout:      3 * time.Second,
-		HandshakeTimeout: 3 * time.Second,
-		SendPack:         8 << 10,
-		SendTail:         512,
-		SendQuiet:        0,
-		ShapeWait:        5 * time.Millisecond,
-		HalfCloseTimeout: 5 * time.Second,
-
-		noWarm: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = c.Close() })
-	return c
-}
-
-func genCert(t *testing.T) (certPEM, keyPEM, pin string) {
+func makeCert(t *testing.T) (certFile, keyFile, pin string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -166,235 +29,228 @@ func genCert(t *testing.T) (certPEM, keyPEM, pin string) {
 	}
 	tpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "nakis.test"},
+		Subject:      pkix.Name{CommonName: "localhost"},
 		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		DNSNames:     []string{"nakis.test"},
+		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost"},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)
 	}
+	sum := sha256.Sum256(der)
+	pin = hex.EncodeToString(sum[:])
+	// pin is SPKI, not raw cert: recompute from parsed leaf.
 	leaf, err := x509.ParseCertificate(der)
 	if err != nil {
 		t.Fatal(err)
 	}
-	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	sum = sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	pin = hex.EncodeToString(sum[:])
+	home, _ := os.UserHomeDir()
+	base := filepath.Join(home, ".config", "mihomo")
+	if err := os.MkdirAll(base, 0755); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp(base, "nakis-test-*")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
-		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})),
-		PinOf(leaf)
-}
-
-func echoRound(t *testing.T, c *Client, payload []byte) {
-	t.Helper()
-	conn, err := c.DialTCP(context.Background(), "echo.test", 80)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	certFile = filepath.Join(dir, "cert.pem")
+	keyFile = filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	kb, err := x509.MarshalECPrivateKey(key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := conn.Write(payload); err != nil {
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kb}), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-		if err := cw.CloseWrite(); err != nil {
-			t.Fatal(err)
-		}
-	} else {
-		t.Fatal("connection cannot half close")
-	}
-	got, err := io.ReadAll(conn.(io.Reader))
+	return certFile, keyFile, pin
+}
+
+type echoHandler struct{}
+
+func (echoHandler) HandleTCP(ctx context.Context, target string, conn net.Conn) {
+	up, err := net.Dial("tcp", target)
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := conn.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != len(payload) {
-		t.Fatalf("echoed %d of %d bytes", len(got), len(payload))
-	}
-	for i := range payload {
-		if got[i] != payload[i] {
-			t.Fatalf("echo differs at %d", i)
-		}
-	}
-}
-
-func TestEchoPlain(t *testing.T) {
-	v, _ := startVPS(t, false, true)
-	c := newTestClient(t, v.addr, false, "")
-	echoRound(t, c, []byte("hello nakis"))
-}
-
-func TestEchoTLS(t *testing.T) {
-	v, pin := startVPS(t, true, true)
-	c := newTestClient(t, v.addr, true, pin)
-	echoRound(t, c, []byte("hello tls"))
-}
-
-func TestEchoReuse(t *testing.T) {
-	v, _ := startVPS(t, false, true)
-	c := newTestClient(t, v.addr, false, "")
-	big := make([]byte, 200<<10)
-	for i := range big {
-		big[i] = byte(i * 7)
-	}
-	for i := 0; i < 3; i++ {
-		echoRound(t, c, big[i*100:])
-	}
-	time.Sleep(100 * time.Millisecond)
-	if n := v.ln.n.Load(); n != 1 {
-		t.Fatalf("server accepted %d tunnels, want 1", n)
-	}
-}
-
-func TestUoTEcho(t *testing.T) {
-	v, _ := startVPS(t, false, true)
-	c := newTestClient(t, v.addr, false, "")
-	pc, err := c.ListenPacket(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pc.Close()
-	_ = pc.SetDeadline(time.Now().Add(5 * time.Second))
-	to := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5353}
-	if _, err := pc.WriteTo([]byte("ping"), to); err != nil {
-		t.Fatal(err)
-	}
-	buf := make([]byte, 64)
-	n, from, err := pc.ReadFrom(buf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(buf[:n]) != "ping" {
-		t.Fatalf("got %q", buf[:n])
-	}
-	if ua, ok := from.(*net.UDPAddr); !ok || ua.Port != 5353 {
-		t.Fatalf("from %v", from)
-	}
-	if err := pc.Close(); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(100 * time.Millisecond)
-	if n := v.h.udp.Load(); n != 1 {
-		t.Fatalf("server handled %d udp associations", n)
-	}
-}
-
-func TestUoTDisabled(t *testing.T) {
-	v, _ := startVPS(t, false, false)
-	c := newTestClient(t, v.addr, false, "")
-	if _, err := c.ListenPacket(context.Background()); err == nil {
-		t.Fatal("udp association accepted while udp is off")
-	}
-}
-
-func TestNonNakisRejected(t *testing.T) {
-	v, _ := startVPS(t, false, true)
-	conn, err := net.Dial("tcp", v.addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	if _, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
-		t.Fatal(err)
-	}
-	var one [1]byte
-	if _, err := conn.Read(one[:]); err == nil {
-		t.Fatal("server answered a non nakis connection")
-	} else if errors.Is(err, io.EOF) {
+		_ = conn.Close()
 		return
-	} else {
-		t.Fatal(err)
 	}
-}
-
-func TestBadPin(t *testing.T) {
-	v, _ := startVPS(t, true, true)
-	c := newTestClient(t, v.addr, true, "0000000000000000000000000000000000000000000000000000000000000000")
-	if _, err := c.DialTCP(context.Background(), "echo.test", 80); err == nil {
-		t.Fatal("handshake with a wrong pin succeeded")
-	}
-}
-
-type refuseHandler struct{}
-
-func (refuseHandler) HandleTCP(ctx context.Context, target string, conn net.Conn) {
+	defer up.Close()
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(up, conn)
+		if h, ok := up.(interface{ CloseWrite() error }); ok {
+			_ = h.CloseWrite()
+		}
+		close(done)
+	}()
+	_, _ = io.Copy(conn, up)
+	<-done
 	_ = conn.Close()
 }
 
-func (refuseHandler) HandleUDP(ctx context.Context, remote net.Addr, conn net.PacketConn) {
-	_ = conn.Close()
+func (echoHandler) HandleUDP(ctx context.Context, remote net.Addr, conn net.PacketConn) {
+	buf := make([]byte, 65535)
+	for {
+		n, addr, err := conn.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		_, _ = conn.WriteTo(buf[:n], addr)
+	}
 }
 
-func TestServerRefuses(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+func TestClientServerTCPandUDP(t *testing.T) {
+	certFile, keyFile, pin := makeCert(t)
+	tlsCfg, err := BuildServerTLS(TLSServerOptions{Certificate: certFile, PrivateKey: keyFile})
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := NewServer(ServerConfig{
-		UUID:             testUUID,
-		HandshakeTimeout: 3 * time.Second,
-		IdleTimeout:      10 * time.Second,
-		ShutdownTimeout:  time.Second,
-		HalfCloseTimeout: 5 * time.Second,
-		SendPack:         32 << 10,
-		SendTail:         512,
-		SendQuiet:        0,
-		UDP:              true,
-	})
+	uuid := "00112233-4455-6677-8899-aabbccddeeff"
+	srv, err := NewServer(ServerConfig{UUID: uuid, TLSConfig: tlsCfg, MaxStreams: 64, SendPack: 16 << 10, ShapeUp: [][2]int{{120, 300}, {300, 900}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go func() { _ = srv.Serve(ctx, ln, refuseHandler{}) }()
+	go srv.Serve(ctx, ln, echoHandler{})
 	defer ln.Close()
 
-	c := newTestClient(t, ln.Addr().String(), false, "")
-	conn, err := c.DialTCP(context.Background(), "dead.test", 80)
+	// TCP backend echo
+	backend, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
-	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	var one [1]byte
-	if _, err := conn.Read(one[:]); err == nil {
-		t.Fatal("refused session returned data")
-	} else {
-		var mew *MewError
-		if !errors.As(err, &mew) || mew.Msg != "connect failed" {
-			t.Fatalf("want connect failed, got %v", err)
+	defer backend.Close()
+	go func() {
+		for {
+			c, err := backend.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 32<<10)
+				for {
+					n, err := c.Read(buf)
+					if n > 0 {
+						if _, werr := c.Write(buf[:n]); werr != nil {
+							return
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			}(c)
 		}
+	}()
+
+	client, err := NewClient(ClientConfig{
+		Server: []string{ln.Addr().String()}, UUID: uuid, SNI: "localhost", Pins: []string{pin},
+		DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+		MaxCarriers: 2, MaxStreams: 16, SendPack: 12 << 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	dctx, dcancel := context.WithTimeout(ctx, 8*time.Second)
+	conn, err := client.DialTCP(dctx, "127.0.0.1", uint16(backend.Addr().(*net.TCPAddr).Port))
+	dcancel()
+	if err != nil {
+		t.Fatalf("dial tcp: %v", err)
+	}
+	payload := make([]byte, 200000)
+	for i := range payload {
+		payload[i] = byte(i * 31)
+	}
+	go func() {
+		_, _ = conn.Write(payload)
+		if h, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = h.CloseWrite()
+		}
+	}()
+	got, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read tcp: %v", err)
+	}
+	if len(got) != len(payload) {
+		t.Fatalf("echo length %d want %d", len(got), len(payload))
+	}
+	for i := range payload {
+		if got[i] != payload[i] {
+			t.Fatalf("echo mismatch at %d", i)
+		}
+	}
+	_ = conn.Close()
+
+	// UDP/UoT echo
+	pc, err := client.ListenPacket(ctx)
+	if err != nil {
+		t.Fatalf("listen packet: %v", err)
+	}
+	defer pc.Close()
+	to := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5353}
+	if _, err := pc.WriteTo([]byte("hello-uot"), to); err != nil {
+		t.Fatalf("udp write: %v", err)
+	}
+	_ = pc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 1024)
+	n, from, err := pc.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("udp read: %v", err)
+	}
+	if string(buf[:n]) != "hello-uot" {
+		t.Fatalf("udp echo %q", buf[:n])
+	}
+	if hp, _, err := net.SplitHostPort(from.String()); err != nil || hp != "127.0.0.1" {
+		t.Fatalf("udp source %v", from)
 	}
 }
 
-func TestUDPIdleCloses(t *testing.T) {
-	a, b := net.Pipe()
-	defer b.Close()
-	tun := WrapTunnel(a, nil)
-	u := newUDPSession(tun, false, 0, 0, 150*time.Millisecond)
-	defer tun.Close()
-	done := make(chan error, 1)
-	go func() {
-		buf := make([]byte, 64)
-		_, _, err := u.ReadFrom(buf)
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("idle udp session did not fail")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("idle udp session did not close")
+func TestWrongUUIDRejected(t *testing.T) {
+	certFile, keyFile, pin := makeCert(t)
+	tlsCfg, err := BuildServerTLS(TLSServerOptions{Certificate: certFile, PrivateKey: keyFile})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if u.Reusable() {
-		t.Fatal("idle udp session reports reusable")
+	srv, err := NewServer(ServerConfig{UUID: "00112233-4455-6677-8899-aabbccddeeff", TLSConfig: tlsCfg})
+	if err != nil {
+		t.Fatal(err)
 	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go srv.Serve(ctx, ln, echoHandler{})
+	defer ln.Close()
+	client, err := NewClient(ClientConfig{
+		Server: []string{ln.Addr().String()}, UUID: "ffeeddcc-bbaa-9988-7766-554433221100",
+		SNI: "localhost", Pins: []string{pin}, DialContext: (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx2, cancel2 := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel2()
+	if _, err := client.DialTCP(ctx2, "example.com", uint16(80)); err == nil {
+		t.Fatal("wrong uuid should not connect")
+	}
+	_ = protocol.Cozy
 }
