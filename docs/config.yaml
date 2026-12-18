@@ -1726,7 +1726,7 @@ proxies: # socks5
     # max-window: 8388608
     # send-pack: 20480
     # send-tail: 512
-    # shape-up: [[120,300],[300,900],[500,1200]] # 最多 8 组 [min,max]，1-16382
+    # shape-up: "120-300,300-900,500-1200" # 最多 8 段 lo-hi，1-16382
 
   # anytls
   - name: anytls
@@ -2632,7 +2632,7 @@ listeners:
     # max-window: 8388608
     # send-pack: 32768
     # send-tail: 512
-    # shape-up: [[120,300],[300,900]] # 最多 8 组 [min,max]，1-16382
+    # shape-up: "120-300,300-900" # 最多 8 段 lo-hi，1-16382
 
   - name: mieru-in-1
     type: mieru

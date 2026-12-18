@@ -42,6 +42,10 @@ func New(config LC.NakisServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		return nil, err
 	}
 	tlsCfg.Time = ntp.Now
+	shape, err := nakis.ParseShape(config.ShapeUp)
+	if err != nil {
+		return nil, err
+	}
 	srv, err := nakis.NewServer(nakis.ServerConfig{
 		UUID:       config.UUID,
 		TLSConfig:  tlsCfg,
@@ -50,7 +54,7 @@ func New(config LC.NakisServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		MaxWindow:  config.MaxWindow,
 		SendPack:   config.SendPack,
 		SendTail:   config.SendTail,
-		ShapeUp:    config.ShapeUp,
+		ShapeUp:    shape,
 	})
 	if err != nil {
 		return nil, err

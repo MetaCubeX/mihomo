@@ -12,16 +12,16 @@ import (
 
 type NakisOption struct {
 	BaseOption
-	UUID        string   `inbound:"uuid"`
-	Certificate string   `inbound:"certificate,omitempty"`
-	PrivateKey  string   `inbound:"private-key,omitempty"`
-	ECHKey      string   `inbound:"ech-key,omitempty"`
-	MaxStreams  int      `inbound:"max-streams,omitempty"`
-	Window      int      `inbound:"window,omitempty"`
-	MaxWindow   int      `inbound:"max-window,omitempty"`
-	SendPack    int      `inbound:"send-pack,omitempty"`
-	SendTail    *int     `inbound:"send-tail,omitempty"`
-	ShapeUp     [][2]int `inbound:"shape-up,omitempty"`
+	UUID        string `inbound:"uuid"`
+	Certificate string `inbound:"certificate,omitempty"`
+	PrivateKey  string `inbound:"private-key,omitempty"`
+	ECHKey      string `inbound:"ech-key,omitempty"`
+	MaxStreams  int    `inbound:"max-streams,omitempty"`
+	Window      int    `inbound:"window,omitempty"`
+	MaxWindow   int    `inbound:"max-window,omitempty"`
+	SendPack    int    `inbound:"send-pack,omitempty"`
+	SendTail    *int   `inbound:"send-tail,omitempty"`
+	ShapeUp     string `inbound:"shape-up,omitempty"`
 }
 
 func (o NakisOption) Equal(config C.InboundConfig) bool {

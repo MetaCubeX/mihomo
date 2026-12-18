@@ -30,13 +30,13 @@ type NakisOption struct {
 	AltServers []string   `proxy:"alt-servers,omitempty"`
 	DoH        []string   `proxy:"doh,omitempty"`
 
-	MaxCarriers int      `proxy:"max-carriers,omitempty"`
-	MaxStreams  int      `proxy:"max-streams,omitempty"`
-	Window      int      `proxy:"window,omitempty"`
-	MaxWindow   int      `proxy:"max-window,omitempty"`
-	SendPack    int      `proxy:"send-pack,omitempty"`
-	SendTail    int      `proxy:"send-tail,omitempty"`
-	ShapeUp     [][2]int `proxy:"shape-up,omitempty"`
+	MaxCarriers int    `proxy:"max-carriers,omitempty"`
+	MaxStreams  int    `proxy:"max-streams,omitempty"`
+	Window      int    `proxy:"window,omitempty"`
+	MaxWindow   int    `proxy:"max-window,omitempty"`
+	SendPack    int    `proxy:"send-pack,omitempty"`
+	SendTail    int    `proxy:"send-tail,omitempty"`
+	ShapeUp     string `proxy:"shape-up,omitempty"`
 }
 
 func (t *Nakis) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
@@ -113,6 +113,10 @@ func NewNakis(option NakisOption) (*Nakis, error) {
 		}
 		servers = append(servers, net.JoinHostPort(host, port))
 	}
+	shape, err := nakis.ParseShape(option.ShapeUp)
+	if err != nil {
+		return nil, err
+	}
 	var echRaw []byte
 	echConfig, err := option.ECHOpts.Parse()
 	if err != nil {
@@ -137,7 +141,7 @@ func NewNakis(option NakisOption) (*Nakis, error) {
 		MaxWindow:   option.MaxWindow,
 		SendPack:    option.SendPack,
 		SendTail:    option.SendTail,
-		ShapeUp:     option.ShapeUp,
+		ShapeUp:     shape,
 	})
 	if err != nil {
 		return nil, err

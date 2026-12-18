@@ -2,7 +2,9 @@ package nakis
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
@@ -55,6 +57,43 @@ func clampStreamConfig(maxStreams, window, maxWindow, sendPack, sendTail int) (i
 	sendPack = clamp(sendPack, 1024, 65535)
 	sendTail = clamp(sendTail, 0, sendPack-1)
 	return maxStreams, window, maxWindow, sendPack, sendTail
+}
+
+func ParseShape(text string) ([][2]int, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil, nil
+	}
+	var out [][2]int
+	if strings.HasPrefix(text, "[") {
+		if err := json.Unmarshal([]byte(text), &out); err != nil {
+			return nil, err
+		}
+	} else {
+		for _, item := range strings.Split(text, ",") {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			lo, hi, ok := strings.Cut(item, "-")
+			if !ok {
+				return nil, fmt.Errorf("shape-up range %q wants lo-hi", item)
+			}
+			a, err := strconv.Atoi(strings.TrimSpace(lo))
+			if err != nil {
+				return nil, err
+			}
+			b, err := strconv.Atoi(strings.TrimSpace(hi))
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, [2]int{a, b})
+		}
+	}
+	if err := checkShape(out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func checkShape(plan [][2]int) error {
