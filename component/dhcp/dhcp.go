@@ -9,12 +9,26 @@ import (
 	"github.com/metacubex/mihomo/component/iface"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
+	"github.com/insomniacslk/dhcp/iana"
 )
 
 var (
 	ErrNotResponding = errors.New("DHCP not responding")
 	ErrNotFound      = errors.New("DNS option not found")
 )
+
+// clientIdentifier builds a DHCP Client Identifier option (RFC 2132 section 9.14)
+// using the hardware type followed by the interface's MAC address. Some DHCP
+// servers drop Discover messages that do not carry this option.
+func clientIdentifier(hwAddr net.HardwareAddr) dhcpv4.Modifier {
+	if len(hwAddr) == 0 {
+		return func(*dhcpv4.DHCPv4) {}
+	}
+	ident := make([]byte, 0, 1+len(hwAddr))
+	ident = append(ident, byte(iana.HWTypeEthernet))
+	ident = append(ident, hwAddr...)
+	return dhcpv4.WithOption(dhcpv4.OptClientIdentifier(ident))
+}
 
 func ResolveDNSFromDHCP(context context.Context, ifaceName string) ([]netip.Addr, error) {
 	conn, err := ListenDHCPClient(context, ifaceName)
@@ -32,7 +46,7 @@ func ResolveDNSFromDHCP(context context.Context, ifaceName string) ([]netip.Addr
 		return nil, err
 	}
 
-	discovery, err := dhcpv4.NewDiscovery(ifaceObj.HardwareAddr, dhcpv4.WithBroadcast(true), dhcpv4.WithRequestedOptions(dhcpv4.OptionDomainNameServer))
+	discovery, err := dhcpv4.NewDiscovery(ifaceObj.HardwareAddr, dhcpv4.WithBroadcast(true), dhcpv4.WithRequestedOptions(dhcpv4.OptionDomainNameServer), clientIdentifier(ifaceObj.HardwareAddr))
 	if err != nil {
 		return nil, err
 	}
