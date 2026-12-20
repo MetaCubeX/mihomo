@@ -17,6 +17,7 @@ import (
 	"github.com/metacubex/mihomo/component/ech"
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
+	"github.com/metacubex/mihomo/listener/sing"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp"
 	tuic "github.com/metacubex/mihomo/transport/tuic/common"
@@ -40,8 +41,7 @@ type Listener struct {
 	quicListeners []*quic.Listener
 	httpServer    *http.Server
 	h3Server      *http3.Server
-	tunnel        C.Tunnel
-	additions     []inbound.Addition
+	handler       *sing.ListenerHandler
 	closeOnce     sync.Once
 
 	// HTTP/1 CONNECT takes ownership of the socket from http.Server.
@@ -114,11 +114,19 @@ func New(config LC.NaiveServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 		tlsConfig.ClientCAs = pool
 	}
 
+	// Using sing handler can automatically handle UoT
+	handler, err := sing.NewListenerHandler(sing.ListenerConfig{
+		Tunnel:    tunnel,
+		Type:      C.NAIVE,
+		Additions: additions,
+	})
+	if err != nil {
+		return nil, err
+	}
 	sl = &Listener{
-		config:    config,
-		tunnel:    tunnel,
-		additions: additions,
-		hijacked:  make(map[net.Conn]struct{}),
+		config:   config,
+		handler:  handler,
+		hijacked: make(map[net.Conn]struct{}),
 	}
 
 	if len(config.Network) == 0 {

@@ -3,16 +3,21 @@
 package inbound_test
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"net"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
+	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/listener/inbound"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func testInboundNaive(t *testing.T, inboundOptions inbound.NaiveOption, outboundOptions outbound.NaiveOption) {
@@ -30,6 +35,15 @@ func testInboundNaive(t *testing.T, inboundOptions inbound.NaiveOption, outbound
 
 	tunnel := NewHttpTestTunnel()
 	defer tunnel.Close()
+	tunnel.HandleUDPPacketFn = func(packet C.UDPPacket, metadata *C.Metadata) {
+		defer packet.Drop()
+		assert.Equal(t, C.NAIVE, metadata.Type)
+		assert.Equal(t, C.UDP, metadata.NetWork)
+		assert.Equal(t, "test", metadata.InUser)
+		assert.Equal(t, "naive_inbound", metadata.InName)
+		_, err := packet.WriteBack(packet.Data(), metadata.UDPAddr())
+		assert.NoError(t, err)
+	}
 
 	err = in.Listen(tunnel)
 	if !assert.NoError(t, err) {
@@ -56,7 +70,54 @@ func testInboundNaive(t *testing.T, inboundOptions inbound.NaiveOption, outbound
 	}
 	defer out.Close()
 
+	assert.False(t, out.SupportUDP())
+	assert.False(t, out.SupportUOT())
 	tunnel.DoTest(t, out)
+
+	for _, tc := range []struct {
+		name    string
+		udp     bool
+		version int
+	}{
+		{"default", true, 0},
+		{"v1", true, 1},
+		{"v2", true, 2},
+		{"udp-disabled", false, 0},
+	} {
+		t.Run("UoT/"+tc.name, func(t *testing.T) {
+			options := outboundOptions
+			options.UDP = tc.udp
+			options.UDPOverTCP = true
+			options.UDPOverTCPVersion = tc.version
+			proxy, err := outbound.NewNaive(options)
+			require.NoError(t, err)
+			defer proxy.Close()
+			require.Equal(t, tc.udp, proxy.SupportUDP())
+			require.True(t, proxy.SupportUOT())
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			pc, err := proxy.ListenPacketContext(ctx, &C.Metadata{NetWork: C.UDP, DstIP: remoteAddr, DstPort: 53})
+			require.NoError(t, err)
+			defer pc.Close()
+			require.NoError(t, pc.SetDeadline(time.Now().Add(10*time.Second)))
+
+			// Alternate destinations on one stream across the padding boundary.
+			targets := []netip.AddrPort{netip.AddrPortFrom(remoteAddr, 53), netip.MustParseAddrPort("[2001:db8::1]:443")}
+			buf := make([]byte, 2048)
+			for i := 0; i < 10; i++ {
+				target := net.UDPAddrFromAddrPort(targets[i%len(targets)])
+				payload := httpData[:1200+i]
+				n, err := pc.WriteTo(payload, target)
+				require.NoError(t, err)
+				assert.Equal(t, len(payload), n)
+				n, from, err := pc.ReadFrom(buf)
+				require.NoError(t, err)
+				assert.Equal(t, target.String(), from.String())
+				assert.Equal(t, payload, buf[:n])
+			}
+		})
+	}
 }
 
 func testInboundNaiveTLS(t *testing.T, quic bool) {

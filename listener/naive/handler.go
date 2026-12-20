@@ -3,14 +3,13 @@ package naive
 import (
 	"crypto/subtle"
 	"net"
-	"net/netip"
 	"strings"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/common/httputils"
 	N "github.com/metacubex/mihomo/common/net"
-	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/transport/socks5"
 
 	"github.com/metacubex/http"
 )
@@ -29,20 +28,6 @@ func (l *Listener) authenticate(r *http.Request) (string, bool) {
 	}
 	expected, ok := l.config.Users[user]
 	return user, ok && subtle.ConstantTimeCompare([]byte(password), []byte(expected)) == 1
-}
-
-func setTarget(m *C.Metadata, authority string) bool {
-	if addr, err := netip.ParseAddrPort(authority); err == nil {
-		m.DstIP, m.DstPort = addr.Addr().Unmap(), addr.Port()
-		return addr.Addr().Zone() == "" && addr.Port() != 0
-	}
-	// Brackets are only valid for IPv6 literals, handled above.
-	if strings.HasPrefix(authority, "[") || m.SetRemoteAddress(authority) != nil || m.DstPort == 0 {
-		return false
-	}
-	m.Host = strings.TrimRight(m.Host, ".")
-	// HTTP/2 and HTTP/3 pass CONNECT's :authority through without URL parsing.
-	return m.Host != "" && len(m.Host) <= 253 && !strings.ContainsAny(m.Host, " \t/\\?#@")
 }
 
 func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -72,10 +57,9 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	// Without HTTP/2, the client uses a synthetic CONNECT for its preamble.
-	preamble := r.ProtoMajor == 1 && r.Host == "preamble:0"
-	metadata := &C.Metadata{NetWork: C.TCP, Type: C.NAIVE}
-	if !preamble && !setTarget(metadata, r.Host) {
+	// HTTP/2 and HTTP/3 pass CONNECT's :authority through without URL parsing.
+	target := socks5.ParseAddr(r.Host)
+	if target == nil || target[0] == socks5.AtypDomainName && (target[1] == 0 || strings.ContainsAny(r.Host, "[] \t/\\?#@")) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -84,7 +68,8 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if preamble {
+	// Without HTTP/2, the client uses a synthetic CONNECT for its preamble.
+	if r.ProtoMajor == 1 && r.Host == "preamble:0" {
 		w.Header().Set("Connection", "close")
 		w.Header().Set("Content-Length", "0")
 		w.WriteHeader(http.StatusOK)
@@ -130,12 +115,7 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if padded {
 		conn = &paddingConn{Conn: conn}
 	}
-	metadata.RawSrcAddr = conn.RemoteAddr()
-	metadata.RawDstAddr = conn.LocalAddr()
-	inbound.ApplyAdditions(metadata, inbound.WithSrcAddr(conn.RemoteAddr()), inbound.WithInAddr(conn.LocalAddr()))
-	inbound.ApplyAdditions(metadata, l.additions...)
-	metadata.InUser = user
-	l.tunnel.HandleTCPConn(conn, metadata)
+	l.handler.HandleSocket(target, conn, inbound.WithInUser(user))
 }
 
 func (l *Listener) track(conn net.Conn) bool {

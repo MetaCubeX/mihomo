@@ -23,6 +23,9 @@ type NaiveOption struct {
 	IdleTimeout         int        `proxy:"idle-timeout,omitempty"`
 	TunnelTimeout       int        `proxy:"tunnel-timeout,omitempty"`
 	CA                  string     `proxy:"ca,omitempty"`
+	UDP                 bool       `proxy:"udp,omitempty"`
+	UDPOverTCP          bool       `proxy:"udp-over-tcp,omitempty"`
+	UDPOverTCPVersion   int        `proxy:"udp-over-tcp-version,omitempty"`
 }
 
 func NewNaive(NaiveOption) (*Naive, error) {

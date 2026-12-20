@@ -5,22 +5,28 @@ package outbound
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net"
 	"net/netip"
 	"strconv"
 	"time"
 
+	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/metacubex/naiveproxy-go"
+	M "github.com/metacubex/sing/common/metadata"
+	"github.com/metacubex/sing/common/uot"
 )
 
 type Naive struct {
 	*Base
 	client      *naiveproxy.Client
 	dialerProxy string
+	uotEnabled  bool
+	uotVersion  uint8
 }
 
 type NaiveOption struct {
@@ -38,6 +44,9 @@ type NaiveOption struct {
 	IdleTimeout         int        `proxy:"idle-timeout,omitempty"`
 	TunnelTimeout       int        `proxy:"tunnel-timeout,omitempty"`
 	CA                  string     `proxy:"ca,omitempty"`
+	UDP                 bool       `proxy:"udp,omitempty"`
+	UDPOverTCP          bool       `proxy:"udp-over-tcp,omitempty"`
+	UDPOverTCPVersion   int        `proxy:"udp-over-tcp-version,omitempty"`
 }
 
 func NewNaive(option NaiveOption) (*Naive, error) {
@@ -49,6 +58,13 @@ func NewNaive(option NaiveOption) (*Naive, error) {
 	}
 	if option.TunnelTimeout < 0 || option.TunnelTimeout > math.MaxInt32 {
 		return nil, errors.New("naive: invalid tunnel-timeout")
+	}
+	switch option.UDPOverTCPVersion {
+	case uot.Version, uot.LegacyVersion:
+	case 0:
+		option.UDPOverTCPVersion = uot.LegacyVersion
+	default:
+		return nil, fmt.Errorf("naive: invalid udp-over-tcp-version: %d", option.UDPOverTCPVersion)
 	}
 
 	echConfig, err := option.ECHOpts.Parse()
@@ -64,6 +80,7 @@ func NewNaive(option NaiveOption) (*Naive, error) {
 		Addr:         net.JoinHostPort(option.Server, strconv.Itoa(option.Port)),
 		Type:         C.Naive,
 		ProviderName: option.ProviderName,
+		UDP:          option.UDP && option.UDPOverTCP,
 		TFO:          option.TFO,
 		MPTCP:        option.MPTCP,
 		Interface:    option.Interface,
@@ -96,7 +113,13 @@ func NewNaive(option NaiveOption) (*Naive, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Naive{Base: base, client: client, dialerProxy: option.DialerProxy}, nil
+	return &Naive{
+		Base:        base,
+		client:      client,
+		dialerProxy: option.DialerProxy,
+		uotEnabled:  option.UDPOverTCP,
+		uotVersion:  uint8(option.UDPOverTCPVersion),
+	}, nil
 }
 
 func (n *Naive) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
@@ -105,6 +128,30 @@ func (n *Naive) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 		return nil, err
 	}
 	return NewConn(conn, n), nil
+}
+
+func (n *Naive) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
+	if !n.SupportUOT() {
+		return nil, C.ErrNotSupport
+	}
+	if err := n.ResolveUDP(ctx, metadata); err != nil {
+		return nil, err
+	}
+
+	target := uot.RequestDestination(n.uotVersion)
+	conn, err := n.client.DialContext(ctx, "tcp", target.String())
+	if err != nil {
+		return nil, err
+	}
+	request := uot.Request{Destination: M.SocksaddrFrom(metadata.DstIP, metadata.DstPort)}
+	if n.uotVersion == uot.LegacyVersion {
+		return NewPacketConn(N.NewThreadSafePacketConn(uot.NewConn(conn, request)), n), nil
+	}
+	return NewPacketConn(N.NewThreadSafePacketConn(uot.NewLazyConn(conn, request)), n), nil
+}
+
+func (n *Naive) SupportUOT() bool {
+	return n.uotEnabled
 }
 
 func (n *Naive) ProxyInfo() C.ProxyInfo {

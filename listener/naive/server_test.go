@@ -15,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/component/ca"
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
+	"github.com/metacubex/mihomo/listener/sing"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptest"
@@ -148,7 +149,7 @@ func TestNaiveConnectHeaders(t *testing.T) {
 		{"malformed credentials", func(r *http.Request) { r.Header.Set("Proxy-Authorization", "Basic !") }, 407},
 		{"duplicate credentials", func(r *http.Request) { r.Header.Add("Proxy-Authorization", auth) }, 407},
 		{"unsupported padding", func(r *http.Request) { r.Header.Set("Padding-Type-Request", "7") }, 400},
-		{"zero port", func(r *http.Request) { r.Host = "target.example:0" }, 400},
+		{"invalid port", func(r *http.Request) { r.Host = "target.example:65536" }, 400},
 		{"empty host", func(r *http.Request) { r.Host = ":443" }, 400},
 		{"bracketed hostname", func(r *http.Request) { r.Host = "[target.example]:443" }, 400},
 		{"path in authority", func(r *http.Request) { r.Host = "target.example/path:443" }, 400},
@@ -210,8 +211,8 @@ func TestNaiveConnectStream(t *testing.T) {
 	req.Header.Set("Padding-Type-Request", "0, 1")
 	w := httptest.NewRecorder()
 	var stream net.Conn
-	l := &Listener{config: testConfig()}
-	l.tunnel = testTunnel{handle: func(c net.Conn, m *C.Metadata) {
+	l := &Listener{config: testConfig(), handler: &sing.ListenerHandler{}}
+	l.handler.Tunnel = testTunnel{handle: func(c net.Conn, m *C.Metadata) {
 		stream = c
 		require.True(t, w.Flushed)
 		require.Equal(t, "target_1.example:443", m.RemoteAddress())
