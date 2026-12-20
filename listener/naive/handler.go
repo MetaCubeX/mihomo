@@ -108,13 +108,14 @@ func (l *Listener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		stream := &streamConn{ReadCloser: r.Body, writer: w, controller: rc}
 		httputils.SetAddrFromRequest(&stream.NetAddr, r)
 		defer stream.closeWrapper()
-		// Peeking for sniffing needs a resettable read deadline. A native
-		// HTTP/2 read timeout permanently ends the request body.
-		conn = N.NewDeadlineConn(stream)
+		conn = stream
 	}
 	if padded {
 		conn = &paddingConn{Conn: conn}
 	}
+	// Apply sniffing deadlines to the decoded tunnel. A native HTTP/2
+	// read timeout permanently closes the request body.
+	conn = N.NewDeadlineConn(conn)
 	l.handler.HandleSocket(target, conn, inbound.WithInUser(user))
 }
 
