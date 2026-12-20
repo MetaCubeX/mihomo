@@ -28,7 +28,7 @@ func main() {
 	outbound := filepath.Join(root, "adapter", "outbound")
 	mappings := make(map[string]string, 2)
 	for _, filename := range []string{"naive.go", "naive_test.go"} {
-		dst := filepath.Join(outbound, filename)
+		dst := filepath.Join(outbound, "cronet_"+filename)
 		src := filepath.Join(outbound, "testdata", "naive", filename)
 		if _, err := os.Lstat(dst); err == nil {
 			fmt.Fprintln(os.Stderr, "refusing to overlay existing file:", dst)

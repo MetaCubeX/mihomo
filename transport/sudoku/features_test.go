@@ -26,8 +26,7 @@ func TestCustomTablesRotation_ProbedByServer(t *testing.T) {
 	serverCfg.Key = key
 	serverCfg.AEADMethod = "chacha20-poly1305"
 	serverCfg.Tables = []*sudokuobfs.Table{t1, t2}
-	serverCfg.PaddingMin = 0
-	serverCfg.PaddingMax = 0
+	serverCfg.PaddingRate = 0
 	serverCfg.EnablePureDownlink = true
 	serverCfg.HandshakeTimeoutSeconds = 5
 	serverCfg.DisableHTTPMask = true
@@ -119,8 +118,7 @@ func TestDirectionalTrafficRoundTrip(t *testing.T) {
 			serverCfg.Key = key
 			serverCfg.AEADMethod = "chacha20-poly1305"
 			serverCfg.Table = table
-			serverCfg.PaddingMin = 0
-			serverCfg.PaddingMax = 0
+			serverCfg.PaddingRate = 0
 			serverCfg.EnablePureDownlink = tt.pure
 			serverCfg.HandshakeTimeoutSeconds = 5
 			serverCfg.DisableHTTPMask = true
@@ -231,8 +229,7 @@ func TestDirectionalTrafficRoundTripTCP(t *testing.T) {
 			serverCfg.Key = key
 			serverCfg.AEADMethod = "chacha20-poly1305"
 			serverCfg.Table = table
-			serverCfg.PaddingMin = 0
-			serverCfg.PaddingMax = 0
+			serverCfg.PaddingRate = 0
 			serverCfg.EnablePureDownlink = tt.pure
 			serverCfg.HandshakeTimeoutSeconds = 5
 			serverCfg.DisableHTTPMask = true

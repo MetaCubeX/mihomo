@@ -20,14 +20,14 @@ Certificate verification is required. `certificate-path` supplies additional tru
 
 ## Building
 
-The ordinary build does not include Naive. Because Cronet requires Go 1.24 and newer versions of shared libraries, its implementation is kept in `adapter/outbound/testdata/naive` and is exposed to Go using a build overlay. This keeps the default module graph, `go mod tidy`, and `go mod vendor` compatible with Go 1.20. Use the wrapper on a supported target with a compatible Cronet configuration:
+The ordinary build uses the native Naive outbound. The wrapper selects the Chromium implementation on supported targets. Because Cronet requires Go 1.24 and newer versions of shared libraries, its implementation is kept in `adapter/outbound/testdata/naive` and is exposed to Go using a build overlay. This keeps the default module graph, `go mod tidy`, and `go mod vendor` compatible with Go 1.20. Use the wrapper on a supported target with a compatible Cronet configuration:
 
 ```sh
 # Go 1.24 or newer, CGO toolchain and Cronet library for the target required
 ./scripts/naive-go.sh build .
 ```
 
-On Linux amd64 or arm64, a dynamically loaded Cronet library can be used instead by setting `NAIVE_GO_TAGS=with_purego` and placing the matching `libcronet.so` in the runtime library path. Platform, architecture, C library and target kernel compatibility still depend on the chosen Cronet build. Unsupported platform/build combinations use a stub that reports why Naive is unavailable. No official release artifact is changed by this option.
+On Linux amd64 or arm64, a dynamically loaded Cronet library can be used instead by setting `NAIVE_GO_TAGS=with_purego` and placing the matching `libcronet.so` in the runtime library path. Platform, architecture, C library and target kernel compatibility still depend on the chosen Cronet build. Unsupported Cronet targets retain the native outbound. The `no_naive` tag disables both implementations. No official release artifact is changed by this option.
 
 The `naive.mod` and `naive.sum` files are a separate dependency graph. Use `./scripts/naive-go.sh tidy` to update them; the wrapper supplies the overlay. Default `go mod vendor` contains dependencies for the ordinary build. Keep both dependency graphs in sync when changing shared dependencies. Set `NAIVE_GO_TAGS` to add other build tags, for example `with_musl`.
 

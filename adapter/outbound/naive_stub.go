@@ -1,11 +1,33 @@
-//go:build !(with_naive && with_naive_bridge && ((linux && !android && (((amd64 || arm64 || 386 || arm || riscv64 || loong64) && (cgo || with_purego)) || ((mipsle || (mips64le && !with_musl)) && cgo && !with_purego))) || (darwin && !ios && (amd64 || arm64) && (cgo || with_purego)) || (windows && with_purego && (amd64 || arm64))))
+//go:build no_naive
 
 package outbound
 
-import "fmt"
+import "errors"
 
-type Naive struct{ *Base }
+type Naive struct {
+	*Base
+}
 
-func NewNaive(_ NaiveOption) (*Naive, error) {
-	return nil, fmt.Errorf("Naive outbound is unavailable: build with_naive using scripts/naive-go.sh on a supported platform with a compatible Cronet configuration")
+type NaiveOption struct {
+	BasicOption
+	Name                string     `proxy:"name"`
+	Server              string     `proxy:"server"`
+	Port                int        `proxy:"port"`
+	UserName            string     `proxy:"username,omitempty"`
+	Password            string     `proxy:"password,omitempty"`
+	Protocol            string     `proxy:"protocol,omitempty"`
+	SNI                 string     `proxy:"sni,omitempty"`
+	ECHOpts             ECHOptions `proxy:"ech-opts,omitempty"`
+	InsecureConcurrency int        `proxy:"insecure-concurrency,omitempty"`
+	ExtraHeaders        string     `proxy:"extra-headers,omitempty"`
+	IdleTimeout         int        `proxy:"idle-timeout,omitempty"`
+	TunnelTimeout       int        `proxy:"tunnel-timeout,omitempty"`
+	CA                  string     `proxy:"ca,omitempty"`
+	UDP                 bool       `proxy:"udp,omitempty"`
+	UDPOverTCP          bool       `proxy:"udp-over-tcp,omitempty"`
+	UDPOverTCPVersion   int        `proxy:"udp-over-tcp-version,omitempty"`
+}
+
+func NewNaive(NaiveOption) (*Naive, error) {
+	return nil, errors.New("Naive support is disabled by the no_naive build tag")
 }

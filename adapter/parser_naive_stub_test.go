@@ -1,4 +1,4 @@
-//go:build !(with_naive && with_naive_bridge && ((linux && !android && (((amd64 || arm64 || 386 || arm || riscv64 || loong64) && (cgo || with_purego)) || ((mipsle || (mips64le && !with_musl)) && cgo && !with_purego))) || (darwin && !ios && (amd64 || arm64) && (cgo || with_purego)) || (windows && with_purego && (amd64 || arm64))))
+//go:build no_naive
 
 package adapter
 
@@ -16,7 +16,7 @@ func TestNaiveUnsupportedBuild(t *testing.T) {
 	_, err := ParseProxy(map[string]any{
 		"type": "naive", "name": "test", "server": "example.com", "port": 443,
 	})
-	if err == nil || !strings.Contains(err.Error(), "with_naive") {
+	if err == nil || !strings.Contains(err.Error(), "no_naive") {
 		t.Fatalf("unsupported Naive must fail with a build-tag error: %v", err)
 	}
 }
