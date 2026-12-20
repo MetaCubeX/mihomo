@@ -1764,6 +1764,34 @@ proxies: # socks5
     # min-streams: 5 # Minimum multiplexed streams in a connection before opening a new connection. Conflict with max-streams.
     # max-streams: 0 # Maximum multiplexed streams in a connection before opening a new connection. Conflict with max-connections and min-streams.
 
+  # naive
+  - name: "naive"
+    type: naive
+    server: proxy.example.com
+    port: 443
+    username: username
+    password: password
+  #   protocol: https # 默认 https，也支持 http 和 quic。
+  #   udp: true # 允许路由选择此节点转发 UDP，需同时开启 udp-over-tcp。两项默认均为 false。
+  #   udp-over-tcp: true # 通过 CONNECT 流转发 UDP，服务端需支持 UoT。
+  #   udp-over-tcp-version: 1 # 可选 1、2，默认 1。
+  #   sni: proxy.example.com # 可选。保留 server 作为实际解析、拨号地址。
+  #   ech-opts: # 仅适用于 https 和 quic，开启后必须成功协商 ECH。
+  #     enable: true
+  #     # config: "..." # Base64 编码的 ECHConfigList。省略时查询代理域名的 HTTPS 记录。
+  #     # query-server-name: ech.example.com # 仅覆盖 ECH 查询名，默认使用 sni，未填 sni 时使用 server。
+  #   idle-timeout: 600 # 流空闲上限，单位为秒，Android 默认 300。每分钟检查一次，已过期或已轮换的隧道上限缩短为 1/10。
+  #   tunnel-timeout: 1800 # HTTPS 和 QUIC 隧道分区的轮换周期，单位为秒，Android 默认 600。到期后下一次拨号轮换，已有流可继续使用。
+  #   # 两项均可省略，0 使用默认值。ca 留空使用 Chrome Root Store，填写 PEM 内容可替换信任根。
+  #   ca: |
+  #     -----BEGIN CERTIFICATE-----
+  #     ...
+  #     -----END CERTIFICATE-----
+  #   insecure-concurrency: 2 # 可选。增加并发隧道数会降低流量分析防护。
+  #   extra-headers: "X-Example: value\r\nX-Other: value"
+  #   ip-version: dual
+  #   dialer-proxy: "proxy-group"
+
 # dns 出站会将请求劫持到内部 dns 模块，所有请求均在内部处理
   - name: "dns-out"
     type: dns
@@ -2823,6 +2851,30 @@ listeners:
     #   madSJjYQIf9o1N5GXjkW4DEEeb17qMxHdwMdNnwADAABAAEAAQACAAEAAwAIdGVz
     #   dC5jb20AAA==
     #   -----END ECH KEYS-----
+
+  - name: naive-in-1
+    type: naive
+    port: 10823 # 支持多个端口或端口范围，例如 10823,10825-10827
+    listen: 0.0.0.0
+    # routing-mark: 0 # 仅支持 Linux
+    # rule: sub-rule-name1
+    # proxy: DIRECT
+    # 至少配置一个用户，可通过 IN-TYPE,NAIVE 和 IN-USER 匹配入站流量。
+    users:
+      - username: alice
+        password: change-me
+    # 默认仅监听 tcp。tcp 提供 HTTPS（HTTP/2、HTTP/1.1），udp 提供 QUIC（HTTP/3）。
+    # 两种传输均自动识别 UoT v1 和 v2。转发 UDP 目标无需额外监听 udp。
+    # 仅在可信网络中，可只监听 tcp 并省略证书和私钥以使用明文 HTTP/1.1。
+    network: ["tcp", "udp"]
+    certificate: ./server.crt # PEM 内容或文件路径
+    private-key: ./server.key # PEM 内容或文件路径
+    # client-auth-type: require-and-verify # mTLS，配置方式同 trusttunnel
+    # client-auth-cert: ./client-ca.crt
+    # ech-key: ./ech.pem # 由 mihomo generate ech-keypair <明文域名> 生成
+    # congestion-controller: bbr # 仅适用于 QUIC
+    # cwnd: 32
+    # bbr-profile: standard
 
   # 注意，listeners中的tun仅提供给高级用户使用，普通用户应使用顶层配置中的tun
   - name: tun-in-1

@@ -88,6 +88,9 @@ func newIntRange[T constraints.Integer](s string, parseFn func(string) (T, error
 
 func parseUnsigned[T constraints.Unsigned](s string) (T, error) {
 	if val, err := strconv.ParseUint(s, 10, 64); err == nil {
+		if val > uint64(^T(0)) {
+			return 0, strconv.ErrRange
+		}
 		return T(val), nil
 	} else {
 		return 0, err
