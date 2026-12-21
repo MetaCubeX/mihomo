@@ -38,8 +38,8 @@ jobs:
       run:
         shell: bash
     env:
-      # Limit overlapping loopback listeners on Windows without changing concurrency inside each test.
-      GOFLAGS: ${{ startsWith(matrix.os, 'windows-') && '-p=2 -parallel=1' || '' }}
+      # Limit overlapping loopback listeners on Windows x64 without changing concurrency inside each test.
+      GOFLAGS: ${{ matrix.os == 'windows-latest' && '-p=2 -parallel=1' || '' }}
       CGO_ENABLED: 0
       GOTOOLCHAIN: local
       # Fix mingw trying to be smart and converting paths https://github.com/moby/moby/issues/24029#issuecomment-250412919
