@@ -3,7 +3,6 @@ package inbound_test
 import (
 	"net"
 	"net/netip"
-	"runtime"
 	"testing"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
@@ -14,11 +13,7 @@ import (
 )
 
 func testInboundVMess(t *testing.T, inboundOptions inbound.VmessOption, outboundOptions outbound.VmessOption) {
-	// Keep concurrent enrollment requests, but avoid competing with other
-	// parallel listener tests on Windows while the control connections open.
-	if runtime.GOOS != "windows" || outboundOptions.TLSMirrorOpts.ConnectionEnrolment == nil {
-		t.Parallel()
-	}
+	t.Parallel()
 	inboundOptions.BaseOption = inbound.BaseOption{
 		NameStr: "vmess_inbound",
 		Listen:  "127.0.0.1",
