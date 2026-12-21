@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"net"
 	"net/netip"
-	"strings"
 	"testing"
 	"time"
 
@@ -93,11 +93,15 @@ func testInboundSudokuV2(t *testing.T, inboundOptions inbound.SudokuOption, outb
 func listenV2(t *testing.T, in *inbound.Sudoku, tunnel C.Tunnel) bool {
 	t.Helper()
 	var err error
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 100; i++ {
 		if err = in.Listen(tunnel); err == nil {
 			return true
 		}
-		if !strings.Contains(err.Error(), "address already in use") {
+		var opErr *net.OpError
+		if !errors.As(err, &opErr) {
+			break
+		}
+		if opErr.Op != "listen" {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
