@@ -7,8 +7,6 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"runtime"
-	"syscall"
 	"testing"
 	"time"
 
@@ -95,21 +93,15 @@ func testInboundSudokuV2(t *testing.T, inboundOptions inbound.SudokuOption, outb
 func listenV2(t *testing.T, in *inbound.Sudoku, tunnel C.Tunnel) bool {
 	t.Helper()
 	var err error
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 100; i++ {
 		if err = in.Listen(tunnel); err == nil {
 			return true
 		}
-		// Windows can report either error when UDP cannot bind
-		// the ephemeral port selected for TCP.
-		const (
-			wsaAccessDenied = syscall.Errno(10013)
-			wsaAddrInUse    = syscall.Errno(10048)
-		)
-		var op *net.OpError
-		windowsConflict := runtime.GOOS == "windows" && errors.As(err, &op) &&
-			op.Op == "listen" && op.Net == "udp" &&
-			(errors.Is(op.Err, wsaAccessDenied) || errors.Is(op.Err, wsaAddrInUse))
-		if !errors.Is(err, syscall.EADDRINUSE) && !windowsConflict {
+		var opErr *net.OpError
+		if !errors.As(err, &opErr) {
+			break
+		}
+		if opErr.Op != "listen" {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
