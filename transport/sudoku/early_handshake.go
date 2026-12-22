@@ -20,8 +20,7 @@ type EarlyCodecConfig struct {
 	PSK                string
 	AEAD               string
 	EnablePureDownlink bool
-	PaddingMin         int
-	PaddingMax         int
+	PaddingMax         int // percent; the obfs layer draws its rate from [0, PaddingMax]
 }
 
 type EarlyClientState struct {
@@ -85,8 +84,8 @@ func (a earlyDummyAddr) Network() string { return string(a) }
 func (a earlyDummyAddr) String() string  { return string(a) }
 
 func buildEarlyClientObfsConn(raw net.Conn, cfg EarlyCodecConfig, table *sudokuobfs.Table) net.Conn {
-	base := sudokuobfs.NewConn(raw, table, cfg.PaddingMin, cfg.PaddingMax, false)
-	downlinkReader := newClientDownlinkReader(raw, table, cfg.PaddingMin, cfg.PaddingMax, cfg.EnablePureDownlink)
+	base := sudokuobfs.NewConn(raw, table, 0, cfg.PaddingMax, false)
+	downlinkReader := newClientDownlinkReader(raw, table, 0, cfg.PaddingMax, cfg.EnablePureDownlink)
 	if downlinkReader == nil {
 		return base
 	}
@@ -94,8 +93,8 @@ func buildEarlyClientObfsConn(raw net.Conn, cfg EarlyCodecConfig, table *sudokuo
 }
 
 func buildEarlyServerObfsConn(raw net.Conn, cfg EarlyCodecConfig, table *sudokuobfs.Table) net.Conn {
-	uplink := sudokuobfs.NewConn(raw, table, cfg.PaddingMin, cfg.PaddingMax, false)
-	downlinkWriter, closers := newServerDownlinkWriter(raw, table, cfg.PaddingMin, cfg.PaddingMax, cfg.EnablePureDownlink)
+	uplink := sudokuobfs.NewConn(raw, table, 0, cfg.PaddingMax, false)
+	downlinkWriter, closers := newServerDownlinkWriter(raw, table, 0, cfg.PaddingMax, cfg.EnablePureDownlink)
 	return newDirectionalConn(raw, uplink, downlinkWriter, closers...)
 }
 

@@ -1365,6 +1365,9 @@ proxies: # socks5
     type: tailscale
     # hostname: mihomo # Tailscale 设备名，默认由 tsnet 处理
     # auth-key: tskey-auth-xxxx # 可选；不填写时首次启动会输出交互式登录 URL
+    # 也可填写不会过期的 OAuth client secret，此时必须配置 advertise-tags；
+    # 生成的 auth key 默认为 ephemeral，可追加参数：tskey-client-xxxx?ephemeral=false&preauthorized=true
+    # advertise-tags: [tag:mihomo] # 可选；注册时申请的 ACL tags
     # control-url: https://controlplane.tailscale.com # 可选；自定义 Headscale/Tailscale control server
     # state-dir: ./tailscale # tsnet 状态目录，默认 tailscale
     # ephemeral: false # 是否作为 ephemeral node 登录，默认 false
@@ -1683,28 +1686,30 @@ proxies: # socks5
     # 一个 base64 字符串用于微调网络行为
     # traffic-pattern: ""
 
-  # sudoku
+  # sudoku，v1 与 v2 共用：出站填写 server-key 即为 v2，不填为 v1
   - name: sudoku
     type: sudoku
     server: server_ip/domain # 1.2.3.4 or domain
     port: 443 
-    key: "<client_key>" # 如果你使用sudoku生成的ED25519密钥对，请填写密钥对中的私钥，否则填入和服务端相同的uuid
-    aead-method: chacha20-poly1305 # 可选：chacha20-poly1305、aes-128-gcm、none（不建议；none 不提供 AEAD 保护）
-    padding-min: 2 # 最小填充率（0-100）
-    padding-max: 7 # 最大填充率（0-100，必须 >= padding-min）
-    table-type: prefer_ascii    # 可选值：prefer_ascii、prefer_entropy、up_ascii_down_entropy、up_entropy_down_ascii
-    # custom-table: xpxvvpvv    # 可选，自定义字节布局，必须包含2个x、2个p、4个v，可随意组合；只对 entropy 方向生效
-    # custom-tables: ["xpxvvpvv", "vxpvxvvp"] # 可选，自定义字节布局列表（x/v/p），非空时覆盖 custom-table
-    # multiplex: "off" # 可选：off（默认）、auto（仅复用 HTTPMask 底层连接）、on（在原始 TCP 或 HTTPMask 上启用 Sudoku 单会话多目标 mux）
-    # 推荐：使用 httpmask 对象统一管理 HTTPMask 相关字段：
+    key: "<client_key>" # v1：sudoku 生成的 ED25519 密钥对的私钥，或与服务端相同的 uuid；v2：用户私钥（mihomo generate sudoku-v2-user 的 PrivateKey）
+    # server-key: "<server_public_key>" # 仅 v2：服务端公钥（mihomo generate sudoku-v2-keypair 的 PublicKey），填写即为 v2
+    aead-method: chacha20-poly1305 # 仅 v1：chacha20-poly1305、aes-128-gcm、none（不建议；none 不提供 AEAD 保护）
+    # padding-rate: 0 # v1 与 v2 通用：填充率，0-1，默认 0。每次写入在 0 到该值之间随机取一个填充概率
+    # udp-mode: "on" # 仅 v2：on（默认，UDP 走原生 UDP/QUIC）、off（UDP 也走 TCP 会话）、force（TCP 与 UDP 都走原生 UDP/QUIC）
+    # conns: 2 # 仅 v2：会话池大小，默认 2
+    table-type: prefer_ascii # v1：prefer_ascii、prefer_entropy、up_ascii_down_entropy、up_entropy_down_ascii；v2：只能 prefer_ascii 或 prefer_entropy，整条会话统一
+    # custom-table: xpxvvpvv    # 仅 v1：自定义字节布局，必须包含2个x、2个p、4个v，可随意组合；只对 entropy 方向生效
+    # custom-tables: ["xpxvvpvv", "vxpvxvvp"] # 仅 v1：自定义字节布局列表（x/v/p），非空时覆盖 custom-table
+    # multiplex: "off" # 仅 v1：off（默认）、auto（仅复用 HTTPMask 底层连接）、on（在原始 TCP 或 HTTPMask 上启用 Sudoku 单会话多目标 mux）
+    # 推荐：使用 httpmask 对象统一管理 HTTPMask 相关字段（v1 默认开启；v2 写出本项且未 disable 时才开启，且只认 disable、tls、host）：
     httpmask:
       disable: false # true 禁用所有 HTTP 伪装/隧道
-      mode: legacy # 可选：legacy（默认）、stream（split-stream）、poll、auto（先 stream 再 poll）、ws（WebSocket 隧道）
+      mode: legacy # 仅 v1：legacy（默认）、stream（split-stream）、poll、auto（先 stream 再 poll）、ws（WebSocket 隧道）
       # tls: true # 可选：按需开启 HTTPS/WSS
-      # host: "" # 可选：覆盖 Host/SNI（支持 example.com 或 example.com:443）；仅在 mode 为 stream/poll/auto/ws 时生效
-      # path-root: "" # 可选：HTTP 隧道端点一级路径前缀（双方需一致），例如 "aabbcc" 或 "/aabbcc/" => /aabbcc/session、/aabbcc/stream、/aabbcc/api/v1/upload、/aabbcc/ws
-      # multiplex: "off" # 兼容旧配置；设置时优先于顶层 multiplex
-    enable-pure-downlink: false # 可选：false=带宽优化下行；true=纯 Sudoku 下行
+      # host: "" # 可选：覆盖 Host/SNI（支持 example.com 或 example.com:443）；v1 仅在 mode 为 stream/poll/auto/ws 时生效，v2 只影响域名，实际仍连 server:port
+      # path-root: "" # 仅 v1：HTTP 隧道端点一级路径前缀（双方需一致），例如 "aabbcc" 或 "/aabbcc/" => /aabbcc/session、/aabbcc/stream、/aabbcc/api/v1/upload、/aabbcc/ws
+      # multiplex: "off" # 仅 v1：兼容旧配置；设置时优先于顶层 multiplex
+    enable-pure-downlink: false # 仅 v1：false=带宽优化下行；true=纯 Sudoku 下行
 
   # anytls
   - name: anytls
@@ -1758,6 +1763,34 @@ proxies: # socks5
     # max-connections: 8 # Maximum connections. Conflict with max-streams.
     # min-streams: 5 # Minimum multiplexed streams in a connection before opening a new connection. Conflict with max-streams.
     # max-streams: 0 # Maximum multiplexed streams in a connection before opening a new connection. Conflict with max-connections and min-streams.
+
+  # naive
+  - name: "naive"
+    type: naive
+    server: proxy.example.com
+    port: 443
+    username: username
+    password: password
+  #   protocol: https # 默认 https，也支持 http 和 quic。
+  #   udp: true # 允许路由选择此节点转发 UDP，需同时开启 udp-over-tcp。两项默认均为 false。
+  #   udp-over-tcp: true # 通过 CONNECT 流转发 UDP，服务端需支持 UoT。
+  #   udp-over-tcp-version: 1 # 可选 1、2，默认 1。
+  #   sni: proxy.example.com # 可选。保留 server 作为实际解析、拨号地址。
+  #   ech-opts: # 仅适用于 https 和 quic，开启后必须成功协商 ECH。
+  #     enable: true
+  #     # config: "..." # Base64 编码的 ECHConfigList。省略时查询代理域名的 HTTPS 记录。
+  #     # query-server-name: ech.example.com # 仅覆盖 ECH 查询名，默认使用 sni，未填 sni 时使用 server。
+  #   idle-timeout: 600 # 流空闲上限，单位为秒，Android 默认 300。每分钟检查一次，已过期或已轮换的隧道上限缩短为 1/10。
+  #   tunnel-timeout: 1800 # HTTPS 和 QUIC 隧道分区的轮换周期，单位为秒，Android 默认 600。到期后下一次拨号轮换，已有流可继续使用。
+  #   # 两项均可省略，0 使用默认值。ca 留空使用 Chrome Root Store，填写 PEM 内容可替换信任根。
+  #   ca: |
+  #     -----BEGIN CERTIFICATE-----
+  #     ...
+  #     -----END CERTIFICATE-----
+  #   insecure-concurrency: 2 # 可选。增加并发隧道数会降低流量分析防护。
+  #   extra-headers: "X-Example: value\r\nX-Other: value"
+  #   ip-version: dual
+  #   dialer-proxy: "proxy-group"
 
 # dns 出站会将请求劫持到内部 dns 模块，所有请求均在内部处理
   - name: "dns-out"
@@ -2606,34 +2639,35 @@ listeners:
       username2: password2
     # 一个 base64 字符串用于微调网络行为
     # traffic-pattern: ""
-    # 如果开启，且客户端不发送用户提示，代理服务器将拒绝连接
-    # user-hint-is-mandatory: false
+    # user-hint-is-mandatory: false # 已废弃
     # 在上行和下行同时空闲这个秒数后，关闭底层TCP连接。最小值为60。
     # tcp-idle-timeout: 1800
 
+  # sudoku，v1 与 v2 共用：入站填写 users 即为 v2，不填为 v1
   - name: sudoku-in-1
     type: sudoku
-    port: 8443 # 仅支持单端口
+    port: 8443 # 仅支持单端口；v2 还会在同一端口监听原生 UDP
     listen: 0.0.0.0
     # routing-mark: 0 # 为监听socket设置routing-mark（仅支持linux）
-    key: "<server_key>" # 如果你使用sudoku生成的ED25519密钥对，此处是密钥对中的公钥，当然，你也可以仅仅使用任意uuid充当key
-    aead-method: chacha20-poly1305 # 可选：chacha20-poly1305、aes-128-gcm、none（不建议；none 不提供 AEAD 保护）
-    padding-min: 1 # 最小填充率（0-100）
-    padding-max: 15 # 最大填充率（0-100，必须 >= padding-min）
-    table-type: prefer_ascii # 可选值：prefer_ascii、prefer_entropy、up_ascii_down_entropy、up_entropy_down_ascii
-    # custom-table: xpxvvpvv # 可选，自定义字节布局，必须包含2个x、2个p、4个v，可随意组合；只对 entropy 方向生效
-    # custom-tables: ["xpxvvpvv", "vxpvxvvp"] # 可选，自定义字节布局列表（x/v/p），用于多表轮换；非空时覆盖 custom-table
-    handshake-timeout: 5   # 可选（秒）
-    enable-pure-downlink: false # 可选：false=带宽优化下行；true=纯 Sudoku 下行
-    # 推荐：使用 httpmask 对象统一管理 HTTPMask 相关字段：
+    key: "<server_key>" # v1：sudoku 生成的 ED25519 密钥对的公钥，或任意 uuid；v2：服务端私钥（mihomo generate sudoku-v2-keypair 的 PrivateKey）
+    # users: # 仅 v2：用户列表，写了即为 v2
+    #   - key: "<user_credential>" # 用户凭据（mihomo generate sudoku-v2-user 的 Credential）
+    #     alias: alice # 可选：用户名，用于日志和 IN-USER 规则；默认为 UID 的十六进制
+    aead-method: chacha20-poly1305 # 仅 v1：chacha20-poly1305、aes-128-gcm、none（不建议；none 不提供 AEAD 保护）
+    # padding-rate: 0 # v1 与 v2 通用：填充率，0-1，默认 0。每次写入在 0 到该值之间随机取一个填充概率
+    # udp-mode: "on" # 仅 v2：on（默认，同端口提供原生 UDP）、off、force（只提供原生 UDP，不监听 TCP，仅供 udp-mode: force 的客户端；不能开启 httpmask，fallback 不起作用）
+    table-type: prefer_ascii # v1：prefer_ascii、prefer_entropy、up_ascii_down_entropy、up_entropy_down_ascii；v2 不读此项
+    # custom-table: xpxvvpvv # 仅 v1：自定义字节布局，必须包含2个x、2个p、4个v，可随意组合；只对 entropy 方向生效
+    # custom-tables: ["xpxvvpvv", "vxpvxvvp"] # 仅 v1：自定义字节布局列表（x/v/p），用于多表轮换；非空时覆盖 custom-table
+    handshake-timeout: 5 # 仅 v1，可选（秒）
+    enable-pure-downlink: false # 仅 v1：false=带宽优化下行；true=纯 Sudoku 下行
+    # 推荐：使用 httpmask 对象统一管理 HTTPMask 相关字段（v1 默认开启；v2 写出本项且未 disable 时才开启，且只认 disable）：
     httpmask:
       disable: false # true 禁用所有 HTTP 伪装/隧道
-      mode: legacy # 可选：legacy（默认）、stream（split-stream）、poll、auto（先 stream 再 poll）、ws（WebSocket 隧道）
-      # path-root: "" # 可选：HTTP 隧道端点一级路径前缀（双方需一致），例如 "aabbcc" 或 "/aabbcc/" => /aabbcc/session、/aabbcc/stream、/aabbcc/api/v1/upload、/aabbcc/ws
+      mode: legacy # 仅 v1：legacy（默认）、stream（split-stream）、poll、auto（先 stream 再 poll）、ws（WebSocket 隧道）
+      # path-root: "" # 仅 v1：HTTP 隧道端点一级路径前缀（双方需一致），例如 "aabbcc" 或 "/aabbcc/" => /aabbcc/session、/aabbcc/stream、/aabbcc/api/v1/upload、/aabbcc/ws
     #
-    # fallback: "127.0.0.1:80" # 可选：用于可连接请求的回落转发，可与其他服务共端口
-
-
+    # fallback: "127.0.0.1:80" # 可选：v1 用于可连接请求的回落转发；v2 用于握手失败的连接，可与其他服务共端口
 
   - name: trojan-in-1
     type: trojan
@@ -2817,6 +2851,30 @@ listeners:
     #   madSJjYQIf9o1N5GXjkW4DEEeb17qMxHdwMdNnwADAABAAEAAQACAAEAAwAIdGVz
     #   dC5jb20AAA==
     #   -----END ECH KEYS-----
+
+  - name: naive-in-1
+    type: naive
+    port: 10823 # 支持多个端口或端口范围，例如 10823,10825-10827
+    listen: 0.0.0.0
+    # routing-mark: 0 # 仅支持 Linux
+    # rule: sub-rule-name1
+    # proxy: DIRECT
+    # 至少配置一个用户，可通过 IN-TYPE,NAIVE 和 IN-USER 匹配入站流量。
+    users:
+      - username: alice
+        password: change-me
+    # 默认仅监听 tcp。tcp 提供 HTTPS（HTTP/2、HTTP/1.1），udp 提供 QUIC（HTTP/3）。
+    # 两种传输均自动识别 UoT v1 和 v2。转发 UDP 目标无需额外监听 udp。
+    # 仅在可信网络中，可只监听 tcp 并省略证书和私钥以使用明文 HTTP/1.1。
+    network: ["tcp", "udp"]
+    certificate: ./server.crt # PEM 内容或文件路径
+    private-key: ./server.key # PEM 内容或文件路径
+    # client-auth-type: require-and-verify # mTLS，配置方式同 trusttunnel
+    # client-auth-cert: ./client-ca.crt
+    # ech-key: ./ech.pem # 由 mihomo generate ech-keypair <明文域名> 生成
+    # congestion-controller: bbr # 仅适用于 QUIC
+    # cwnd: 32
+    # bbr-profile: standard
 
   # 注意，listeners中的tun仅提供给高级用户使用，普通用户应使用顶层配置中的tun
   - name: tun-in-1

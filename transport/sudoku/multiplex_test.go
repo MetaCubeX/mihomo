@@ -24,8 +24,7 @@ func TestUserHash_StableAcrossTableRotation(t *testing.T) {
 	serverCfg.Key = key
 	serverCfg.AEADMethod = "chacha20-poly1305"
 	serverCfg.Tables = tables
-	serverCfg.PaddingMin = 0
-	serverCfg.PaddingMax = 0
+	serverCfg.PaddingRate = 0
 	serverCfg.EnablePureDownlink = true
 	serverCfg.HandshakeTimeoutSeconds = 5
 	serverCfg.DisableHTTPMask = true
@@ -115,8 +114,7 @@ func TestMultiplex_TCP_Echo(t *testing.T) {
 	serverCfg.Key = key
 	serverCfg.AEADMethod = "chacha20-poly1305"
 	serverCfg.Table = table
-	serverCfg.PaddingMin = 0
-	serverCfg.PaddingMax = 0
+	serverCfg.PaddingRate = 0
 	serverCfg.EnablePureDownlink = true
 	serverCfg.HandshakeTimeoutSeconds = 5
 	serverCfg.DisableHTTPMask = true
