@@ -150,8 +150,8 @@ github.com/metacubex/mipstack v0.0.0-20261019124225-9a80a07eaeb9 h1:/uFijgwBH3L7
 github.com/metacubex/mipstack v0.0.0-20261019124225-9a80a07eaeb9/go.mod h1:+bbwALZI0pbi2auSG5A3ptdpV2DZ2eLObziXo+P7oj0=
 github.com/metacubex/mlkem v0.1.0 h1:wFClitonSFcmipzzQvax75beLQU+D7JuC+VK1RzSL8I=
 github.com/metacubex/mlkem v0.1.0/go.mod h1:amhaXZVeYNShuy9BILcR7P0gbeo/QLZsnqCdL8U2PDQ=
-github.com/metacubex/naiveproxy-go v0.0.0-20261220234805-e610e4928f72 h1:hvw1Uqeb8lt2UMt4l9bhGIK+NqmRdQGPwbLcuEkESW0=
-github.com/metacubex/naiveproxy-go v0.0.0-20261220234805-e610e4928f72/go.mod h1:2zJc8nPwEa50/Lt2bGH0lYsdpxW6GrfirDq8dqk4wrQ=
+github.com/metacubex/naiveproxy-go v0.0.0-20261222140625-ba1baf4b8c03 h1:ZKuAy1yNeoqk33CGiNbkLQtj62Ri5auq4ElXTc0F5Ko=
+github.com/metacubex/naiveproxy-go v0.0.0-20261222140625-ba1baf4b8c03/go.mod h1:2zJc8nPwEa50/Lt2bGH0lYsdpxW6GrfirDq8dqk4wrQ=
 github.com/metacubex/nftables v0.0.0-20260426003805-208c2c1ba2cb h1:wk6mHYPURSUvWcUv72gNP79oiylFsscBSDPJ6ieV6Iw=
 github.com/metacubex/nftables v0.0.0-20260426003805-208c2c1ba2cb/go.mod h1:73ZrCfhdkW4F2E2GAlta3km/S2RHhFNogCMtWZV2anQ=
 github.com/metacubex/protobuf-go v0.0.0-20260306035419-7ceee0674686 h1:PIXmYT2anQt9V8vdmwixtbIJxOpoPXJfIACHPjXEgnE=
