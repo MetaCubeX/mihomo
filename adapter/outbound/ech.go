@@ -14,13 +14,15 @@ type ECHOptions struct {
 	Config string `proxy:"config,omitempty" obfs:"config,omitempty"`
 
 	QueryServerName string `proxy:"query-server-name,omitempty" obfs:"query-server-name,omitempty"`
+	PublicName      string `proxy:"public-name,omitempty" obfs:"public-name,omitempty"`
 }
 
-func (o ECHOptions) Parse() (*ech.Config, error) {
+// Parse returns the ECH config of a node, whose server is at addr.
+func (o ECHOptions) Parse(addr string) (*ech.Config, error) {
 	if !o.Enable {
 		return nil, nil
 	}
-	echConfig := &ech.Config{}
+	echConfig := &ech.Config{Server: addr}
 	if o.Config != "" {
 		list, err := base64.StdEncoding.DecodeString(o.Config)
 		if err != nil {
@@ -30,6 +32,10 @@ func (o ECHOptions) Parse() (*ech.Config, error) {
 			return list, nil
 		}
 	} else {
+		if o.PublicName != "" && !ech.ValidPublicName(o.PublicName) {
+			return nil, fmt.Errorf("invalid ech public-name: %s", o.PublicName)
+		}
+		echConfig.PublicName = o.PublicName
 		echConfig.GetEncryptedClientHelloConfigList = func(ctx context.Context, serverName string) ([]byte, error) {
 			if o.QueryServerName != "" { // overrides the domain name used for ECH HTTPS record queries
 				serverName = o.QueryServerName

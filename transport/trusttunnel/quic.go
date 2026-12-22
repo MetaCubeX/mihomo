@@ -35,6 +35,7 @@ func (c *Client) quicRoundTripper(tlsConfig *vmess.TLSConfig, congestionControlN
 				return nil, err
 			}
 			_, quicConn, err := common.DialQuic(ctx, addr, c.dialOptions(), c.dialer, tlsCfg, cfg, common.DialQuicOption{Early: true})
+			err = tlsConfig.ECH.HandleQUICDial(tlsCfg, quicConn, err)
 			if err != nil {
 				return nil, err
 			}

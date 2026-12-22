@@ -61,6 +61,8 @@ type EnrollmentDialer func(ctx context.Context, network, address string) (net.Co
 type ECHConfig interface {
 	ClientHandle(context.Context, *tls.Config) error
 	ClientHandleUTLS(context.Context, *tlsC.Config) error
+	HandleHandshakeError(*tls.Config, error) error
+	HandleHandshakeErrorUTLS(*tlsC.Config, *tlsC.UConn, error) error
 }
 
 type TrafficGenerator struct {

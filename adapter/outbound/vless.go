@@ -169,6 +169,7 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 			ClientFingerprint:        v.option.ClientFingerprint,
 			ECHConfig:                v.echConfig,
 			Headers:                  http.Header{},
+			Redial:                   v.dialContext,
 		}
 
 		if len(v.option.WSOpts.Headers) != 0 {
@@ -354,7 +355,7 @@ func (v *Vless) dialContext(ctx context.Context) (c net.Conn, err error) {
 func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
 	c, err := v.dialContext(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
 	defer func(c net.Conn) {
 		safeConnClose(c, err)
@@ -362,7 +363,7 @@ func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn
 
 	c, err = v.StreamConnContext(ctx, c, metadata)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
 	return NewConn(c, v), err
 }
@@ -375,7 +376,7 @@ func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 
 	c, err := v.dialContext(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
 	defer func(c net.Conn) {
 		safeConnClose(c, err)
@@ -383,7 +384,7 @@ func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 
 	c, err = v.StreamConnContext(ctx, c, metadata)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
 
 	if v.option.XUDP {
@@ -515,7 +516,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 		return nil, err
 	}
 
-	v.echConfig, err = v.option.ECHOpts.Parse()
+	v.echConfig, err = v.option.ECHOpts.Parse(v.addr)
 	if err != nil {
 		return nil, err
 	}
@@ -712,6 +713,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 						return nil, err
 					}
 					_, quicConn, err := common.DialQuic(ctx, v.addr, v.DialOptions(), v.dialer, tlsConfig, cfg, common.DialQuicOption{Early: true})
+					err = v.echConfig.HandleQUICDial(tlsConfig, quicConn, err)
 					if err != nil {
 						return nil, err
 					}
@@ -740,12 +742,9 @@ func NewVless(option VlessOption) (*Vless, error) {
 			downloadPrivateKey := lo.FromPtrOr(ds.PrivateKey, v.option.PrivateKey)
 			downloadServerName := lo.FromPtrOr(ds.ServerName, v.option.ServerName)
 			downloadClientFingerprint := lo.FromPtrOr(ds.ClientFingerprint, v.option.ClientFingerprint)
-			downloadEchConfig := v.echConfig
-			if ds.ECHOpts != nil {
-				downloadEchConfig, err = ds.ECHOpts.Parse()
-				if err != nil {
-					return nil, err
-				}
+			downloadEchConfig, err := lo.FromPtrOr(ds.ECHOpts, v.option.ECHOpts).Parse(net.JoinHostPort(downloadServer, strconv.Itoa(downloadPort)))
+			if err != nil {
+				return nil, err
 			}
 			downloadShadowTLSConfig := v.shadowTLSConfig
 			if ds.ShadowTLSOpts != nil {
@@ -908,6 +907,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 							return nil, err
 						}
 						_, quicConn, err := common.DialQuic(ctx, downloadAddr, v.DialOptions(), v.dialer, tlsConfig, cfg, common.DialQuicOption{Early: true})
+						err = downloadEchConfig.HandleQUICDial(tlsConfig, quicConn, err)
 						if err != nil {
 							return nil, err
 						}
