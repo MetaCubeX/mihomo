@@ -7,10 +7,24 @@ import (
 	"net/netip"
 	"strconv"
 
+	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/socks5"
 )
+
+// xudpGlobalID names the UDP flow of a client to the server, which keeps one
+// session per ID. The flows of one client socket through several tunnel
+// listeners are separate sessions, so their IDs include the listener.
+func xudpGlobalID(metadata *C.Metadata) (id [8]byte) {
+	if !metadata.SourceValid() {
+		return
+	}
+	if metadata.Type == C.TUNNEL && metadata.RawSrcAddr != nil {
+		return utils.GlobalID(metadata.RawSrcAddr.String())
+	}
+	return utils.GlobalID(metadata.SourceAddress())
+}
 
 func serializesSocksAddr(metadata *C.Metadata) []byte {
 	var buf [][]byte
