@@ -98,8 +98,8 @@ func (cfg *Config) ClientHandle(ctx context.Context, tlsConfig *tls.Config) (err
 }
 
 // ClientHandleUTLS prepares tlsConfig for ECH.
-// The error of the handshake that uses tlsConfig must be passed to HandleHandshakeErrorUTLS,
-// so that retry_configs sent by the server are picked up.
+// The handshake that uses tlsConfig must be run with HandshakeUTLS, so that retry_configs sent
+// by the server are picked up.
 func (cfg *Config) ClientHandleUTLS(ctx context.Context, tlsConfig *tlsC.Config) (err error) {
 	if cfg == nil {
 		return nil

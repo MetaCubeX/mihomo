@@ -416,9 +416,8 @@ func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig,
 			if err = tlsC.BuildWebsocketHandshakeState(tlsConn, tlsConfig); err != nil {
 				return nil, fmt.Errorf("parse url %s error: %w", c.Path, err)
 			}
-			err = tlsConn.HandshakeContext(ctx)
-			if err != nil {
-				return nil, c.ECHConfig.HandleHandshakeErrorUTLS(tlsConfig, tlsConn, err)
+			if err = c.ECHConfig.HandshakeUTLS(ctx, tlsConfig, tlsConn); err != nil {
+				return nil, err
 			}
 			conn = tlsConn
 		} else {

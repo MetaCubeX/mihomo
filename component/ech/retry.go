@@ -95,9 +95,31 @@ func (cfg *Config) HandleHandshakeError(tlsConfig *tls.Config, err error) error 
 	return cfg.handleRejection(tlsConfig.ServerName, tlsConfig.EncryptedClientHelloConfigList, rejection.RetryConfigList, err)
 }
 
-// HandleHandshakeErrorUTLS is HandleHandshakeError for a utls handshake whose tlsConfig was
-// prepared by ClientHandleUTLS. conn is the connection the handshake was run on.
-func (cfg *Config) HandleHandshakeErrorUTLS(tlsConfig *tlsC.Config, conn *tlsC.UConn, err error) error {
+// HandshakeUTLS runs the handshake of conn, whose tlsConfig was prepared by ClientHandleUTLS, and
+// handles its error like HandleHandshakeError.
+func (cfg *Config) HandshakeUTLS(ctx context.Context, tlsConfig *tlsC.Config, conn *tlsC.UConn) error {
+	if cfg == nil {
+		return conn.HandshakeContext(ctx)
+	}
+	// With ECH, the ALPN in the outer ClientHello is the one of the fingerprint (h2, http/1.1),
+	// but utls records tlsConfig.NextProtos, which is only sent in the inner one. A server that
+	// rejects ECH answers the outer one, usually with h2: utls would then fail for a protocol it
+	// thinks it has not offered, before it gets to retry_configs. So record what is sent. The
+	// inner ClientHello is not made from this, and is what counts if ECH is accepted.
+	if err := conn.BuildHandshakeState(); err != nil {
+		return err
+	}
+	for _, extension := range conn.Extensions {
+		if alpn, ok := extension.(*utls.ALPNExtension); ok {
+			conn.HandshakeState.Hello.AlpnProtocols = alpn.AlpnProtocols
+		}
+	}
+	return cfg.handleHandshakeErrorUTLS(tlsConfig, conn, conn.HandshakeContext(ctx))
+}
+
+// handleHandshakeErrorUTLS is HandleHandshakeError for utls. conn is the connection the
+// handshake was run on.
+func (cfg *Config) handleHandshakeErrorUTLS(tlsConfig *tlsC.Config, conn *tlsC.UConn, err error) error {
 	if cfg == nil || err == nil || tlsConfig == nil {
 		return err
 	}
@@ -227,7 +249,7 @@ func utlsRejectionVerify(tlsConfig *tlsC.Config) func(tlsC.ConnectionState) erro
 			return errors.New("tls: ECH rejected by a server using TLS < 1.3")
 		}
 		// In TLS 1.3 a rejected handshake always ends with ECHRejectionError and the connection
-		// is never used, and retry_configs are only trusted after HandleHandshakeErrorUTLS has
+		// is never used, and retry_configs are only trusted after HandshakeUTLS has
 		// verified the certificate. The handshake still checks CertificateVerify and Finished.
 		return nil
 	}

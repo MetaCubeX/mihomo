@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -133,6 +134,7 @@ func startTestServer(t *testing.T, opts testServerOptions) *testServer {
 	t.Cleanup(func() { _ = listener.Close() })
 	server := &testServer{addr: listener.Addr().String()}
 	config := &utls.Config{
+		NextProtos: []string{"h2", "http/1.1"}, // as Cloudflare
 		MaxVersion: opts.maxVersion,
 		GetCertificate: func(info *utls.ClientHelloInfo) (*utls.Certificate, error) {
 			if info.ServerName == testInnerName {
@@ -209,8 +211,8 @@ func dialUTLS(helloID utls.ClientHelloID) testClient {
 			t.Fatal(err)
 		}
 		tlsConn := tlsC.UClient(conn, tlsConfig, helloID)
-		if err = tlsConn.HandshakeContext(ctx); err != nil {
-			return cfg.HandleHandshakeErrorUTLS(tlsConfig, tlsConn, err)
+		if err = cfg.HandshakeUTLS(ctx, tlsConfig, tlsConn); err != nil {
+			return err
 		}
 		if !tlsConn.ConnectionState().ECHAccepted {
 			t.Fatal("handshake succeeded without ECH")
@@ -661,4 +663,54 @@ func (s *memoryStore) SetECHRetryConfigs(key []byte, echConfigList []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.data[string(key)] = echConfigList
+}
+
+// A server that rejects ECH answers the ALPN of the outer ClientHello, which is the one of the
+// browser and not of the configuration. Cloudflare selects h2, also if the node uses another
+// protocol (WebSocket: http/1.1) or none.
+func TestECHRejectionALPN(t *testing.T) {
+	ca := newTestCA(t)
+	for _, fingerprint := range []string{"chrome", "chrome120", "firefox", "firefox120"} {
+		for _, nextProtos := range [][]string{nil, {"http/1.1"}, {"h2"}, {"h2", "http/1.1"}} {
+			fingerprint, nextProtos := fingerprint, nextProtos
+			t.Run(fmt.Sprintf("%s/%v", fingerprint, nextProtos), func(t *testing.T) {
+				forgetRetryConfigs()
+				key, _ := newTestECHKey(t, 0x7f, true)
+				_, staleList := newTestECHKey(t, 0x29, true)
+				server := startTestServer(t, testServerOptions{
+					echKeys:    func() []utls.EncryptedClientHelloKey { return []utls.EncryptedClientHelloKey{key} },
+					publicCert: ca.issue(t, testPublicName),
+					innerCert:  ca.issue(t, testInnerName),
+				})
+				cfg := staticConfig(staleList)
+				dial := func() (string, error) {
+					conn, err := net.DialTimeout("tcp", server.addr, 5*time.Second)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer conn.Close()
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					tlsConfig := &tlsC.Config{ServerName: testInnerName, RootCAs: ca.pool, NextProtos: nextProtos}
+					if err = cfg.ClientHandleUTLS(ctx, tlsConfig); err != nil {
+						t.Fatal(err)
+					}
+					helloID, _ := tlsC.GetFingerprint(fingerprint)
+					tlsConn := tlsC.UClient(conn, tlsConfig, helloID)
+					err = cfg.HandshakeUTLS(ctx, tlsConfig, tlsConn)
+					return tlsConn.ConnectionState().NegotiatedProtocol, err
+				}
+				if _, err := dial(); !IsRetryConfigsUpdated(err) {
+					t.Fatalf("first connection: %v", err)
+				}
+				want := "" // the protocol for the connection is still the one configured
+				if len(nextProtos) > 0 {
+					want = nextProtos[0]
+				}
+				if protocol, err := dial(); err != nil || protocol != want {
+					t.Fatalf("second connection: protocol %q, want %q, %v", protocol, want, err)
+				}
+			})
+		}
+	}
 }

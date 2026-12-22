@@ -62,7 +62,7 @@ type ECHConfig interface {
 	ClientHandle(context.Context, *tls.Config) error
 	ClientHandleUTLS(context.Context, *tlsC.Config) error
 	HandleHandshakeError(*tls.Config, error) error
-	HandleHandshakeErrorUTLS(*tlsC.Config, *tlsC.UConn, error) error
+	HandshakeUTLS(context.Context, *tlsC.Config, *tlsC.UConn) error
 }
 
 type TrafficGenerator struct {

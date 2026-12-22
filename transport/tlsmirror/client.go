@@ -83,11 +83,13 @@ func Dial(ctx context.Context, rawConn net.Conn, cfg ClientConfig) (*Conn, error
 			}
 		}
 		uConn := tlsC.UClient(tlsSide, uConfig, clientFingerprint)
-		if err := uConn.HandshakeContext(ctx); err != nil {
+		if cfg.ECH != nil {
+			err = cfg.ECH.HandshakeUTLS(ctx, uConfig, uConn)
+		} else {
+			err = uConn.HandshakeContext(ctx)
+		}
+		if err != nil {
 			_ = hidden.Close()
-			if cfg.ECH != nil {
-				err = cfg.ECH.HandleHandshakeErrorUTLS(uConfig, uConn, err)
-			}
 			return nil, fmt.Errorf("%w: %w", errCarrierHandshake, err)
 		}
 		carrierTLS = uConn

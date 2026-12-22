@@ -74,6 +74,7 @@ func TestStreamTLSConnECHRetryConfigs(t *testing.T) {
 		t.Fatal(err)
 	}
 	serverConfig := &tls.Config{
+		NextProtos: []string{"h2", "http/1.1"}, // as Cloudflare
 		GetCertificate: func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			if info.ServerName == innerName {
 				return innerCert, nil
