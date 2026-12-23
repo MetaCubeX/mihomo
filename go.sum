@@ -168,8 +168,8 @@ github.com/metacubex/sevenzip v1.6.6-alpha.1 h1:xEmbVEH6xkTDmxluj9E164xT7SW+21rr
 github.com/metacubex/sevenzip v1.6.6-alpha.1/go.mod h1:IDO7fYKZ7B64qSacClKN90H5NYkJP2MmTDqahOmukqg=
 github.com/metacubex/sing v0.5.10 h1:HffmOUShYIeWA1eisjAjErUGJDJruz63ycjw0aqbfqk=
 github.com/metacubex/sing v0.5.10/go.mod h1:ynXUNwUt4dfOFO805EWzw3ORmNWXoexziwn5XYCfsq8=
-github.com/metacubex/sing-mux v0.3.12 h1:80jrJsGgRW7ZHpJCRpwJhG3yzT5muEHIWjaOsDJZ2wE=
-github.com/metacubex/sing-mux v0.3.12/go.mod h1:8bT7ZKT3clRrJjYc/x5CRYibC1TX/bK73a3r3+2E+Fc=
+github.com/metacubex/sing-mux v0.3.13 h1:o2Gz2jaU1HbrVpy7DcmfmTuYjhqK5iopPgQirnjaK64=
+github.com/metacubex/sing-mux v0.3.13/go.mod h1:4PsE/3jJenyQlspiisbTNuvltGV6cCs0iGCx9M0T080=
 github.com/metacubex/sing-quic v0.0.0-20260904234848-1c242664697a h1:qZzQwtWDrPU1LXoMow0/iLHY3mb7uauS/mho8hYcenE=
 github.com/metacubex/sing-quic v0.0.0-20260904234848-1c242664697a/go.mod h1:6ayFGfzzBE85csgQkM3gf4neFq6s0losHlPRSxY+nuk=
 github.com/metacubex/sing-shadowsocks v0.2.14 h1:P9HUtAPRVa24sB0dHwwTUkaEu5V0A8FGXJ35zdNAbN4=
