@@ -13,8 +13,6 @@ type SudokuServer struct {
 	Listen                 string   `json:"listen"`
 	Key                    string   `json:"key"`
 	AEADMethod             string   `json:"aead-method,omitempty"`
-	PaddingMin             *int     `json:"padding-min,omitempty"`
-	PaddingMax             *int     `json:"padding-max,omitempty"`
 	TableType              string   `json:"table-type,omitempty"`
 	HandshakeTimeoutSecond *int     `json:"handshake-timeout,omitempty"`
 	EnablePureDownlink     *bool    `json:"enable-pure-downlink,omitempty"`
@@ -25,8 +23,21 @@ type SudokuServer struct {
 	PathRoot               string   `json:"path-root,omitempty"`
 	Fallback               string   `json:"fallback,omitempty"`
 
+	// Version 2: Key is then the server's private key.
+	Version     int          `json:"version,omitempty"`
+	Users       []SudokuUser `json:"users,omitempty"`
+	PaddingRate float64      `json:"padding-rate,omitempty"` // in [0, 1]
+	UDPMode     string       `json:"udp-mode,omitempty"`
+
 	// mihomo private extension (not the part of standard Sudoku protocol)
 	MuxOption sing.MuxOption `json:"mux-option,omitempty"`
+}
+
+// SudokuUser is a version 2 user: its credential and, for logs and rules,
+// its name.
+type SudokuUser struct {
+	Key   string `json:"key"`
+	Alias string `json:"alias,omitempty"`
 }
 
 func (s SudokuServer) String() string {
