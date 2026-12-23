@@ -35,8 +35,8 @@ require (
 	github.com/metacubex/randv2 v0.2.0
 	github.com/metacubex/restls-client-go v0.1.9
 	github.com/metacubex/sevenzip v1.6.6-alpha.1
-	github.com/metacubex/sing v0.5.10
-	github.com/metacubex/sing-mux v0.3.13
+	github.com/metacubex/sing v0.5.11
+	github.com/metacubex/sing-mux v0.3.14
 	github.com/metacubex/sing-quic v0.0.0-20260904234848-1c242664697a
 	github.com/metacubex/sing-shadowsocks v0.2.14
 	github.com/metacubex/sing-shadowsocks2 v0.2.8
