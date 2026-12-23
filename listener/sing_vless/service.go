@@ -244,10 +244,14 @@ func (c *serverPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) 
 		return
 	}
 	if len(p) < int(packetLen) {
-		err = io.ErrShortBuffer
-		return
+		n, err = io.ReadFull(c.ExtendedConn, p)
+		if err == nil {
+			_, err = io.CopyN(io.Discard, c.ExtendedConn, int64(packetLen)-int64(n))
+		}
+	} else {
+		n, err = io.ReadFull(c.ExtendedConn, p[:packetLen])
 	}
-	n, err = io.ReadFull(c.ExtendedConn, p[:packetLen])
+
 	if err != nil {
 		return
 	}

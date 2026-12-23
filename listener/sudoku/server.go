@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -20,6 +21,11 @@ import (
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/transport/socks5"
 	"github.com/metacubex/mihomo/transport/sudoku"
+	"github.com/metacubex/mihomo/transport/sudoku/tsudoku"
+	"github.com/metacubex/mihomo/transport/sudoku/tsudoku/httpht"
+	"github.com/metacubex/mihomo/transport/sudoku/tsudoku/session"
+
+	"github.com/metacubex/http"
 )
 
 type Listener struct {
@@ -30,6 +36,11 @@ type Listener struct {
 	tunnelSrv *sudoku.HTTPMaskTunnelServer
 	fallback  string
 	handler   *sing.ListenerHandler
+
+	// sudoku v2, with Version 2
+	packet net.PacketConn
+	httpht *httpht.Server
+	server *tsudoku.Server
 }
 
 // RawAddress implements C.Listener
@@ -39,19 +50,32 @@ func (l *Listener) RawAddress() string {
 
 // Address implements C.Listener
 func (l *Listener) Address() string {
-	if l.listener == nil {
-		return ""
+	switch {
+	case l.listener != nil:
+		return l.listener.Addr().String()
+	case l.packet != nil: // sudoku v2 with udp-mode force
+		return l.packet.LocalAddr().String()
 	}
-	return l.listener.Addr().String()
+	return ""
 }
 
 // Close implements C.Listener
 func (l *Listener) Close() error {
 	l.closed = true
+	var errs []error
 	if l.listener != nil {
-		return l.listener.Close()
+		errs = append(errs, l.listener.Close())
 	}
-	return nil
+	if l.packet != nil {
+		errs = append(errs, l.packet.Close())
+	}
+	if l.httpht != nil {
+		errs = append(errs, l.httpht.Close())
+	}
+	if l.server != nil {
+		errs = append(errs, l.server.Close())
+	}
+	return errors.Join(errs...)
 }
 
 func (l *Listener) handleConn(conn net.Conn, tunnel C.Tunnel, additions ...inbound.Addition) {
@@ -234,7 +258,10 @@ func relayToFallback(wrapper net.Conn, rawConn net.Conn, fallback net.Conn) {
 	N.Relay(rawConn, fallback)
 }
 
-func New(config LC.SudokuServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
+func New(config LC.SudokuServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (C.Listener, error) {
+	if config.Version == 2 {
+		return newV2(config, lc, tunnel, additions...)
+	}
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-SUDOKU"),
@@ -265,7 +292,11 @@ func New(config LC.SudokuServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 	}
 
 	defaultConf := sudoku.DefaultConfig()
-	paddingMin, paddingMax := sudoku.ResolvePadding(config.PaddingMin, config.PaddingMax, defaultConf.PaddingMin, defaultConf.PaddingMax)
+	paddingRate := config.PaddingRate
+	if paddingRate < 0 || paddingRate > 1 {
+		_ = l.Close()
+		return nil, fmt.Errorf("padding-rate %v is outside [0, 1]", paddingRate)
+	}
 	enablePureDownlink := sudoku.DerefBool(config.EnablePureDownlink, defaultConf.EnablePureDownlink)
 
 	tables, err := sudoku.NewServerTablesWithCustomPatterns(sudoku.ServerAEADSeed(config.Key), tableType, config.CustomTable, config.CustomTables)
@@ -279,8 +310,7 @@ func New(config LC.SudokuServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 	protoConf := sudoku.ProtocolConfig{
 		Key:                     config.Key,
 		AEADMethod:              defaultConf.AEADMethod,
-		PaddingMin:              paddingMin,
-		PaddingMax:              paddingMax,
+		PaddingRate:             paddingRate,
 		EnablePureDownlink:      enablePureDownlink,
 		HandshakeTimeoutSeconds: handshakeTimeout,
 		DisableHTTPMask:         config.DisableHTTPMask,
@@ -323,4 +353,163 @@ func New(config LC.SudokuServer, lc C.InboundListenConfig, tunnel C.Tunnel, addi
 	}()
 
 	return sl, nil
+}
+
+// sudoku v2
+
+func newV2(config LC.SudokuServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (*Listener, error) {
+	if len(additions) == 0 {
+		additions = []inbound.Addition{
+			inbound.WithInName("DEFAULT-SUDOKU"),
+			inbound.WithSpecialRules(""),
+		}
+	}
+	if config.PaddingRate < 0 || config.PaddingRate > 1 {
+		return nil, errors.New("sudoku: padding-rate is outside [0, 1]")
+	}
+	switch config.UDPMode {
+	case "", "on", "off", "force":
+	default:
+		return nil, errors.New(`sudoku: udp-mode: "on", "off" or "force"`)
+	}
+	force := config.UDPMode == "force" // native UDP alone, no TCP
+	switch {
+	case force && !config.DisableHTTPMask:
+		return nil, errors.New(`sudoku: httpmask comes over tcp, which a server with udp-mode force does not serve`)
+	case force && config.Fallback != "":
+		log.Warnln(`[Sudoku] fallback unused: a server with udp-mode force serves no tcp, and answers no invalid datagram`)
+		config.Fallback = ""
+	}
+
+	h, err := sing.NewListenerHandler(sing.ListenerConfig{
+		Tunnel:    tunnel,
+		Type:      C.SUDOKU,
+		Additions: additions,
+		MuxOption: config.MuxOption,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	users := make([]tsudoku.User, len(config.Users))
+	for i, u := range config.Users {
+		users[i] = tsudoku.User{Credential: u.Key, Name: u.Alias}
+	}
+	srv, err := tsudoku.NewServer(config.Key, users, config.PaddingRate)
+	if err != nil {
+		return nil, err
+	}
+	withUser := func(user string) []inbound.Addition {
+		return append(append(make([]inbound.Addition, 0, len(additions)+1), additions...), inbound.WithInUser(user))
+	}
+	srv.HandleTCP = func(conn net.Conn, addr socks5.Addr, user string) {
+		h.HandleSocket(addr, conn, withUser(user)...)
+	}
+	srv.HandleUDP = func(d tsudoku.Datagrams, user string) {
+		handleDatagrams(d, tunnel, withUser(user)...)
+	}
+	var web http.Handler
+	if config.Fallback != "" {
+		addr, err := tsudoku.FallbackAddress(config.Fallback)
+		if err != nil {
+			return nil, err
+		}
+		srv.Fallback = func() (net.Conn, error) { return inner.HandleTcp(tunnel, addr, "") }
+		if !config.DisableHTTPMask {
+			if web, err = tsudoku.FallbackHandler(config.Fallback, srv.Fallback); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if force {
+		pc, err := lc.ListenPacket(context.Background(), "udp", config.Listen)
+		if err != nil {
+			return nil, err
+		}
+		sl := &Listener{packet: pc, server: srv, addr: config.Listen}
+		go serveUDP(srv, pc)
+		return sl, nil
+	}
+
+	l, err := lc.Listen(context.Background(), "tcp", config.Listen)
+	if err != nil {
+		return nil, err
+	}
+	sl := &Listener{listener: l, server: srv, addr: config.Listen}
+	if !config.DisableHTTPMask {
+		pub, err := session.PublicKey(config.Key)
+		if err != nil {
+			_ = l.Close()
+			return nil, err
+		}
+		sl.httpht = httpht.NewServer(pub, web)
+		srv.ServeWeb(sl.httpht)
+		go srv.Serve(sl.httpht)
+	}
+	if config.UDPMode != "off" { // on the same port
+		pc, err := lc.ListenPacket(context.Background(), "udp", l.Addr().String())
+		if err != nil {
+			_ = sl.Close()
+			return nil, err
+		}
+		sl.packet = pc
+		go serveUDP(srv, pc)
+	}
+	go srv.Serve(l)
+	return sl, nil
+}
+
+// serveUDP serves native UDP on pc until it is closed.
+func serveUDP(srv *tsudoku.Server, pc net.PacketConn) {
+	if err := srv.ServeUDP(pc); err != nil && !errors.Is(err, net.ErrClosed) {
+		log.Debugln("[Sudoku] native udp at %s ends: %v", pc.LocalAddr(), err)
+	}
+}
+
+// handleDatagrams hands the datagrams of an association to the tunnel
+// until it fails.
+func handleDatagrams(d tsudoku.Datagrams, tunnel C.Tunnel, additions ...inbound.Addition) {
+	defer d.Close()
+	var rAddr net.Addr = &net.UDPAddr{}
+	if r, ok := d.(interface{ RemoteAddr() net.Addr }); ok {
+		rAddr = r.RemoteAddr()
+	}
+	rAddr = N.NewCustomAddr(C.SUDOKU.String(), utils.NewUUIDV4().String(), rAddr) // a SNAT key per association
+	for {
+		msg, err := d.ReadDatagram()
+		if err != nil {
+			return
+		}
+		target := socks5.SplitAddr(msg)
+		if target == nil {
+			continue
+		}
+		payload := pool.Get(len(msg) - len(target)) // msg is reused by the next read
+		copy(payload, msg[len(target):])
+		tunnel.HandleUDPPacket(inbound.NewPacket(target, &packetV2{payload: payload, d: d, rAddr: rAddr}, C.SUDOKU, additions...))
+	}
+}
+
+type packetV2 struct {
+	payload []byte
+	d       tsudoku.Datagrams
+	rAddr   net.Addr
+}
+
+func (p *packetV2) Data() []byte {
+	return p.payload
+}
+
+func (p *packetV2) WriteBack(b []byte, addr net.Addr) (int, error) {
+	return tsudoku.NewPacketConn(p.d).WriteTo(b, addr)
+}
+
+func (p *packetV2) Drop() {
+	_ = pool.Put(p.payload)
+	p.payload = nil
+}
+
+func (p *packetV2) LocalAddr() net.Addr {
+	return p.rAddr
 }

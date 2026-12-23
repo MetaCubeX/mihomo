@@ -28,10 +28,15 @@ func (c *PacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	if err != nil {
 		return 0, nil, err
 	}
+	var n int
 	if len(b) < int(length) {
-		return 0, nil, io.ErrShortBuffer
+		n, err = io.ReadFull(c.Conn, b)
+		if err == nil {
+			_, err = io.CopyN(io.Discard, c.Conn, int64(length)-int64(n))
+		}
+	} else {
+		n, err = io.ReadFull(c.Conn, b[:length])
 	}
-	n, err := io.ReadFull(c.Conn, b[:length])
 	return n, c.rAddr, err
 }
 

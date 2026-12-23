@@ -2,7 +2,6 @@ package mekya
 
 import (
 	"context"
-	"io"
 	"net"
 	"os"
 	"sync"
@@ -77,9 +76,6 @@ func (c *wrappedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		return 0, nil, os.ErrDeadlineExceeded
 	case packet := <-c.readChan:
 		n := copy(p, packet.data)
-		if n < len(packet.data) {
-			return n, packet.addr, io.ErrShortBuffer
-		}
 		return n, packet.addr, nil
 	}
 }

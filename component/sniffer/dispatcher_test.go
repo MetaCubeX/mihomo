@@ -7,9 +7,12 @@ package sniffer
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -18,6 +21,7 @@ import (
 	"github.com/metacubex/mihomo/constant/sniffer"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // chunkedConn hands out one chunk per Read, so a sniffer only ever sees the
@@ -456,5 +460,149 @@ func TestDispatcherMultipleSniffers(t *testing.T) {
 			protocols = append(protocols, current.Protocol())
 		}
 		assert.Equal(t, []string{"tls", "http", "quic"}, protocols)
+	})
+}
+
+func TestDispatcherSkipList(t *testing.T) {
+	clientHello := makeTestTLSRecords(makeTestClientHello("cdn-a.example.net", 0))
+	newTLSDispatcher := func(t *testing.T) *Dispatcher {
+		t.Helper()
+		sd, err := NewDispatcher(&Config{
+			Enable:      true,
+			ParsePureIp: true,
+			Sniffers: map[sniffer.Type]SnifferConfig{
+				sniffer.TLS: {OverrideDest: true},
+			},
+		})
+		require.NoError(t, err)
+		return sd
+	}
+	newMetadata := func(ip string) *C.Metadata {
+		return &C.Metadata{
+			NetWork: C.TCP,
+			DstIP:   netip.MustParseAddr(ip),
+			DstPort: 443,
+		}
+	}
+
+	t.Run("does not poison skipList on zero-byte closed or canceled connections", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			readErr error
+		}{
+			{name: "EOF", readErr: io.EOF},
+			{name: "unexpected EOF", readErr: io.ErrUnexpectedEOF},
+			{name: "net.ErrClosed", readErr: &net.OpError{Op: "read", Net: "tcp", Err: net.ErrClosed}},
+			{name: "ECONNRESET", readErr: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}},
+			{name: "context.Canceled", readErr: context.Canceled},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sd := newTLSDispatcher(t)
+				for i := 0; i < 8; i++ {
+					raw := &chunkedConn{t: t, readErr: tc.readErr}
+					t.Cleanup(raw.stopTimer)
+					md := newMetadata("192.0.2.1")
+
+					assert.False(t, sd.TCPSniff(N.NewBufferedConn(raw), md))
+					_, cached := sd.skipList.Get(md.AddrPort())
+					assert.False(t, cached, "zero-byte %s should not be cached in skipList", tc.name)
+				}
+
+				raw := &chunkedConn{t: t, chunks: [][]byte{clientHello}}
+				t.Cleanup(raw.stopTimer)
+				md := newMetadata("192.0.2.1")
+
+				assert.True(t, sd.TCPSniff(N.NewBufferedConn(raw), md))
+				assert.Equal(t, "cdn-a.example.net", md.SniffHost)
+				assert.Equal(t, "cdn-a.example.net", md.Host)
+			})
+		}
+	})
+
+	t.Run("caches unrecognized protocol payloads until skip threshold", func(t *testing.T) {
+		sd := newTLSDispatcher(t)
+		nonTLS := []byte("SSH-2.0-OpenSSH_9.0\r\n")
+		for i := 0; i < 6; i++ {
+			raw := &chunkedConn{t: t, chunks: [][]byte{nonTLS}}
+			t.Cleanup(raw.stopTimer)
+			md := newMetadata("192.0.2.2")
+
+			assert.False(t, sd.TCPSniff(N.NewBufferedConn(raw), md))
+			failures, cached := sd.skipList.Get(md.AddrPort())
+			assert.True(t, cached)
+			assert.Equal(t, uint8(i+1), failures)
+		}
+
+		// Once threshold (> 5) is reached, sniffing is skipped without reading.
+		raw := &chunkedConn{t: t, chunks: [][]byte{clientHello}}
+		t.Cleanup(raw.stopTimer)
+		md := newMetadata("192.0.2.2")
+
+		assert.False(t, sd.TCPSniff(N.NewBufferedConn(raw), md))
+		assert.Empty(t, raw.deadlines)
+		assert.Empty(t, md.SniffHost)
+	})
+
+	t.Run("caches server-first read timeouts until skip threshold", func(t *testing.T) {
+		sd := newTLSDispatcher(t)
+		timeoutErr := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
+		for i := 0; i < 6; i++ {
+			raw := &chunkedConn{t: t, readErr: timeoutErr}
+			t.Cleanup(raw.stopTimer)
+			md := newMetadata("192.0.2.3")
+
+			assert.False(t, sd.TCPSniff(N.NewBufferedConn(raw), md))
+			failures, cached := sd.skipList.Get(md.AddrPort())
+			assert.True(t, cached)
+			assert.Equal(t, uint8(i+1), failures)
+		}
+
+		raw := &chunkedConn{t: t, chunks: [][]byte{clientHello}}
+		t.Cleanup(raw.stopTimer)
+		md := newMetadata("192.0.2.3")
+
+		assert.False(t, sd.TCPSniff(N.NewBufferedConn(raw), md))
+		assert.Empty(t, raw.deadlines)
+	})
+
+	t.Run("caches truncated payload followed by EOF", func(t *testing.T) {
+		sd := newTLSDispatcher(t)
+		partialTLSHeader := []byte{tlsRecordTypeHandshake, 0x03, 0x01}
+		raw := &chunkedConn{t: t, chunks: [][]byte{partialTLSHeader}}
+		t.Cleanup(raw.stopTimer)
+		md := newMetadata("192.0.2.4")
+
+		assert.False(t, sd.TCPSniff(N.NewBufferedConn(raw), md))
+		failures, cached := sd.skipList.Get(md.AddrPort())
+		assert.True(t, cached)
+		assert.Equal(t, uint8(1), failures)
+	})
+
+	t.Run("zero-byte EOF does not push partial failure count over threshold", func(t *testing.T) {
+		sd := newTLSDispatcher(t)
+		nonTLS := []byte("SSH-2.0-OpenSSH_9.0\r\n")
+		for i := 0; i < 5; i++ {
+			raw := &chunkedConn{t: t, chunks: [][]byte{nonTLS}}
+			t.Cleanup(raw.stopTimer)
+			assert.False(t, sd.TCPSniff(N.NewBufferedConn(raw), newMetadata("192.0.2.5")))
+		}
+
+		eofRaw := &chunkedConn{t: t, readErr: io.EOF}
+		t.Cleanup(eofRaw.stopTimer)
+		mdEOF := newMetadata("192.0.2.5")
+		assert.False(t, sd.TCPSniff(N.NewBufferedConn(eofRaw), mdEOF))
+		failures, cached := sd.skipList.Get(mdEOF.AddrPort())
+		assert.True(t, cached)
+		assert.Equal(t, uint8(5), failures)
+
+		helloRaw := &chunkedConn{t: t, chunks: [][]byte{clientHello}}
+		t.Cleanup(helloRaw.stopTimer)
+		mdHello := newMetadata("192.0.2.5")
+		assert.True(t, sd.TCPSniff(N.NewBufferedConn(helloRaw), mdHello))
+		assert.Equal(t, "cdn-a.example.net", mdHello.SniffHost)
+		_, cached = sd.skipList.Get(mdEOF.AddrPort())
+		assert.False(t, cached)
 	})
 }

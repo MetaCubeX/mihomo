@@ -110,7 +110,12 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 					hysteria2["password"] = auth
 				}
 			} else if auth := urlHysteria2.User.String(); auth != "" {
-				hysteria2["password"] = auth
+				// URI userinfo is percent-encoded; authentication expects the original bytes.
+				decoded, err := url.PathUnescape(auth)
+				if err != nil {
+					continue
+				}
+				hysteria2["password"] = decoded
 			}
 
 			proxies = append(proxies, hysteria2)
@@ -415,7 +420,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 			port := urlSS.Port()
 
 			if port == "" {
-				dcBuf, err := encRaw.DecodeString(urlSS.Host)
+				dcBuf, err := TryDecodeBase64(urlSS.Host)
 				if err != nil {
 					continue
 				}
