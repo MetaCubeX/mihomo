@@ -242,6 +242,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 		resolver.DefaultService = nil
 		resolver.ProxyServerHostResolver = nil
 		resolver.DirectHostResolver = nil
+		resolver.UseSystemHosts = false
 		dns.ReCreateServer("", nil, nil)
 		return
 	}
