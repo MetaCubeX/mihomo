@@ -31,13 +31,13 @@ require (
 	github.com/metacubex/mhurl v0.1.0
 	github.com/metacubex/mipstack v0.0.0-20261019124225-9a80a07eaeb9
 	github.com/metacubex/mlkem v0.1.0
-	github.com/metacubex/naiveproxy-go v0.0.0-20261220234805-e610e4928f72
+	github.com/metacubex/naiveproxy-go v0.0.0-20261223031852-b6ff08cb6b1f
 	github.com/metacubex/quic-go v0.61.1-0.20260727080200-2548683b76f4
 	github.com/metacubex/randv2 v0.2.0
 	github.com/metacubex/restls-client-go v0.1.9
 	github.com/metacubex/sevenzip v1.6.6-alpha.1
-	github.com/metacubex/sing v0.5.10
-	github.com/metacubex/sing-mux v0.3.12
+	github.com/metacubex/sing v0.5.11
+	github.com/metacubex/sing-mux v0.3.14
 	github.com/metacubex/sing-quic v0.0.0-20260904234848-1c242664697a
 	github.com/metacubex/sing-shadowsocks v0.2.14
 	github.com/metacubex/sing-shadowsocks2 v0.2.8
@@ -47,7 +47,7 @@ require (
 	github.com/metacubex/smux v0.0.0-20260105030934-d0c8756d3141
 	github.com/metacubex/ssh v0.1.0
 	github.com/metacubex/tailscale v0.0.0-20260821153257-ff0ecd818181
-	github.com/metacubex/tfo-go v0.0.0-20261026151606-08d83ec08c84
+	github.com/metacubex/tfo-go v0.0.0-20261223020103-e3b22b78be54
 	github.com/metacubex/tls v0.1.9
 	github.com/metacubex/utls v1.9.0-alpha.1
 	github.com/metacubex/wireguard-go v0.0.0-20250820062549-a6cecdd7f57f
