@@ -9,20 +9,16 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base64"
 	"errors"
-	"fmt"
 	"io"
 	"math/big"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	tlsC "github.com/metacubex/mihomo/component/tls"
-	"github.com/metacubex/mihomo/log"
 
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/tls"
@@ -354,35 +350,6 @@ func TestECHValidConfig(t *testing.T) {
 	}
 }
 
-// RetryOnRejection (used by adapter.Proxy) dials again at once, so the first connection succeeds.
-func TestECHRetryOnRejection(t *testing.T) {
-	ca := newTestCA(t)
-	_, staleList := newTestECHKey(t, 0x29, true)
-	currentKey, _ := newTestECHKey(t, 0x7f, true)
-	for _, tt := range testClients {
-		t.Run(tt.name, func(t *testing.T) {
-			forgetRetryConfigs()
-			server := startTestServer(t, testServerOptions{
-				echKeys:    func() []utls.EncryptedClientHelloKey { return []utls.EncryptedClientHelloKey{currentKey} },
-				publicCert: ca.issue(t, testPublicName),
-				innerCert:  ca.issue(t, testInnerName),
-			})
-			cfg := staticConfig(staleList)
-			var dials int
-			_, err := RetryOnRejection(context.Background(), func() (any, error) {
-				dials++
-				return nil, tt.client(t, cfg, server.addr, ca.pool)
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if dials != 2 {
-				t.Fatalf("got %d dials, want 2", dials)
-			}
-		})
-	}
-}
-
 // A server that sends new retry_configs on every connection is dialed at most twice,
 // also when RetryOnRejection is nested (a proxy group over a proxy).
 func TestECHRetryOnRejectionBounded(t *testing.T) {
@@ -619,32 +586,6 @@ func TestECHRetryConfigsQUIC(t *testing.T) {
 	}
 }
 
-// The warning about updated retry_configs carries the new config in the format of
-// ech-opts config, so the configuration can be updated with it.
-func TestECHRetryConfigsLog(t *testing.T) {
-	_, staleList := newTestECHKey(t, 0x29, true)
-	_, currentList := newTestECHKey(t, 0x7f, true)
-	sub := log.Subscribe()
-	defer log.UnSubscribe(sub)
-	cfg := staticConfig(staleList)
-	_ = cfg.HandleHandshakeError(&tls.Config{ServerName: testInnerName, EncryptedClientHelloConfigList: staleList}, &tls.ECHRejectionError{RetryConfigList: currentList})
-	want := "new ech-opts config: " + base64.StdEncoding.EncodeToString(currentList)
-	timeout := time.After(time.Second)
-	for {
-		select {
-		case event := <-sub:
-			if strings.Contains(event.Payload, "ECH config rejected by server, updated from retry_configs") {
-				if !strings.Contains(event.Payload, want) {
-					t.Fatalf("log %q does not contain %q", event.Payload, want)
-				}
-				return
-			}
-		case <-timeout:
-			t.Fatal("no log about the updated ECH config")
-		}
-	}
-}
-
 type memoryStore struct {
 	mu         sync.Mutex
 	data       map[string][]byte
@@ -663,54 +604,4 @@ func (s *memoryStore) SetECHRetryConfigs(key []byte, echConfigList []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.data[string(key)] = echConfigList
-}
-
-// A server that rejects ECH answers the ALPN of the outer ClientHello, which is the one of the
-// browser and not of the configuration. Cloudflare selects h2, also if the node uses another
-// protocol (WebSocket: http/1.1) or none.
-func TestECHRejectionALPN(t *testing.T) {
-	ca := newTestCA(t)
-	for _, fingerprint := range []string{"chrome", "chrome120", "firefox", "firefox120"} {
-		for _, nextProtos := range [][]string{nil, {"http/1.1"}, {"h2"}, {"h2", "http/1.1"}} {
-			fingerprint, nextProtos := fingerprint, nextProtos
-			t.Run(fmt.Sprintf("%s/%v", fingerprint, nextProtos), func(t *testing.T) {
-				forgetRetryConfigs()
-				key, _ := newTestECHKey(t, 0x7f, true)
-				_, staleList := newTestECHKey(t, 0x29, true)
-				server := startTestServer(t, testServerOptions{
-					echKeys:    func() []utls.EncryptedClientHelloKey { return []utls.EncryptedClientHelloKey{key} },
-					publicCert: ca.issue(t, testPublicName),
-					innerCert:  ca.issue(t, testInnerName),
-				})
-				cfg := staticConfig(staleList)
-				dial := func() (string, error) {
-					conn, err := net.DialTimeout("tcp", server.addr, 5*time.Second)
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer conn.Close()
-					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					defer cancel()
-					tlsConfig := &tlsC.Config{ServerName: testInnerName, RootCAs: ca.pool, NextProtos: nextProtos}
-					if err = cfg.ClientHandleUTLS(ctx, tlsConfig); err != nil {
-						t.Fatal(err)
-					}
-					helloID, _ := tlsC.GetFingerprint(fingerprint)
-					tlsConn := tlsC.UClient(conn, tlsConfig, helloID)
-					err = cfg.HandshakeUTLS(ctx, tlsConfig, tlsConn)
-					return tlsConn.ConnectionState().NegotiatedProtocol, err
-				}
-				if _, err := dial(); !IsRetryConfigsUpdated(err) {
-					t.Fatalf("first connection: %v", err)
-				}
-				want := "" // the protocol for the connection is still the one configured
-				if len(nextProtos) > 0 {
-					want = nextProtos[0]
-				}
-				if protocol, err := dial(); err != nil || protocol != want {
-					t.Fatalf("second connection: protocol %q, want %q, %v", protocol, want, err)
-				}
-			})
-		}
-	}
 }

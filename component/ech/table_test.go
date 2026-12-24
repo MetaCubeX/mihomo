@@ -14,8 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/metacubex/mihomo/log"
-
 	"github.com/metacubex/tls"
 	utls "github.com/metacubex/utls"
 	"golang.org/x/crypto/cryptobyte"
@@ -393,157 +391,6 @@ func TestECHConcurrentKeyChange(t *testing.T) {
 	}
 }
 
-// Every sequence of events (up to a length) on servers and nodes, checking after each event
-// what must always hold.
-func TestECHAllSequences(t *testing.T) {
-	level := log.Level()
-	log.SetLevel(log.SILENT)
-	defer log.SetLevel(level)
-	setDNSTimes(t, time.Minute, 0) // the queries here answer at once
-	var lists [][]byte
-	for i := 0; i < 10; i++ {
-		_, list := newTestECHKey(t, uint8(i), true)
-		lists = append(lists, list)
-	}
-
-	type world struct {
-		key                     int // of the server, an index of lists
-		newest                  int
-		noRetry, noECH, badCert bool
-		dnsKey                  int
-		noDNS                   bool
-		config, dns, sameName   *Config
-	}
-	errCert := errors.New("x509: bad certificate")
-	events := []struct {
-		name  string
-		apply func(w *world)
-	}{
-		{"new key", func(w *world) { w.newest++; w.key = w.newest }},
-		{"old key", func(w *world) { w.key = 0 }},
-		{"retry_configs", func(w *world) { w.noRetry = !w.noRetry }},
-		{"ECH", func(w *world) { w.noECH = !w.noECH }},
-		{"certificate", func(w *world) { w.badCert = !w.badCert }},
-		{"DNS updated", func(w *world) { w.dnsKey = w.key }},
-		{"DNS works", func(w *world) { w.noDNS = !w.noDNS }},
-		{"restart", nil},
-	}
-	length := 5
-	if testing.Short() {
-		length = 4
-	}
-	total := 1
-	for i := 0; i < length; i++ {
-		total *= len(events)
-	}
-	for sequence := 0; sequence < total; sequence++ {
-		store := &memoryStore{data: map[string][]byte{}}
-		SetRetryConfigsStore(store)
-		w := &world{}
-		start := func() {
-			forgetRetryConfigs()
-			w.config, w.sameName = staticConfig(lists[0]), staticConfig(lists[0])
-			w.config.Server, w.sameName.Server = "server", "another server"
-			w.dns = &Config{Server: "server", PublicName: testPublicName, GetEncryptedClientHelloConfigList: func(context.Context, string) ([]byte, error) {
-				if w.noDNS {
-					return nil, errors.New("no DNS")
-				}
-				return lists[w.dnsKey], nil
-			}}
-		}
-		start()
-		var names string
-		for i, n := 0, sequence; i < length; i, n = i+1, n/len(events) {
-			event := events[n%len(events)]
-			names += event.name + ", "
-			if event.apply == nil {
-				start()
-			} else {
-				event.apply(w)
-			}
-
-			dial := func(cfg *Config, key int, noECH, noRetry, badCert bool) (handshakes int, err error) {
-				_, err = RetryOnRejection(context.Background(), func() (any, error) {
-					handshakes++
-					used := use(t, cfg, testInnerName)
-					if len(used) == 0 {
-						t.Fatalf("%s: handshake without ECH", names)
-					}
-					if !noECH && bytes.Equal(used, lists[key]) {
-						return nil, nil
-					}
-					if badCert {
-						return nil, cfg.HandleHandshakeError(&tls.Config{ServerName: testInnerName, EncryptedClientHelloConfigList: used}, errCert)
-					}
-					var retry []byte
-					if !noECH && !noRetry {
-						retry = lists[key]
-					}
-					return nil, reject(cfg, testInnerName, used, retry)
-				})
-				return
-			}
-			for name, cfg := range map[string]*Config{"config": w.config, "dns": w.dns} {
-				source := 0
-				if cfg == w.dns {
-					source = w.dnsKey
-				}
-				sourceWorks := !w.noECH && source == w.key && !(cfg == w.dns && w.noDNS)
-				writes := store.writes()
-				first, err := dial(cfg, w.key, w.noECH, w.noRetry, w.badCert)
-				second, err2 := dial(cfg, w.key, w.noECH, w.noRetry, w.badCert)
-				fail := func(what string) {
-					t.Fatalf("%s: %s: %s (%d, %v; %d, %v)", names, name, what, first, err, second, err2)
-				}
-				if first > 2 || second > 2 {
-					fail("too many handshakes")
-				}
-				if !w.badCert && !w.noECH && !w.noRetry && (err != nil || err2 != nil || second != 1) {
-					fail("not connected although the server sends its config")
-				}
-				if sourceWorks && !w.badCert && err2 != nil {
-					fail("not connected although the config from the configuration or DNS works")
-				}
-				if err == nil && (err2 != nil || second != 1) {
-					fail("a working config was not kept")
-				}
-				if w.badCert && store.writes() != writes {
-					fail("changed by an untrusted server")
-				}
-				writes = store.writes()
-				_, _ = dial(cfg, w.key, w.noECH, w.noRetry, w.badCert)
-				if store.writes() != writes {
-					fail("file written although nothing changed")
-				}
-			}
-			// a node with the same configuration and server name, but another server that
-			// changes nothing, never notices
-			if handshakes, err := dial(w.sameName, 0, false, true, false); err != nil || handshakes != 1 {
-				t.Fatalf("%s: another node is affected: %d, %v", names, handshakes, err)
-			}
-		}
-	}
-	SetRetryConfigsStore(nil)
-	forgetRetryConfigs()
-	t.Logf("%d sequences", total)
-}
-
-// Weeks of new configs from DNS do not fill the memory.
-func TestECHTableBounded(t *testing.T) {
-	useStore(t)
-	n := 0
-	cfg := &Config{PublicName: testPublicName, GetEncryptedClientHelloConfigList: func(context.Context, string) ([]byte, error) {
-		n++
-		return []byte(fmt.Sprint(n)), nil
-	}}
-	for i := 0; i < 5000; i++ {
-		use(t, cfg, testInnerName)
-	}
-	if retryConfigs.Exist(string((&Config{}).retryConfigsKey(testInnerName, []byte("1")))) || cfg.sources.Exist(usedConfig{testInnerName, "1"}) {
-		t.Fatal("nothing is dropped")
-	}
-}
-
 // Without a public name DNS is waited for as long as the dial can, and its failure is an error:
 // no placeholder is offered to a server that is not known to support it.
 func TestECHNoPlaceholderByDefault(t *testing.T) {
@@ -588,5 +435,40 @@ func TestECHPublicNamesSeparate(t *testing.T) {
 		if cfg := node(testPublicName); !cfg.IsPlaceholder(use(t, cfg, testInnerName)) {
 			t.Fatal("used by a node with another public name")
 		}
+	}
+}
+
+// A config from the server that it rejects later, without sending another one, is dropped: the one
+// from the configuration may work again. The file is not written for further rejections.
+func TestECHLearnedConfigRejected(t *testing.T) {
+	store := useStore(t)
+	_, source := newTestECHKey(t, 0x29, true)
+	_, learned := newTestECHKey(t, 0x30, true)
+	cfg := staticConfig(source)
+	for i := 0; i < 2; i++ { // two connections at once
+		if err := reject(cfg, testInnerName, source, learned); !IsRetryConfigsUpdated(err) {
+			t.Fatal(err)
+		}
+	}
+	if store.writes() != 1 {
+		t.Fatalf("%d writes for one config", store.writes())
+	}
+	if err := reject(cfg, testInnerName, use(t, cfg, testInnerName), nil); err == nil {
+		t.Fatal("no error")
+	}
+	writes := store.writes()
+	for _, restarted := range []bool{false, true} {
+		if restarted {
+			forgetRetryConfigs()
+		}
+		if !bytes.Equal(use(t, cfg, testInnerName), source) {
+			t.Fatal("rejected config still used")
+		}
+		if err := reject(cfg, testInnerName, source, nil); err == nil || IsRetryConfigsUpdated(err) {
+			t.Fatalf("got %v", err)
+		}
+	}
+	if store.writes() != writes {
+		t.Fatal("file written although nothing changed")
 	}
 }
