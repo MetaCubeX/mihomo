@@ -315,7 +315,7 @@ func (c *Client) newSession() (*requestClientSession, error) {
 		cancel:                 cancel,
 		sessionID:              sessionID,
 		url:                    c.url,
-		currentPollingInterval: c.cfg.PollingIntervalInitial,
+		currentPollingInterval: c.cfg.pollingIntervalInitial(),
 		maxRequestSize:         c.cfg.MaxRequestSize,
 		maxWriteDelay:          c.cfg.MaxWriteDelay,
 		writerChan:             make(chan []byte, 256),
