@@ -27,12 +27,11 @@ type ClientConfig struct {
 	MaxWindow   int
 	SendPack    int
 	SendTail    int
-	SendTailSet bool
+	SendTailSet bool // distinguishes explicit send-tail 0 from an omitted value
 	ShapeUp     [][2]int
 }
 
 type Client struct {
-	cfg    ClientConfig
 	kitten *runtime.Kitten
 	once   sync.Once
 }
@@ -83,7 +82,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		return nil, err
 	}
 	kitten.Start()
-	return &Client{cfg: cfg, kitten: kitten}, nil
+	return &Client{kitten: kitten}, nil
 }
 
 func (c *Client) DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {

@@ -32,16 +32,23 @@ type dialConn struct {
 }
 
 func (c *dialConn) Close() error {
-	err := c.Conn.Close()
 	c.cancel()
-	return err
+	return c.Conn.Close()
 }
 
-// DialTCP opens one flow stream. It deliberately does not wait for the peer's
-// Cozy byte: mihomo's listener cannot report a successful target connect at
-// this layer, and waiting would deadlock connection-first protocols such as
-// TLS. The replay connection consumes the reply on the first read and keeps
-// the reference semantics for the direct (non-mihomo) server.
+// CloseWrite forwards a half-close to the Nakis flow so mihomo's duplex copy
+// can finish request/response protocols without tearing down the read side.
+func (c *dialConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+// DialTCP opens one flow stream and waits for the peer's Cozy/Yelp reply like
+// the reference implementation. Mihomo's listener bridge sends Cozy as soon as
+// the flow is dispatched, so waiting keeps dial error propagation compatible
+// without blocking connection-first protocols such as TLS.
 func (k *Kitten) DialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
 	addr, err := protocol.PackAddr(host, port)
 	if err != nil {
@@ -57,10 +64,16 @@ func (k *Kitten) DialTCP(ctx context.Context, host string, port uint16) (net.Con
 		return nil, err
 	}
 	connCtx, connCancel := context.WithCancel(k.ctx)
-	return &dialConn{
-		Conn:   newReplayConn(k, connCtx, addr, st, car),
-		cancel: connCancel,
-	}, nil
+	r := newReplayConn(k, connCtx, addr, st, car)
+	_ = r.SetDeadline(time.Now().Add(acquireTimeoutDefault))
+	if err := r.WaitReply(); err != nil {
+		_ = r.SetDeadline(time.Time{})
+		_ = r.Abort()
+		connCancel()
+		return nil, err
+	}
+	_ = r.SetDeadline(time.Time{})
+	return &dialConn{Conn: r, cancel: connCancel}, nil
 }
 
 // OpenPuff opens a UDP association and consumes its readiness reply.

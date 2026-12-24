@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/transport/nakis/internal/config"
@@ -14,21 +13,21 @@ import (
 )
 
 type ServerConfig struct {
-	Key              string
-	Security         string
-	TLSConfig        *tls.Config
+	Key       string
+	Security  string
+	TLSConfig *tls.Config
+	// Retained for API compatibility; the reference runtime uses fixed defaults.
 	HandshakeTimeout time.Duration
 	ShutdownTimeout  time.Duration
 	MaxConns         int
 	UOTIdleTimeout   time.Duration
-
-	MaxStreams  int
-	Window      int
-	MaxWindow   int
-	SendPack    int
-	SendTail    int
-	SendTailSet bool
-	ShapeUp     [][2]int
+	MaxStreams       int
+	Window           int
+	MaxWindow        int
+	SendPack         int
+	SendTail         int
+	SendTailSet      bool // distinguishes explicit send-tail 0 from an omitted value
+	ShapeUp          [][2]int
 }
 
 type Handler interface {
@@ -37,9 +36,7 @@ type Handler interface {
 }
 
 type Server struct {
-	cfg  ServerConfig
 	lair *runtime.Lair
-	mu   sync.Mutex
 }
 
 func NewServer(cfg ServerConfig) (*Server, error) {
@@ -91,7 +88,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{cfg: cfg, lair: lair}, nil
+	return &Server{lair: lair}, nil
 }
 
 func (s *Server) Serve(ctx context.Context, ln net.Listener, h Handler) error {

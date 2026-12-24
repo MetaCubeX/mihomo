@@ -39,7 +39,7 @@ type Nakis struct {
 }
 
 func NewNakis(options *NakisOption) (*Nakis, error) {
-	if err := validateInboundKey(options.Key); err != nil {
+	if err := TNK.ValidateKey(options.Key); err != nil {
 		return nil, err
 	}
 	base, err := NewBase(&options.BaseOption)
@@ -87,10 +87,6 @@ func NewNakis(options *NakisOption) (*Nakis, error) {
 			ShapeUp:     options.ShapeUp,
 		},
 	}, nil
-}
-
-func validateInboundKey(key string) error {
-	return TNK.ValidateKey(key)
 }
 
 func (n *Nakis) Config() C.InboundConfig {

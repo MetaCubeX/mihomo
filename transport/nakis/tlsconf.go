@@ -1,12 +1,8 @@
 package nakis
 
 import (
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
-	"fmt"
-	"strings"
 
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
@@ -20,14 +16,9 @@ type TLSClientOptions struct {
 	ECHConfig  []byte
 }
 
-func normalizePin(p string) (string, error) {
-	p = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), ":", ""))
-	if raw, err := hex.DecodeString(p); err != nil || len(raw) != sha256.Size {
-		return "", fmt.Errorf("pin %q is not a sha256 hex digest", p)
-	}
-	return p, nil
-}
-
+// BuildClientTLS validates SNI, pin and ECH options with the same rules used
+// by the runtime client. The runtime builds its own config internally; this
+// helper is kept for callers that need the raw TLS config.
 func BuildClientTLS(o TLSClientOptions) (*tls.Config, error) {
 	kit := secure.ClientKit{
 		ServerName: o.ServerName,
@@ -45,6 +36,9 @@ type TLSServerOptions struct {
 	ECHKey      string
 }
 
+// BuildServerTLS loads a mihomo certificate/key pair (inline PEM or safe path)
+// and optional mihomo-format ECH key, with TLS 1.3 and http/1.1 ALPN fixed to
+// match the Nakis handshake.
 func BuildServerTLS(o TLSServerOptions) (*tls.Config, error) {
 	if o.Certificate == "" || o.PrivateKey == "" {
 		return nil, errors.New("nakis tls needs certificate and private-key")
@@ -66,8 +60,4 @@ func BuildServerTLS(o TLSServerOptions) (*tls.Config, error) {
 		}
 	}
 	return cfg, nil
-}
-
-func bindOf(state tls.ConnectionState) ([]byte, error) {
-	return state.ExportKeyingMaterial("nakis/bind", nil, 32)
 }

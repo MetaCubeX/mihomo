@@ -70,9 +70,9 @@ func (h *testHandler) HandleTCP(ctx context.Context, target string, conn net.Con
 		done <- struct{}{}
 	}()
 	<-done
+	<-done
 	_ = conn.Close()
 	_ = up.Close()
-	<-done
 }
 
 func (h *testHandler) HandleUDP(ctx context.Context, remote net.Addr, conn net.PacketConn) {
@@ -536,5 +536,74 @@ func TestWrongKeyAndWrongPin(t *testing.T) {
 				t.Fatal("DialTCP unexpectedly succeeded")
 			}
 		})
+	}
+}
+
+func startHalfCloseSink(t *testing.T) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				data, _ := io.ReadAll(c)
+				_, _ = fmt.Fprintf(c, "got:%d", len(data))
+			}()
+		}
+	}()
+	return ln.Addr().String(), func() { _ = ln.Close() }
+}
+
+func TestHalfClose(t *testing.T) {
+	key, _ := mustKey(t)
+	cert, certKey, pin := testCert(t)
+	sinkAddr, stopSink := startHalfCloseSink(t)
+	defer stopSink()
+	tlsCfg, err := BuildServerTLS(TLSServerOptions{Certificate: cert, PrivateKey: certKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := startTestServer(t, ServerConfig{Key: key, Security: "tls", TLSConfig: tlsCfg}, &testHandler{})
+	cli, err := NewClient(ClientConfig{Server: []string{addr}, Key: key, SNI: "localhost", Pins: []string{pin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	host, portStr, _ := net.SplitHostPort(sinkAddr)
+	var port int
+	if _, err := fmt.Sscan(portStr, &port); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := cli.DialTCP(ctx, host, uint16(port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("half-close-payload")); err != nil {
+		t.Fatal(err)
+	}
+	cw, ok := conn.(interface{ CloseWrite() error })
+	if !ok {
+		t.Fatal("DialTCP connection does not expose CloseWrite")
+	}
+	if err := cw.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	response, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read half-close response: %v", err)
+	}
+	if string(response) != "got:18" {
+		t.Fatalf("half-close response = %q", response)
 	}
 }
