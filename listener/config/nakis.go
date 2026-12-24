@@ -5,7 +5,8 @@ import "encoding/json"
 type NakisServer struct {
 	Enable      bool   `json:"enable"`
 	Listen      string `json:"listen"`
-	UUID        string `json:"uuid"`
+	Key         string `json:"key"`
+	Security    string `json:"security,omitempty"`
 	Certificate string `json:"certificate,omitempty"`
 	PrivateKey  string `json:"private-key,omitempty"`
 	ECHKey      string `json:"ech-key,omitempty"`

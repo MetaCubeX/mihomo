@@ -2,7 +2,7 @@ package nakis
 
 import (
 	"crypto/sha256"
-	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -10,6 +10,7 @@ import (
 
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
+	"github.com/metacubex/mihomo/transport/nakis/internal/secure"
 	"github.com/metacubex/tls"
 )
 
@@ -28,45 +29,14 @@ func normalizePin(p string) (string, error) {
 }
 
 func BuildClientTLS(o TLSClientOptions) (*tls.Config, error) {
-	if o.ServerName == "" && len(o.Pins) == 0 {
-		return nil, errors.New("tls needs sni or tls_pins")
+	kit := secure.ClientKit{
+		ServerName: o.ServerName,
+		Pins:       append([]string(nil), o.Pins...),
 	}
-	if len(o.ECHConfig) > 0 && o.ServerName == "" {
-		return nil, errors.New("ech needs sni")
+	if len(o.ECHConfig) > 0 {
+		kit.ECHConfig = base64.StdEncoding.EncodeToString(o.ECHConfig)
 	}
-	cfg := &tls.Config{
-		ServerName:                     o.ServerName,
-		MinVersion:                     tls.VersionTLS13,
-		NextProtos:                     []string{"http/1.1"},
-		EncryptedClientHelloConfigList: o.ECHConfig,
-	}
-	if len(o.Pins) == 0 {
-		return cfg, nil
-	}
-	pins := make(map[string]struct{}, len(o.Pins))
-	for _, p := range o.Pins {
-		n, err := normalizePin(p)
-		if err != nil {
-			return nil, err
-		}
-		pins[n] = struct{}{}
-	}
-	cfg.InsecureSkipVerify = true
-	cfg.VerifyPeerCertificate = func(raw [][]byte, _ [][]*x509.Certificate) error {
-		if len(raw) == 0 {
-			return errors.New("server sent no certificate")
-		}
-		leaf, err := x509.ParseCertificate(raw[0])
-		if err != nil {
-			return err
-		}
-		sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
-		if _, ok := pins[hex.EncodeToString(sum[:])]; !ok {
-			return errors.New("server certificate does not match any tls-pins entry")
-		}
-		return nil
-	}
-	return cfg, nil
+	return secure.ClientTLS(kit)
 }
 
 type TLSServerOptions struct {

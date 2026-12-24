@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 )
 
 var errSkipped = errors.New("race: skipped")
+
+type result[T any] struct {
+	v   T
+	err error
+}
 
 func First[T any](ctx context.Context, n int, stagger time.Duration, fn func(context.Context, int) (T, error), closer func(T)) (T, error) {
 	var zero T
@@ -17,10 +21,7 @@ func First[T any](ctx context.Context, n int, stagger time.Duration, fn func(con
 	}
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	ch := make(chan struct {
-		v   T
-		err error
-	}, n)
+	ch := make(chan result[T], n)
 	for i := 0; i < n; i++ {
 		go func(i int) {
 			if i > 0 && stagger > 0 {
@@ -29,27 +30,20 @@ func First[T any](ctx context.Context, n int, stagger time.Duration, fn func(con
 				select {
 				case <-t.C:
 				case <-rctx.Done():
-					ch <- struct {
-						v   T
-						err error
-					}{err: errSkipped}
+					ch <- result[T]{err: errSkipped}
 					return
 				}
 			}
-			var v T
-			var err error
+			var r result[T]
 			func() {
 				defer func() {
-					if r := recover(); r != nil {
-						err = fmt.Errorf("race panic: %v", r)
+					if p := recover(); p != nil {
+						r.err = fmt.Errorf("race panic: %v", p)
 					}
 				}()
-				v, err = fn(rctx, i)
+				r.v, r.err = fn(rctx, i)
 			}()
-			ch <- struct {
-				v   T
-				err error
-			}{v, err}
+			ch <- r
 		}(i)
 	}
 	var lastErr error
@@ -57,16 +51,14 @@ func First[T any](ctx context.Context, n int, stagger time.Duration, fn func(con
 		r := <-ch
 		if r.err == nil {
 			cancel()
-			left := n - got - 1
-			if left > 0 {
-				go func(left int) {
+			if left := n - got - 1; left > 0 {
+				go func() {
 					for ; left > 0; left-- {
-						x := <-ch
-						if x.err == nil && closer != nil {
+						if x := <-ch; x.err == nil && closer != nil {
 							closer(x.v)
 						}
 					}
-				}(left)
+				}()
 			}
 			return r.v, nil
 		}
@@ -79,5 +71,3 @@ func First[T any](ctx context.Context, n int, stagger time.Duration, fn func(con
 	}
 	return zero, lastErr
 }
-
-var _ sync.Mutex

@@ -2,7 +2,10 @@ package nakis
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
+	"strings"
 	"sync/atomic"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
@@ -16,6 +19,7 @@ import (
 
 	"github.com/metacubex/sing/common/bufio"
 	M "github.com/metacubex/sing/common/metadata"
+	"github.com/metacubex/tls"
 )
 
 type Listener struct {
@@ -33,28 +37,45 @@ func New(config LC.NakisServer, lc C.InboundListenConfig, tunnel C.Tunnel, addit
 			inbound.WithSpecialRules(""),
 		}
 	}
-	tlsCfg, err := nakis.BuildServerTLS(nakis.TLSServerOptions{
-		Certificate: config.Certificate,
-		PrivateKey:  config.PrivateKey,
-		ECHKey:      config.ECHKey,
-	})
-	if err != nil {
-		return nil, err
+	security := strings.ToLower(strings.TrimSpace(config.Security))
+	if security == "" {
+		security = "tls"
 	}
-	tlsCfg.Time = ntp.Now
+	if security != "tls" && security != "enc" {
+		return nil, fmt.Errorf("security must be \"tls\" or \"enc\", got %q", config.Security)
+	}
+	var tlsCfg *tls.Config
+	if security == "enc" {
+		if config.Certificate != "" || config.PrivateKey != "" || config.ECHKey != "" {
+			return nil, errors.New("TLS fields are not supported with security \"enc\"")
+		}
+	} else {
+		var err error
+		tlsCfg, err = nakis.BuildServerTLS(nakis.TLSServerOptions{
+			Certificate: config.Certificate,
+			PrivateKey:  config.PrivateKey,
+			ECHKey:      config.ECHKey,
+		})
+		if err != nil {
+			return nil, err
+		}
+		tlsCfg.Time = ntp.Now
+	}
 	shape, err := nakis.ParseShape(config.ShapeUp)
 	if err != nil {
 		return nil, err
 	}
 	srv, err := nakis.NewServer(nakis.ServerConfig{
-		UUID:       config.UUID,
-		TLSConfig:  tlsCfg,
-		MaxStreams: config.MaxStreams,
-		Window:     config.Window,
-		MaxWindow:  config.MaxWindow,
-		SendPack:   config.SendPack,
-		SendTail:   config.SendTail,
-		ShapeUp:    shape,
+		Key:         config.Key,
+		Security:    security,
+		TLSConfig:   tlsCfg,
+		MaxStreams:  config.MaxStreams,
+		Window:      config.Window,
+		MaxWindow:   config.MaxWindow,
+		SendPack:    config.SendPack,
+		SendTail:    config.SendTail,
+		SendTailSet: true,
+		ShapeUp:     shape,
 	})
 	if err != nil {
 		return nil, err

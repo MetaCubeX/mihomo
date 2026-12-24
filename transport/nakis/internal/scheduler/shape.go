@@ -14,9 +14,6 @@ func DefaultShape(up bool) []Range {
 		count++
 		lo, hi = 40, 1200
 	}
-	if count > 8 {
-		count = 8
-	}
 	out := make([]Range, 0, count)
 	for i := 0; i < count; i++ {
 		l, h := lo, hi

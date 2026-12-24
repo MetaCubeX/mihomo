@@ -1,7 +1,6 @@
 package nakis
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,9 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/metacubex/mihomo/transport/nakis/internal/autotune"
-	"github.com/metacubex/mihomo/transport/nakis/internal/nmux"
-	"github.com/metacubex/mihomo/transport/nakis/internal/scheduler"
+	"github.com/metacubex/mihomo/transport/nakis/internal/paw"
 )
 
 const (
@@ -27,7 +24,7 @@ const (
 	DefaultSendTail         = 512
 
 	handshakeTimeout  = 10 * time.Second
-	writeTimeout      = 5 * time.Second
+	writeTimeout      = 30 * time.Second
 	keepaliveInterval = 15 * time.Second
 	halfCloseTimeout  = 120 * time.Second
 	maxConnsDefault   = 4096
@@ -35,28 +32,26 @@ const (
 	shutdownTimeout   = 20 * time.Second
 	shutdownGrace     = 200 * time.Millisecond
 	uotIdle           = 300 * time.Second
-	uotStreamCost     = 256 << 10
-	uotBudget         = 64 << 20
-	streamMemBudget   = 512 << 20
 )
 
-func clamp(v, lo, hi int) int {
-	if v < lo {
-		return lo
+// ParseKey decodes the unified 32-byte Nakis key. Standard and URL-safe
+// base64, padded or raw, are accepted; empty, wrong-length and all-zero keys
+// are rejected by the same rules as the reference implementation.
+func ParseKey(text string) ([]byte, error) {
+	k, err := paw.Pick(text)
+	if err != nil {
+		return nil, err
 	}
-	if v > hi {
-		return hi
-	}
-	return v
+	return append([]byte(nil), k[:]...), nil
 }
 
-func clampStreamConfig(maxStreams, window, maxWindow, sendPack, sendTail int) (int, int, int, int, int) {
-	maxStreams = clamp(maxStreams, 1, 8192)
-	window = clamp(window, 16<<10, 256<<20)
-	maxWindow = clamp(maxWindow, window, 256<<20)
-	sendPack = clamp(sendPack, 1024, 65535)
-	sendTail = clamp(sendTail, 0, sendPack-1)
-	return maxStreams, window, maxWindow, sendPack, sendTail
+// ValidateKey applies paw's key rules and wraps errors in the same context
+// used by the config loader.
+func ValidateKey(text string) error {
+	if _, err := paw.Pick(text); err != nil {
+		return fmt.Errorf("key: %w", err)
+	}
+	return nil
 }
 
 func ParseShape(text string) ([][2]int, error) {
@@ -108,68 +103,6 @@ func checkShape(plan [][2]int) error {
 	return nil
 }
 
-func buildMuxOptions(up bool, maxStreams, window, maxWindow, sendPack, sendTail int, shapeUp [][2]int, tuner *autotune.Machine) nmux.Options {
-	o := scheduler.DefaultOptions()
-	base := sendPack
-	if base <= 0 {
-		if up {
-			base = DefaultSendPackClient
-		} else {
-			base = DefaultSendPackServer
-		}
-	}
-	base = clamp(base, 1024, 65535)
-	floor := base / 8
-	if floor < 1024 {
-		floor = 1024
-	}
-	frameMax := clamp(base/2, 1024, 16<<10)
-	frameMin := clamp(frameMax/8, 512, 2048)
-	if frameMin > frameMax {
-		frameMin = frameMax
-	}
-	o.FloorBatch = floor
-	o.CeilBatch = base
-	o.StartBatch = clamp(base*3/4, floor, base)
-	o.MinFrame = frameMin
-	o.MaxFrame = frameMax
-	o.Pack = base
-	if sendTail > 0 {
-		o.Tail = sendTail
-	}
-	o.Window = window
-	o.MaxWindow = maxWindow
-	o.MaxStreams = maxStreams
-	o.Tuner = tuner
-	if len(shapeUp) > 0 {
-		o.Shape = scheduler.ShapeFromPairs(shapeUp)
-	} else {
-		o.Shape = scheduler.DefaultShape(up)
-	}
-	return nmux.Options{
-		Pacer:            o,
-		WriteTimeout:     writeTimeout,
-		InitialWindow:    window,
-		MaxWindow:        maxWindow,
-		TickMin:          3 * time.Second,
-		ProbeAfter:       keepaliveInterval,
-		SilentPing:       2 * keepaliveInterval,
-		PongTimeout:      4 * time.Second,
-		HalfCloseTimeout: halfCloseTimeout,
-	}
-}
-
-func boundsFor(maxStreams, window, maxWindow, sendPack int) autotune.Bounds {
-	return autotune.BoundsFor(sendPack, window, maxWindow, maxStreams)
-}
-
-type authConn struct {
-	net.Conn
-	r interface{ Read([]byte) (int, error) }
-}
-
-func (a *authConn) Read(p []byte) (int, error) { return a.r.Read(p) }
-
 type uotAddr struct {
 	host string
 	port uint16
@@ -201,24 +134,4 @@ func hostPortOf(addr net.Addr) (string, uint16, error) {
 		return "", 0, err
 	}
 	return host, uint16(port), nil
-}
-
-type dohLookupFunc func(context.Context, string) ([]net.IPAddr, error)
-
-func min[T ~int | ~int64 | ~uint | ~uint64 | ~float64](a T, rest ...T) T {
-	for _, b := range rest {
-		if b < a {
-			a = b
-		}
-	}
-	return a
-}
-
-func max[T ~int | ~int64 | ~uint | ~uint64 | ~float64](a T, rest ...T) T {
-	for _, b := range rest {
-		if b > a {
-			a = b
-		}
-	}
-	return a
 }

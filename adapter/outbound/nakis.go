@@ -23,7 +23,8 @@ type NakisOption struct {
 	Name       string     `proxy:"name"`
 	Server     string     `proxy:"server"`
 	Port       int        `proxy:"port"`
-	UUID       string     `proxy:"uuid"`
+	Key        string     `proxy:"key"`
+	Security   string     `proxy:"security,omitempty"`
 	SNI        string     `proxy:"sni,omitempty"`
 	TLSPins    []string   `proxy:"tls-pins,omitempty"`
 	ECHOpts    ECHOptions `proxy:"ech-opts,omitempty"`
@@ -35,7 +36,7 @@ type NakisOption struct {
 	Window      int    `proxy:"window,omitempty"`
 	MaxWindow   int    `proxy:"max-window,omitempty"`
 	SendPack    int    `proxy:"send-pack,omitempty"`
-	SendTail    int    `proxy:"send-tail,omitempty"`
+	SendTail    *int   `proxy:"send-tail,omitempty"`
 	ShapeUp     string `proxy:"shape-up,omitempty"`
 }
 
@@ -79,6 +80,9 @@ func NewNakis(option NakisOption) (*Nakis, error) {
 	if option.Port <= 0 || option.Port > 65535 {
 		return nil, fmt.Errorf("nakis: invalid port %d", option.Port)
 	}
+	if err := nakis.ValidateKey(option.Key); err != nil {
+		return nil, err
+	}
 	addr := net.JoinHostPort(option.Server, strconv.Itoa(option.Port))
 	outbound := &Nakis{
 		Base: NewBase(BaseOption{
@@ -96,10 +100,6 @@ func NewNakis(option NakisOption) (*Nakis, error) {
 		option: &option,
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
-	sni := option.SNI
-	if sni == "" && net.ParseIP(option.Server) == nil {
-		sni = option.Server
-	}
 	var servers []string
 	servers = append(servers, addr)
 	for _, alt := range option.AltServers {
@@ -117,20 +117,32 @@ func NewNakis(option NakisOption) (*Nakis, error) {
 	if err != nil {
 		return nil, err
 	}
-	var echRaw []byte
 	echConfig, err := option.ECHOpts.Parse()
 	if err != nil {
 		return nil, err
 	}
+	security := strings.ToLower(strings.TrimSpace(option.Security))
+	if security == "enc" && (option.SNI != "" || len(option.TLSPins) > 0 || echConfig != nil) {
+		return nil, errors.New("TLS fields are not supported with security \"enc\"")
+	}
+	var echRaw []byte
 	if echConfig != nil {
-		if echRaw, err = echConfig.GetEncryptedClientHelloConfigList(context.Background(), sni); err != nil {
+		if option.SNI == "" {
+			return nil, errors.New("ech needs \"sni\"")
+		}
+		if echRaw, err = echConfig.GetEncryptedClientHelloConfigList(context.Background(), option.SNI); err != nil {
 			return nil, err
 		}
 	}
+	tail := 512
+	if option.SendTail != nil {
+		tail = *option.SendTail
+	}
 	client, err := nakis.NewClient(nakis.ClientConfig{
 		Server:      servers,
-		UUID:        option.UUID,
-		SNI:         sni,
+		Key:         option.Key,
+		Security:    option.Security,
+		SNI:         option.SNI,
 		Pins:        option.TLSPins,
 		ECHConfig:   echRaw,
 		DialContext: outbound.dialer.DialContext,
@@ -140,7 +152,8 @@ func NewNakis(option NakisOption) (*Nakis, error) {
 		Window:      option.Window,
 		MaxWindow:   option.MaxWindow,
 		SendPack:    option.SendPack,
-		SendTail:    option.SendTail,
+		SendTail:    tail,
+		SendTailSet: true,
 		ShapeUp:     shape,
 	})
 	if err != nil {

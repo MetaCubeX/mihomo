@@ -44,8 +44,6 @@ type Sample struct {
 	RTT        time.Duration
 	QueueBytes int
 	Streams    int
-	Carriers   int
-	Idle       int
 	Urgent     int
 	Small      int
 	Bytes      int
@@ -54,23 +52,20 @@ type Sample struct {
 	Now        time.Time
 }
 
-type Facts struct {
-	RTT        time.Duration
-	RTTShort   time.Duration
-	RTTVar     time.Duration
-	RTTMin     time.Duration
-	Queue      time.Duration
-	Goodput    float64
-	Stall      float64
-	Small      float64
-	Timeout    float64
-	Failures   int
-	Successes  int
-	LastNeeded bool
-	At         time.Time
+type Notes struct {
+	RTT      time.Duration
+	RTTShort time.Duration
+	RTTVar   time.Duration
+	RTTMin   time.Duration
+	Queue    time.Duration
+	Goodput  float64
+	Stall    float64
+	Small    float64
+	Timeout  float64
+	Failures int
 }
 
-type Bounds struct {
+type Limits struct {
 	BatchMin  int
 	BatchMax  int
 	FrameMin  int
@@ -82,23 +77,19 @@ type Bounds struct {
 	StreamMax int
 }
 
-type Decision struct {
-	Batch      int
-	Frame      int
-	Delay      time.Duration
-	Window     int
-	State      State
-	Reason     string
-	Confidence float64
-	Hold       time.Duration
-	Probe      bool
+type Verdict struct {
+	Batch  int
+	Frame  int
+	Delay  time.Duration
+	Window int
+	State  State
 }
 
-func DefaultBounds() Bounds {
-	return BoundsFor(20<<10, 256<<10, 8<<20, 1024)
+func HomeLimits() Limits {
+	return LimitsFor(20<<10, 256<<10, 8<<20, 1024)
 }
 
-func BoundsFor(pack, window, maxWindow, maxStreams int) Bounds {
+func LimitsFor(pack, window, maxWindow, maxStreams int) Limits {
 	if pack <= 0 {
 		pack = 20 << 10
 	}
@@ -111,9 +102,6 @@ func BoundsFor(pack, window, maxWindow, maxStreams int) Bounds {
 	floor := pack / 8
 	if floor < 1024 {
 		floor = 1024
-	}
-	if floor > pack {
-		floor = pack
 	}
 	frameMax := pack / 2
 	if frameMax < 1024 {
@@ -129,9 +117,6 @@ func BoundsFor(pack, window, maxWindow, maxStreams int) Bounds {
 	if frameMin > 2048 {
 		frameMin = 2048
 	}
-	if frameMin > frameMax {
-		frameMin = frameMax
-	}
 	if window <= 0 {
 		window = 256 << 10
 	}
@@ -141,7 +126,7 @@ func BoundsFor(pack, window, maxWindow, maxStreams int) Bounds {
 	if maxStreams < 1 {
 		maxStreams = 1
 	}
-	return Bounds{
+	return Limits{
 		BatchMin:  floor,
 		BatchMax:  pack,
 		FrameMin:  frameMin,

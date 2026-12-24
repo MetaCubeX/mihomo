@@ -15,9 +15,8 @@ const (
 )
 
 const (
-	KindStream   = 0x00
-	KindDatagram = 0x01
-	KindExpose   = 0x02
+	KindFlow = 0x00
+	KindPuff = 0x01
 )
 
 const (
@@ -25,11 +24,12 @@ const (
 	maxPayload = 16 << 10
 )
 
-const MaxDatagram = maxPayload
+const MaxPuff = maxPayload
 
 var (
 	ErrClosed   = errors.New("mux: session closed")
 	ErrReset    = errors.New("mux: stream reset")
 	errProtocol = errors.New("mux: protocol violation")
+	errKind     = errors.New("mux: wrong stream kind")
 	errSilent   = errors.New("mux: no reply from the peer")
 )

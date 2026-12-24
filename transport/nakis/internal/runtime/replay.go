@@ -1,4 +1,4 @@
-package nakis
+package runtime
 
 import (
 	"context"
@@ -18,19 +18,20 @@ const (
 )
 
 type replayConn struct {
-	client *Client
-	ctx    context.Context
-	cancel context.CancelFunc
-	addr   []byte
+	k    *Kitten
+	ctx  context.Context
+	addr []byte
 
 	wmu sync.Mutex
 	mu  sync.Mutex
+	rmu sync.Mutex
 
-	cur        *nmux.Stream
+	cur        *nmux.Wisp
 	card       *carrier
 	started    bool
 	replayable bool
 	answered   bool
+	replyErr   error
 	writeDone  bool
 	closed     bool
 	buf        []byte
@@ -39,40 +40,90 @@ type replayConn struct {
 	wdl        time.Time
 }
 
-func newReplayConn(client *Client, ctx context.Context, cancel context.CancelFunc, addr []byte, st *nmux.Stream, car *carrier) *replayConn {
-	return &replayConn{client: client, ctx: ctx, cancel: cancel, addr: addr, cur: st, card: car}
+func newReplayConn(k *Kitten, ctx context.Context, addr []byte, st *nmux.Wisp, c *carrier) *replayConn {
+	return &replayConn{k: k, ctx: ctx, addr: addr, cur: st, card: c}
 }
 
-func (c *replayConn) Read(p []byte) (int, error) {
+func (c *replayConn) readReply(s *nmux.Wisp) (int, error) {
+	cr := &countReader{r: s}
+	err := protocol.ReadMew(cr)
+	if err != nil {
+		var mew *protocol.MewError
+		if errors.As(err, &mew) {
+			c.mu.Lock()
+			c.answered = true
+			c.replyErr = err
+			c.buf = nil
+			c.mu.Unlock()
+		}
+		return cr.n, err
+	}
+	c.mu.Lock()
+	c.answered = true
+	c.replyErr = nil
+	c.buf = nil
+	c.mu.Unlock()
+	return cr.n, nil
+}
+
+func (c *replayConn) WaitReply() error {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
 	for {
 		c.mu.Lock()
 		s := c.cur
 		done := c.answered
+		replyErr := c.replyErr
+		c.mu.Unlock()
+		if s == nil {
+			return net.ErrClosed
+		}
+		if done {
+			return replyErr
+		}
+		n, err := c.readReply(s)
+		if err == nil {
+			return nil
+		}
+		var mew *protocol.MewError
+		if errors.As(err, &mew) {
+			return err
+		}
+		if n == 0 && c.replay(s, err) {
+			continue
+		}
+		return err
+	}
+}
+
+func (c *replayConn) Read(p []byte) (int, error) {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	for {
+		c.mu.Lock()
+		s := c.cur
+		done := c.answered
+		replyErr := c.replyErr
 		c.mu.Unlock()
 		if s == nil {
 			return 0, net.ErrClosed
 		}
-		if !done {
-			cr := &countReader{r: s}
-			err := protocol.ReadReply(cr)
+		if done {
+			if replyErr != nil {
+				return 0, replyErr
+			}
+		} else {
+			n, err := c.readReply(s)
 			if err != nil {
 				var mew *protocol.MewError
 				if errors.As(err, &mew) {
-					c.mu.Lock()
-					c.answered = true
-					c.buf = nil
-					c.mu.Unlock()
 					return 0, err
 				}
-				if cr.n == 0 && c.replay(s, err) {
+				if n == 0 && c.replay(s, err) {
 					continue
 				}
 				return 0, err
 			}
-			c.mu.Lock()
-			c.answered = true
-			c.buf = nil
-			c.mu.Unlock()
 		}
 		n, err := s.Read(p)
 		if n > 0 {
@@ -113,6 +164,10 @@ func (c *replayConn) Write(p []byte) (int, error) {
 		c.mu.Unlock()
 		return 0, net.ErrClosed
 	}
+	if c.writeDone {
+		c.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
 	if !c.started {
 		c.started = true
 		if len(p) >= 2 && p[0] == 0x16 && p[1] == 0x03 {
@@ -150,15 +205,15 @@ func (c *replayConn) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func (c *replayConn) replay(failed *nmux.Stream, cause error) bool {
+func (c *replayConn) replay(failed *nmux.Wisp, cause error) bool {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 	return c.retryLocked(failed, cause)
 }
 
-func (c *replayConn) retryLocked(failed *nmux.Stream, cause error) bool {
+func (c *replayConn) retryLocked(failed *nmux.Wisp, cause error) bool {
 	c.mu.Lock()
-	if c.closed || c.answered || !c.replayable || c.replays >= replayMaxTimes {
+	if c.closed || c.answered || c.replays >= replayMaxTimes || (c.started && !c.replayable) {
 		c.mu.Unlock()
 		return false
 	}
@@ -178,7 +233,7 @@ func (c *replayConn) retryLocked(failed *nmux.Stream, cause error) bool {
 	if err := c.ctx.Err(); err != nil {
 		return false
 	}
-	ns, nc, err := c.client.openStream(c.ctx, nmux.KindStream, c.addr)
+	ns, nc, err := c.k.openWisp(c.ctx, nmux.KindFlow, c.addr)
 	if err != nil {
 		return false
 	}
@@ -200,7 +255,14 @@ func (c *replayConn) retryLocked(failed *nmux.Stream, cause error) bool {
 		return false
 	}
 	if writeDone {
-		_ = ns.CloseWrite()
+		if err := ns.CloseWrite(); err != nil {
+			_ = ns.Abort()
+			return false
+		}
+	}
+	if nc == nil || !nc.alive() || nc.sess.Err() != nil {
+		_ = ns.Abort()
+		return false
 	}
 	_ = failed.Abort()
 	c.mu.Lock()
@@ -221,38 +283,35 @@ func (c *replayConn) CloseWrite() error {
 	defer c.wmu.Unlock()
 	c.mu.Lock()
 	c.writeDone = true
-	s := c.cur
 	c.mu.Unlock()
-	if s == nil {
-		return nil
-	}
-	if err := s.CloseWrite(); err != nil {
-		if c.retryLocked(s, err) {
-			c.mu.Lock()
-			s2 := c.cur
-			c.mu.Unlock()
-			if s2 != nil {
-				return s2.CloseWrite()
-			}
+	for {
+		c.mu.Lock()
+		s, card, closed := c.cur, c.card, c.closed
+		c.mu.Unlock()
+		if closed {
+			return net.ErrClosed
 		}
-		return err
+		if s == nil {
+			return nil
+		}
+		err := s.CloseWrite()
+		if err == nil && (card == nil || !card.alive() || card.sess.Err() != nil) {
+			err = net.ErrClosed
+		}
+		if err == nil {
+			return nil
+		}
+		if !c.retryLocked(s, err) {
+			return err
+		}
 	}
-	return nil
 }
 
 func (c *replayConn) Close() error {
 	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil
-	}
 	c.closed = true
 	s := c.cur
 	c.mu.Unlock()
-	if c.cancel != nil {
-		c.cancel()
-	}
-	c.client.untrack(c)
 	if s != nil {
 		return s.Close()
 	}
@@ -261,17 +320,9 @@ func (c *replayConn) Close() error {
 
 func (c *replayConn) Abort() error {
 	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil
-	}
 	c.closed = true
 	s := c.cur
 	c.mu.Unlock()
-	if c.cancel != nil {
-		c.cancel()
-	}
-	c.client.untrack(c)
 	if s != nil {
 		return s.Abort()
 	}

@@ -2,17 +2,20 @@ package inbound
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	C "github.com/metacubex/mihomo/constant"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/listener/nakis"
 	"github.com/metacubex/mihomo/log"
+	TNK "github.com/metacubex/mihomo/transport/nakis"
 )
 
 type NakisOption struct {
 	BaseOption
-	UUID        string `inbound:"uuid"`
+	Key         string `inbound:"key"`
+	Security    string `inbound:"security,omitempty"`
 	Certificate string `inbound:"certificate,omitempty"`
 	PrivateKey  string `inbound:"private-key,omitempty"`
 	ECHKey      string `inbound:"ech-key,omitempty"`
@@ -36,14 +39,25 @@ type Nakis struct {
 }
 
 func NewNakis(options *NakisOption) (*Nakis, error) {
-	if options.UUID == "" {
-		return nil, errors.New("nakis inbound requires uuid")
+	if err := validateInboundKey(options.Key); err != nil {
+		return nil, err
 	}
 	base, err := NewBase(&options.BaseOption)
 	if err != nil {
 		return nil, err
 	}
-	if options.Certificate == "" || options.PrivateKey == "" {
+	security := strings.ToLower(strings.TrimSpace(options.Security))
+	if security == "" {
+		security = "tls"
+	}
+	if security != "tls" && security != "enc" {
+		return nil, fmt.Errorf("security must be \"tls\" or \"enc\", got %q", options.Security)
+	}
+	if security == "enc" {
+		if options.Certificate != "" || options.PrivateKey != "" || options.ECHKey != "" {
+			return nil, errors.New("TLS fields are not supported with security \"enc\"")
+		}
+	} else if options.Certificate == "" || options.PrivateKey == "" {
 		return nil, errors.New("nakis tls needs certificate and private-key")
 	}
 	sendPack := 32 << 10
@@ -60,7 +74,8 @@ func NewNakis(options *NakisOption) (*Nakis, error) {
 		server: LC.NakisServer{
 			Enable:      true,
 			Listen:      base.RawAddress(),
-			UUID:        options.UUID,
+			Key:         options.Key,
+			Security:    security,
 			Certificate: options.Certificate,
 			PrivateKey:  options.PrivateKey,
 			ECHKey:      options.ECHKey,
@@ -72,6 +87,10 @@ func NewNakis(options *NakisOption) (*Nakis, error) {
 			ShapeUp:     options.ShapeUp,
 		},
 	}, nil
+}
+
+func validateInboundKey(key string) error {
+	return TNK.ValidateKey(key)
 }
 
 func (n *Nakis) Config() C.InboundConfig {

@@ -1716,21 +1716,22 @@ proxies: # socks5
     type: nakis
     server: 1.2.3.4
     port: 8443
-    uuid: "<32 hex chars, the same on both ends>"
-    # sni: example.com # 不填时用 server；走系统 CA 时必填，配了 tls-pins 可以留空
+    key: "<base64 of 32 random bytes, the same on both ends>" # 标准/URL-safe base64，带不带填充均可
+    # security: tls # tls（默认）或 enc；enc 不支持 sni / tls-pins / ech-opts
+    # sni: example.com # tls 时必填（或改用 tls-pins）；不会自动回退到 server
     # tls-pins:
     #   - "sha256 of the server certificate SPKI, 64 hex chars"
     # ech-opts:
     #   enable: true
-    #   config: "<ECHConfigList base64>"
+    #   config: "<ECHConfigList base64>" # 需要同时填写 sni
     # alt-servers: ["backup.example.com:8443"]
     # doh: ["https://1.1.1.1/dns-query"] # 解析 server 域名用；留空交给 mihomo 自己的 DNS
-    # max-carriers: 32
-    # max-streams: 128
-    # window: 262144
-    # max-window: 8388608
-    # send-pack: 20480
-    # send-tail: 512
+    # max-carriers: 32 # 1-256
+    # max-streams: 128 # 1-8192
+    # window: 262144 # 16KiB-256MiB
+    # max-window: 8388608 # 不小于 window，最大 256MiB
+    # send-pack: 20480 # 1024-65535
+    # send-tail: 512 # 0 到 send-pack-1
     # shape-up: "120-300,300-900,500-1200" # 最多 8 段 lo-hi，1-16382
 
   # anytls
@@ -2654,8 +2655,9 @@ listeners:
     type: nakis
     port: 8443
     listen: 0.0.0.0
-    uuid: "<32 hex chars, the same on the client>"
-    certificate: ./server.crt # 证书 PEM 格式，或者证书路径
+    key: "<base64 of 32 random bytes, the same on the client>"
+    # security: tls # tls（默认）或 enc；enc 禁止填写 certificate / private-key / ech-key
+    certificate: ./server.crt # security=tls 时必填；证书 PEM 格式，或者证书路径
     private-key: ./server.key
     # ech-key: | # 可由 mihomo generate ech-keypair <明文域名> 生成
     #   -----BEGIN ECH KEYS-----

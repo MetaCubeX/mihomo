@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-type Estimator struct {
+type Nose struct {
 	mu       sync.Mutex
 	rttLong  time.Duration
 	rttShort time.Duration
@@ -17,15 +17,11 @@ type Estimator struct {
 	small    float64
 	timeout  float64
 	failures int
-	success  int
-	last     time.Time
-	samples  int
 }
 
-func (e *Estimator) Observe(s Sample) Facts {
+func (e *Nose) Sniff(s Sample) Notes {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.samples++
 	if s.RTT > 0 {
 		if e.rttLong == 0 {
 			e.rttLong, e.rttShort, e.rttMin = s.RTT, s.RTT, s.RTT
@@ -75,28 +71,17 @@ func (e *Estimator) Observe(s Sample) Facts {
 	e.small = fEWMA(e.small, sm, 16)
 	t := 0.0
 	if s.Success {
-		e.success++
 		e.failures = 0
 	} else {
 		e.failures++
 		t = 1
 	}
 	e.timeout = fEWMA(e.timeout, t, 2)
-	if !s.Now.IsZero() {
-		e.last = s.Now
-	}
-	return Facts{
+	return Notes{
 		RTT: e.rttLong, RTTShort: e.rttShort, RTTVar: e.rttVar, RTTMin: e.rttMin,
 		Queue: e.queue, Goodput: e.goodput, Stall: e.stall, Small: e.small,
-		Timeout: e.timeout, Failures: e.failures, Successes: e.success,
-		LastNeeded: e.samples < 3, At: e.last,
+		Timeout: e.timeout, Failures: e.failures,
 	}
-}
-
-func (e *Estimator) Reset() {
-	e.mu.Lock()
-	*e = Estimator{}
-	e.mu.Unlock()
 }
 
 func fEWMA(old, cur float64, shift int) float64 {
@@ -111,22 +96,4 @@ func durEWMA(old, cur time.Duration, shift int) time.Duration {
 		return cur
 	}
 	return old + (cur-old)/time.Duration(shift)
-}
-
-func min[T ~int | ~int64 | ~uint | ~uint64 | ~float64](a T, rest ...T) T {
-	for _, b := range rest {
-		if b < a {
-			a = b
-		}
-	}
-	return a
-}
-
-func max[T ~int | ~int64 | ~uint | ~uint64 | ~float64](a T, rest ...T) T {
-	for _, b := range rest {
-		if b > a {
-			a = b
-		}
-	}
-	return a
 }

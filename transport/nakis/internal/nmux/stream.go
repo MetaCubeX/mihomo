@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-type Stream struct {
-	sess *Session
+type Wisp struct {
+	sess *Den
 	id   uint32
 	kind byte
 	addr []byte
@@ -40,25 +40,37 @@ type Stream struct {
 	wlock      sync.Mutex
 	queued     bool
 	queueSmall bool
-	next       *Stream
+	next       *Wisp
 }
 
 var errWriteClosed = errors.New("mux: write after CloseWrite")
 
-func newStream(s *Session, id uint32, kind byte, addr []byte) *Stream {
+func newWisp(s *Den, id uint32, kind byte, addr []byte) *Wisp {
 	w := s.initialWindow
 	if h := int(s.windowHint.Load()); h > w && h <= s.maxWindow {
 		w = h
 	}
-	return &Stream{
+	w = max(safeInitialCredit, min(w, s.maxWindow))
+	st := &Wisp{
 		sess: s, id: id, kind: kind, addr: addr,
-		window: w, credit: w, epoch: time.Now(),
+		window: w, credit: safeInitialCredit, epoch: time.Now(),
 		readable: make(chan struct{}, 1), writable: make(chan struct{}, 1),
 	}
+	return st
 }
 
-func (st *Stream) Kind() byte   { return st.kind }
-func (st *Stream) Addr() []byte { return st.addr }
+func (st *Wisp) announceWindow() error {
+	st.mu.Lock()
+	inc := st.window - safeInitialCredit
+	st.mu.Unlock()
+	if inc <= 0 {
+		return nil
+	}
+	return st.sess.control(frameWindow, st.id, binary.BigEndian.AppendUint32(nil, uint32(inc)), nil)
+}
+
+func (st *Wisp) Kind() byte   { return st.kind }
+func (st *Wisp) Addr() []byte { return st.addr }
 
 func notify(c chan struct{}) {
 	select {
@@ -67,7 +79,7 @@ func notify(c chan struct{}) {
 	}
 }
 
-func (st *Stream) wait(c chan struct{}, d *deadline) error {
+func (st *Wisp) wait(c chan struct{}, d *deadline) error {
 	select {
 	case <-c:
 		return nil
@@ -78,7 +90,10 @@ func (st *Stream) wait(c chan struct{}, d *deadline) error {
 	}
 }
 
-func (st *Stream) Read(p []byte) (int, error) {
+func (st *Wisp) Read(p []byte) (int, error) {
+	if st.kind != KindFlow {
+		return 0, errKind
+	}
 	for {
 		st.mu.Lock()
 		if st.off < len(st.buf) {
@@ -90,14 +105,25 @@ func (st *Stream) Read(p []byte) (int, error) {
 				st.buf = nil
 			}
 			inc := st.consumed(n)
+			finished := st.finishLocked()
 			st.mu.Unlock()
-			if inc > 0 {
+			if finished {
+				st.sess.remove(st.id)
+			}
+			if inc > 0 && !finished {
 				st.sess.control(frameWindow, st.id, binary.BigEndian.AppendUint32(nil, uint32(inc)), nil)
 			}
 			return n, nil
 		}
 		err := st.rerr
+		finished := false
+		if err != nil {
+			finished = st.finishLocked()
+		}
 		st.mu.Unlock()
+		if finished {
+			st.sess.remove(st.id)
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -107,8 +133,9 @@ func (st *Stream) Read(p []byte) (int, error) {
 	}
 }
 
-func (st *Stream) consumed(n int) int {
-	if st.unacked += n; st.unacked < st.window/4 {
+func (st *Wisp) consumed(n int) int {
+	threshold := max(1, min(st.window/4, safeInitialCredit))
+	if st.unacked += n; st.unacked < threshold {
 		return 0
 	}
 	inc := st.unacked
@@ -116,29 +143,31 @@ func (st *Stream) consumed(n int) int {
 	now := time.Now()
 	rtt := st.sess.rtt.Load()
 	if st.window < st.sess.maxWindow && float64(now.Sub(st.epoch))*float64(st.window) < float64(inc)*2*float64(rtt) {
-		newWin := st.window * 2
-		if newWin > st.sess.maxWindow {
-			newWin = st.sess.maxWindow
-		}
-		if newWin > st.window {
-			inc += newWin - st.window
-			st.window = newWin
-		}
+		newWin := min(st.window*2, st.sess.maxWindow)
+		inc += newWin - st.window
+		st.window = newWin
 	}
 	st.epoch = now
 	return inc
 }
 
-func (st *Stream) Write(p []byte) (int, error) {
+func (st *Wisp) Write(p []byte) (int, error) {
+	if st.kind != KindFlow {
+		return 0, errKind
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
 	st.wlock.Lock()
 	defer st.wlock.Unlock()
+	if err := st.sess.Err(); err != nil {
+		return 0, err
+	}
 	st.mu.Lock()
 	if st.werr != nil {
+		err := st.werr
 		st.mu.Unlock()
-		return 0, st.werr
+		return 0, err
 	}
 	st.out, st.taken = p, 0
 	ready := st.credit > 0
@@ -147,29 +176,48 @@ func (st *Stream) Write(p []byte) (int, error) {
 		st.sess.schedule(st)
 	}
 	for {
-		err := st.wait(st.writable, &st.wdl)
+		cause := st.wait(st.writable, &st.wdl)
 		st.mu.Lock()
-		if err == nil {
-			err = st.werr
-		}
-		if len(st.out) == 0 || err != nil {
+		if werr := st.werr; werr != nil {
 			n := st.taken
-			if st.halfTimer != nil {
-				st.halfTimer.Stop()
-				st.halfTimer = nil
+			st.finishWriteLocked()
+			st.mu.Unlock()
+			return n, werr
+		}
+		if cause != nil {
+			n := st.taken
+			st.finishWriteLocked()
+			st.mu.Unlock()
+			if serr := st.sess.Err(); serr != nil {
+				return n, serr
 			}
-			st.out = nil
+			if n == len(p) && errors.Is(cause, os.ErrDeadlineExceeded) {
+				return n, nil
+			}
+			return n, cause
+		}
+		if len(st.out) == 0 {
+			n := st.taken
+			st.finishWriteLocked()
 			st.mu.Unlock()
 			if n == len(p) {
-				err = nil
+				return n, nil
 			}
-			return n, err
+			return n, io.ErrShortWrite
 		}
 		st.mu.Unlock()
 	}
 }
 
-func (st *Stream) take(b []byte, frame int) ([]byte, bool) {
+func (st *Wisp) finishWriteLocked() {
+	if st.halfTimer != nil {
+		st.halfTimer.Stop()
+		st.halfTimer = nil
+	}
+	st.out = nil
+}
+
+func (st *Wisp) take(b []byte, frame int) ([]byte, bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if frame <= 0 || frame > maxPayload {
@@ -188,29 +236,94 @@ func (st *Stream) take(b []byte, frame int) ([]byte, bool) {
 	return b, st.credit > 0
 }
 
-func (st *Stream) CloseWrite() error {
+func (st *Wisp) CloseWrite() error {
+	if st.kind != KindFlow {
+		return errKind
+	}
 	st.wlock.Lock()
 	defer st.wlock.Unlock()
 	st.mu.Lock()
 	if st.werr != nil {
+		werr, closed := st.werr, st.closed
+		already := !closed && st.finSent && errors.Is(werr, errWriteClosed)
 		st.mu.Unlock()
-		return nil
+		if already {
+			if err := st.sess.Err(); err != nil {
+				return err
+			}
+			return nil
+		}
+		if closed {
+			if errors.Is(werr, ErrReset) {
+				return ErrReset
+			}
+			return net.ErrClosed
+		}
+		return werr
 	}
 	st.werr, st.finSent = errWriteClosed, true
-	done := st.finRecv
-	if !done {
-		st.halfTimer = time.AfterFunc(st.sess.halfClose, func() { _ = st.Close() })
+	finished := false
+	if st.finRecv {
+		finished = st.finishLocked()
+	} else {
+		st.halfTimer = time.AfterFunc(st.sess.halfClose, func() {
+			st.mu.Lock()
+			expired := !st.closed && !st.finRecv
+			st.mu.Unlock()
+			if expired {
+				_ = st.Abort()
+			}
+		})
 	}
 	st.mu.Unlock()
 	notify(st.writable)
-	st.sess.control(frameFin, st.id, nil, nil)
-	if done {
+	err := st.sess.control(frameFin, st.id, nil, nil)
+	if err == nil {
+		err = st.sess.Err()
+	}
+	if err != nil {
+		st.abortWith(err)
+		return err
+	}
+	if finished {
 		st.sess.remove(st.id)
 	}
 	return nil
 }
 
-func (st *Stream) Close() error {
+func (st *Wisp) abortWith(err error) bool {
+	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
+		return false
+	}
+	st.closed = true
+	st.finishWriteLocked()
+	st.rerr, st.werr = err, err
+	st.end(err)
+	st.releaseLocked(st.charged)
+	st.buf, st.off, st.dgrams = nil, 0, nil
+	st.mu.Unlock()
+	st.sess.remove(st.id)
+	return true
+}
+
+func (st *Wisp) finishLocked() bool {
+	if st.closed || !st.finSent || !st.finRecv || st.off < len(st.buf) || len(st.dgrams) > 0 || len(st.out) > 0 {
+		return false
+	}
+	st.closed = true
+	if st.halfTimer != nil {
+		st.halfTimer.Stop()
+		st.halfTimer = nil
+	}
+	st.releaseLocked(st.charged)
+	st.buf = nil
+	st.off = 0
+	return true
+}
+
+func (st *Wisp) Close() error {
 	st.mu.Lock()
 	if st.closed {
 		st.mu.Unlock()
@@ -223,7 +336,7 @@ func (st *Stream) Close() error {
 	st.buf, st.dgrams = nil, nil
 	st.mu.Unlock()
 	switch {
-	case !graceful:
+	case !graceful && !finSent:
 		st.sess.control(frameReset, st.id, nil, nil)
 	case !finSent:
 		st.sess.control(frameFin, st.id, nil, nil)
@@ -232,7 +345,7 @@ func (st *Stream) Close() error {
 	return nil
 }
 
-func (st *Stream) end(err error) {
+func (st *Wisp) end(err error) {
 	if st.rerr == nil {
 		st.rerr = err
 	}
@@ -248,7 +361,7 @@ func (st *Stream) end(err error) {
 	notify(st.writable)
 }
 
-func (st *Stream) chargeLocked(n int) bool {
+func (st *Wisp) chargeLocked(n int) bool {
 	if n <= 0 {
 		return true
 	}
@@ -259,7 +372,7 @@ func (st *Stream) chargeLocked(n int) bool {
 	return true
 }
 
-func (st *Stream) releaseLocked(n int) {
+func (st *Wisp) releaseLocked(n int) {
 	if n <= 0 {
 		return
 	}
@@ -275,7 +388,7 @@ func (st *Stream) releaseLocked(n int) {
 	st.charged -= n
 }
 
-func (st *Stream) receive(p []byte) error {
+func (st *Wisp) receive(p []byte) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.closed {
@@ -296,7 +409,7 @@ func (st *Stream) receive(p []byte) error {
 	return nil
 }
 
-func (st *Stream) receiveFin() {
+func (st *Wisp) receiveFin() {
 	st.mu.Lock()
 	st.finRecv = true
 	if st.halfTimer != nil {
@@ -306,24 +419,20 @@ func (st *Stream) receiveFin() {
 	if st.rerr == nil {
 		st.rerr = io.EOF
 	}
-	done := st.finSent
+	finished := st.finishLocked()
 	st.mu.Unlock()
 	notify(st.readable)
-	if done {
+	if finished {
 		st.sess.remove(st.id)
 	}
 }
 
-func (st *Stream) addCredit(n int) bool {
+func (st *Wisp) addCredit(n int) bool {
 	if n <= 0 {
 		return true
 	}
 	st.mu.Lock()
-	limit := st.sess.maxWindow
-	if limit <= 0 {
-		limit = st.window
-	}
-	if st.credit > limit-n {
+	if st.credit > maxStreamWindow-n {
 		st.mu.Unlock()
 		return false
 	}
@@ -336,25 +445,15 @@ func (st *Stream) addCredit(n int) bool {
 	return true
 }
 
-func (st *Stream) abort() {
-	st.mu.Lock()
-	if st.halfTimer != nil {
-		st.halfTimer.Stop()
-		st.halfTimer = nil
+func (st *Wisp) abort() { st.abortWith(ErrReset) }
+
+func (st *Wisp) refuse() {
+	if st.abortWith(ErrReset) {
+		st.sess.control(frameReset, st.id, nil, nil)
 	}
-	st.end(ErrReset)
-	st.releaseLocked(st.charged)
-	st.buf, st.off, st.dgrams = nil, 0, nil
-	st.mu.Unlock()
-	st.sess.remove(st.id)
 }
 
-func (st *Stream) refuse() {
-	st.abort()
-	st.sess.control(frameReset, st.id, nil, nil)
-}
-
-func (st *Stream) receiveDgram(p []byte) {
+func (st *Wisp) receiveDgram(p []byte) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.closed || len(st.dgrams) >= dgramBacklog {
@@ -367,7 +466,10 @@ func (st *Stream) receiveDgram(p []byte) {
 	notify(st.readable)
 }
 
-func (st *Stream) ReadDatagram() ([]byte, error) {
+func (st *Wisp) ReadPuff() ([]byte, error) {
+	if st.kind != KindPuff {
+		return nil, errKind
+	}
 	for {
 		st.mu.Lock()
 		if len(st.dgrams) > 0 {
@@ -375,11 +477,22 @@ func (st *Stream) ReadDatagram() ([]byte, error) {
 			st.dgrams[0] = nil
 			st.dgrams = st.dgrams[1:]
 			st.releaseLocked(len(d))
+			finished := st.finishLocked()
 			st.mu.Unlock()
+			if finished {
+				st.sess.remove(st.id)
+			}
 			return d, nil
 		}
 		err := st.rerr
+		finished := false
+		if err != nil {
+			finished = st.finishLocked()
+		}
 		st.mu.Unlock()
+		if finished {
+			st.sess.remove(st.id)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -389,7 +502,13 @@ func (st *Stream) ReadDatagram() ([]byte, error) {
 	}
 }
 
-func (st *Stream) WriteDatagram(p []byte) error {
+func (st *Wisp) WritePuff(p []byte) error {
+	if st.kind != KindPuff {
+		return errKind
+	}
+	if len(p) == 0 {
+		return errors.New("mux: empty datagram")
+	}
 	if len(p) > maxPayload {
 		return errors.New("mux: datagram too large")
 	}
@@ -399,37 +518,23 @@ func (st *Stream) WriteDatagram(p []byte) error {
 	if err != nil {
 		return err
 	}
-	st.sess.datagram(st.id, p)
-	return nil
+	return st.sess.puffIt(st.id, p)
 }
 
-func (st *Stream) LocalAddr() net.Addr  { return st.sess.addr(false) }
-func (st *Stream) RemoteAddr() net.Addr { return st.sess.addr(true) }
+func (st *Wisp) LocalAddr() net.Addr  { return st.sess.addr(false) }
+func (st *Wisp) RemoteAddr() net.Addr { return st.sess.addr(true) }
 
-func (st *Stream) SetDeadline(t time.Time) error {
+func (st *Wisp) SetDeadline(t time.Time) error {
 	st.rdl.set(t)
 	st.wdl.set(t)
 	return nil
 }
-func (st *Stream) SetReadDeadline(t time.Time) error  { st.rdl.set(t); return nil }
-func (st *Stream) SetWriteDeadline(t time.Time) error { st.wdl.set(t); return nil }
+func (st *Wisp) SetReadDeadline(t time.Time) error  { st.rdl.set(t); return nil }
+func (st *Wisp) SetWriteDeadline(t time.Time) error { st.wdl.set(t); return nil }
 
-func (st *Stream) Abort() error {
-	st.mu.Lock()
-	if st.closed {
-		st.mu.Unlock()
-		return nil
+func (st *Wisp) Abort() error {
+	if st.abortWith(ErrReset) {
+		st.sess.control(frameReset, st.id, nil, nil)
 	}
-	st.closed = true
-	if st.halfTimer != nil {
-		st.halfTimer.Stop()
-		st.halfTimer = nil
-	}
-	st.end(ErrReset)
-	st.releaseLocked(st.charged)
-	st.buf, st.dgrams = nil, nil
-	st.mu.Unlock()
-	st.sess.control(frameReset, st.id, nil, nil)
-	st.sess.remove(st.id)
 	return nil
 }
