@@ -490,7 +490,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 						"mode": mode,
 						"host": host,
 						"path": pluginInfo.Get("path"),
-						"tls":  strings.Contains(plugin, "tls"),
+						"tls":  pluginInfo.Has("tls"),
 					}
 				}
 			}
