@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/ipv6"
 	"github.com/metacubex/mihomo/component/trie"
 
 	"github.com/metacubex/randv2"
@@ -43,6 +44,12 @@ var (
 	ErrIPVersion    = errors.New("ip version error")
 	ErrIPv6Disabled = errors.New("ipv6 disabled")
 )
+
+// ipv6Disabled combines the legacy DisableIPv6 override with the runtime ipv6
+// switch. For ipv6: auto the switch follows current network connectivity.
+func ipv6Disabled() bool {
+	return DisableIPv6 || !ipv6.Enabled()
+}
 
 type Resolver interface {
 	LookupIP(ctx context.Context, host string) (ips []netip.Addr, err error)
@@ -104,7 +111,7 @@ func ResolveIPv4(ctx context.Context, host string) (netip.Addr, error) {
 
 // LookupIPv6WithResolver same as LookupIPv6, but with a resolver
 func LookupIPv6WithResolver(ctx context.Context, host string, r Resolver) ([]netip.Addr, error) {
-	if DisableIPv6 {
+	if ipv6Disabled() {
 		return nil, ErrIPv6Disabled
 	}
 
@@ -158,11 +165,11 @@ func LookupIPWithResolver(ctx context.Context, host string, r Resolver) ([]netip
 	}
 
 	if r != nil && r.Invalid() {
-		if DisableIPv6 {
+		if ipv6Disabled() {
 			return r.LookupIPv4(ctx, host)
 		}
 		return r.LookupIP(ctx, host)
-	} else if DisableIPv6 {
+	} else if ipv6Disabled() {
 		return LookupIPv4WithResolver(ctx, host, r)
 	}
 

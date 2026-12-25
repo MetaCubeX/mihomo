@@ -146,7 +146,7 @@ func withMapping(mapping *lru.LruCache[netip.Addr, string]) middleware {
 	}
 }
 
-func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakeip.Pool, fakeIPTTL int) middleware {
+func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakeip.Pool, fakeIPTTL int, ipv6Enabled func() bool) middleware {
 	return func(next handler) handler {
 		return func(ctx *icontext.DNSContext, r *D.Msg) (*D.Msg, error) {
 			q := r.Question[0]
@@ -168,7 +168,7 @@ func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakei
 					A:   ip.AsSlice(),
 				}
 			case D.TypeAAAA:
-				if fakePool6 == nil {
+				if fakePool6 == nil || !ipv6Enabled() {
 					return handleMsgWithEmptyAnswer(r), nil
 				}
 				ip := fakePool6.Lookup(host)
@@ -196,14 +196,14 @@ func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakei
 	}
 }
 
-func withResolver(resolver resolver.Resolver, ipv6 bool) handler {
+func withResolver(resolver resolver.Resolver, ipv6Enabled func() bool) handler {
 	return func(ctx *icontext.DNSContext, r *D.Msg) (*D.Msg, error) {
 		ctx.SetType(icontext.DNSTypeRaw)
 
 		q := r.Question[0]
 
 		// return a empty AAAA msg when ipv6 disabled
-		if !ipv6 && q.Qtype == D.TypeAAAA {
+		if q.Qtype == D.TypeAAAA && !ipv6Enabled() {
 			return handleMsgWithEmptyAnswer(r), nil
 		}
 
@@ -239,7 +239,7 @@ func newHandler(resolver resolver.Resolver, mapper *ResolverEnhancer) handler {
 
 	disableMapping := false
 	if mapper.mode == C.DNSFakeIP {
-		middlewares = append(middlewares, withFakeIP(mapper.fakeIPSkipper, mapper.fakeIPPool, mapper.fakeIPPool6, mapper.fakeIPTTL))
+		middlewares = append(middlewares, withFakeIP(mapper.fakeIPSkipper, mapper.fakeIPPool, mapper.fakeIPPool6, mapper.fakeIPTTL, mapper.ipv6Enabled))
 		disableMapping = mapper.fakeIPDisableMapping
 	}
 
@@ -247,5 +247,5 @@ func newHandler(resolver resolver.Resolver, mapper *ResolverEnhancer) handler {
 		middlewares = append(middlewares, withMapping(mapper.mapping))
 	}
 
-	return compose(middlewares, withResolver(resolver, mapper.ipv6))
+	return compose(middlewares, withResolver(resolver, mapper.ipv6Enabled))
 }
