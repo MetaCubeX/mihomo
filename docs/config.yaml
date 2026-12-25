@@ -43,7 +43,7 @@ geo-update-interval: 24 # 更新间隔，单位：小时
 
 log-level: debug # 日志等级 silent/error/warning/info/debug
 
-ipv6: true # IPv6 总开关，可选 true / false / auto；auto 根据当前网络的 IPv6 连通性自动决定（dns.ipv6 默认 auto）
+ipv6: true # IPv6 总开关，可选 true / false / auto；auto 根据当前网络是否有可出网的 IPv6 路由自动决定
 
 tls:
   certificate: string # 证书 PEM 格式，或者 证书的路径
@@ -257,7 +257,7 @@ dns:
   enable: false # 关闭将使用系统 DNS
   prefer-h3: false # 是否开启 DoH 支持 HTTP/3，将并发尝试
   listen: 0.0.0.0:53 # 开启 DNS 服务器监听
-  # ipv6: auto # 可选 true / false / auto；默认 auto（跟随当前网络的 IPv6 连通性），false 将返回 AAAA 的空结果
+  # ipv6: false # 可选 true / false / auto；默认 false，auto 跟随当前网络是否有可出网的 IPv6 路由
   # ipv6-timeout: 300 # 单位：ms，内部双栈并发时，向上游查询 AAAA 时，等待 AAAA 的时间，默认 100ms
   # 用于解析 nameserver，fallback 以及其他 DNS 服务器配置的，DNS 服务域名
   # 只能使用纯 IP 地址，可使用加密 DNS

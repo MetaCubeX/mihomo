@@ -13,10 +13,10 @@ func TestRawIPv6Mode(t *testing.T) {
 		wantTop ipv6.Mode
 		wantDNS ipv6.Mode
 	}{
-		{"default", "mixed-port: 7890\n", ipv6.On, ipv6.Auto},
-		{"top true", "ipv6: true\n", ipv6.On, ipv6.Auto},
-		{"top false", "ipv6: false\n", ipv6.Off, ipv6.Auto},
-		{"top auto", "ipv6: auto\n", ipv6.Auto, ipv6.Auto},
+		{"default", "mixed-port: 7890\n", ipv6.On, ipv6.Off},
+		{"top true", "ipv6: true\n", ipv6.On, ipv6.Off},
+		{"top false", "ipv6: false\n", ipv6.Off, ipv6.Off},
+		{"top auto", "ipv6: auto\n", ipv6.Auto, ipv6.Off},
 		{"dns auto", "dns:\n  ipv6: auto\n", ipv6.On, ipv6.Auto},
 		{"dns false", "dns:\n  ipv6: false\n", ipv6.On, ipv6.Off},
 		{"dns false with top auto", "ipv6: auto\ndns:\n  ipv6: false\n", ipv6.Auto, ipv6.Off},

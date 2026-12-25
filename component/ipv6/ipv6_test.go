@@ -189,6 +189,34 @@ func TestUsableIPv6(t *testing.T) {
 	}
 }
 
+func TestAnyRoutableIPv6(t *testing.T) {
+	addr := func(text string) netip.Addr { return netip.MustParseAddr(text) }
+	global := addr("2606:4700:4700::1111")
+	other := addr("2001:db8::1")
+	probed := []netip.Addr{}
+	route := func(candidate netip.Addr) bool {
+		probed = append(probed, candidate)
+		return candidate == global
+	}
+	if !anyRoutableIPv6([]netip.Addr{addr("::1"), addr("fd00::1"), global}, route) {
+		t.Fatal("a usable IPv6 address with an outbound route should count")
+	}
+	if len(probed) != 1 || probed[0] != global {
+		t.Fatalf("route lookup probed %v, want only %v", probed, global)
+	}
+	probed = nil
+	if anyRoutableIPv6([]netip.Addr{other}, func(netip.Addr) bool { return false }) {
+		t.Fatal("an address without an IPv6 route must not count")
+	}
+	called := false
+	if anyRoutableIPv6([]netip.Addr{addr("fe80::1"), addr("fd00::1")}, func(netip.Addr) bool { called = true; return true }) {
+		t.Fatal("local-only IPv6 addresses must not count")
+	}
+	if called {
+		t.Fatal("route lookup should not run for local-only IPv6 addresses")
+	}
+}
+
 func TestAvailableEnvOverride(t *testing.T) {
 	oldSystem := system
 	defer func() { system = oldSystem }()

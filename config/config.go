@@ -508,7 +508,7 @@ func DefaultRawConfig() *RawConfig {
 		ETagSupport:       true,
 		DNS: RawDNS{
 			Enable:         false,
-			IPv6:           ipv6.Auto,
+			IPv6:           ipv6.Off,
 			UseHosts:       true,
 			UseSystemHosts: true,
 			IPv6Timeout:    100,

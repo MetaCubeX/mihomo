@@ -37,11 +37,11 @@ var system = &detector{
 	ttl:   time.Second,
 }
 
-// Available reports whether this machine currently has IPv6 connectivity.
-// A global unicast IPv6 address outside the unique-local range on an up,
-// non-loopback interface counts as connectivity. Link-local and unique-local
-// addresses (fc00::/7) do not count, which also keeps mihomo's own ULA tunnel
-// address from holding auto on by itself.
+// Available reports whether this machine currently has usable IPv6 connectivity.
+// It requires a global unicast IPv6 address outside the unique-local range on an up,
+// non-loopback interface and an IPv6 route to a global destination for that address.
+// Link-local and unique-local addresses (fc00::/7) do not count, which also keeps
+// mihomo's own ULA tunnel address from holding auto on by itself.
 func Available() bool {
 	if skip, _ := strconv.ParseBool(os.Getenv("SKIP_SYSTEM_IPV6_CHECK")); skip {
 		return true
@@ -56,22 +56,50 @@ func probeSystemIPv6() bool {
 		// keep the historical behaviour and assume IPv6 is usable.
 		return true
 	}
+	var addrs []netip.Addr
 	for _, iface := range interfaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		addrs, err := iface.Addrs()
+		ifaceAddrs, err := iface.Addrs()
 		if err != nil {
 			continue
 		}
-		for _, addr := range addrs {
+		for _, addr := range ifaceAddrs {
 			prefix, err := netip.ParsePrefix(addr.String())
 			if err != nil {
 				continue
 			}
-			if usableIPv6(prefix.Addr()) {
-				return true
-			}
+			addrs = append(addrs, prefix.Addr())
+		}
+	}
+	return anyRoutableIPv6(addrs, hasOutboundIPv6Route)
+}
+
+// probeDestination is a global IPv6 address used only for a kernel route lookup.
+var probeDestination = netip.MustParseAddrPort("[2606:4700:4700::1111]:53")
+
+// hasOutboundIPv6Route reports whether the kernel can route from local to a global IPv6
+// destination. UDP connect only performs route lookup and source selection; no packet is sent.
+func hasOutboundIPv6Route(local netip.Addr) bool {
+	dialer := net.Dialer{
+		LocalAddr: &net.UDPAddr{IP: net.IP(local.AsSlice())},
+		Timeout:   200 * time.Millisecond,
+	}
+	conn, err := dialer.Dial("udp6", probeDestination.String())
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+// anyRoutableIPv6 reports whether some usable IPv6 address has an outbound route.
+// Link-local and unique-local addresses alone are never probed.
+func anyRoutableIPv6(addrs []netip.Addr, route func(netip.Addr) bool) bool {
+	for _, addr := range addrs {
+		if usableIPv6(addr) && route(addr) {
+			return true
 		}
 	}
 	return false

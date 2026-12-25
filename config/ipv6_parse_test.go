@@ -32,9 +32,7 @@ dns:
 		t.Fatal("fake ipv6 pool should be created while IPv6 is available")
 	}
 }
-
-func TestDNSIPv6DefaultsToAuto(t *testing.T) {
-	t.Setenv("SKIP_SYSTEM_IPV6_CHECK", "1")
+func TestDNSIPv6DefaultsToOff(t *testing.T) {
 	cfg, err := executor.ParseWithBytes([]byte(`ipv6: auto
 dns:
   enable: true
@@ -44,10 +42,23 @@ dns:
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if cfg.DNS.IPv6 != ipv6.Auto {
-		t.Fatalf("dns ipv6 = %v, want default auto", cfg.DNS.IPv6)
+	if cfg.DNS.IPv6 != ipv6.Off {
+		t.Fatalf("dns ipv6 = %v, want default false", cfg.DNS.IPv6)
 	}
-	if cfg.DNS.IPv6.Enabled() != true {
-		t.Fatal("default dns.ipv6: auto should follow an available IPv6 network")
+}
+
+func TestDNSIPv6AutoExplicit(t *testing.T) {
+	cfg, err := executor.ParseWithBytes([]byte(`ipv6: on
+dns:
+  enable: true
+  ipv6: auto
+  nameserver:
+    - 223.5.5.5
+`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if cfg.DNS.IPv6 != ipv6.Auto {
+		t.Fatalf("dns ipv6 = %v, want auto", cfg.DNS.IPv6)
 	}
 }
