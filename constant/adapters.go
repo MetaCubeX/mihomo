@@ -122,6 +122,7 @@ type ProxyInfo struct {
 	RoutingMark  int
 	ProviderName string
 	DialerProxy  string
+	ProbeNetwork string
 }
 
 type ProxyAdapter interface {
