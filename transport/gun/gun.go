@@ -336,7 +336,7 @@ func (t *Transport) Dial() (net.Conn, error) {
 	}
 	path := ServiceNameToPath(serviceName)
 
-	reader, writer := io.Pipe()
+	reader, writer := httputils.NewUploadPipe()
 
 	header := defaultHeader.Clone()
 	if t.cfg.UserAgent != "" {
