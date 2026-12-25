@@ -37,6 +37,7 @@ import (
 )
 
 type Vless struct {
+	fragment *helloFragment
 	*Base
 	client *vless.Client
 	option *VlessOption
@@ -56,6 +57,7 @@ type Vless struct {
 }
 
 type VlessOption struct {
+	Fragment VlessFragmentOptions `proxy:"fragment,omitempty"`
 	BasicOption
 	Name              string            `proxy:"name"`
 	Server            string            `proxy:"server"`
@@ -259,7 +261,9 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 		break // already handle in dialContext
 	default:
 		// default tcp network
-		// handle TLS
+		if v.fragment != nil {
+			c = &helloFragmentConn{Conn: c, ctx: ctx, fragment: *v.fragment}
+		}
 		c, err = v.streamTLSConn(ctx, c, false)
 	}
 
@@ -462,6 +466,10 @@ func parseVlessAddr(metadata *C.Metadata, xudp bool) *vless.DstAddr {
 }
 
 func NewVless(option VlessOption) (*Vless, error) {
+	fragment, err := option.Fragment.parse(option.TLS, option.Network)
+	if err != nil {
+		return nil, err
+	}
 	var addons *vless.Addons
 	if len(option.Flow) >= 16 {
 		option.Flow = option.Flow[:16]
@@ -492,6 +500,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 	}
 
 	v := &Vless{
+		fragment: fragment,
 		Base: NewBase(BaseOption{
 			Name:         option.Name,
 			Addr:         net.JoinHostPort(option.Server, strconv.Itoa(option.Port)),
