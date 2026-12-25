@@ -113,7 +113,9 @@ func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn
 
 	if clientFingerprint, ok := tlsC.GetFingerprint(cfg.ClientFingerprint); ok {
 		if cfg.Reality != nil {
-			return tlsC.GetRealityConn(ctx, conn, clientFingerprint, tlsConfig.ServerName, cfg.Reality)
+			reality := *cfg.Reality
+			reality.NextProtos = cfg.NextProtos
+			return tlsC.GetRealityConn(ctx, conn, clientFingerprint, tlsConfig.ServerName, &reality)
 		}
 		tlsConfig := tlsC.UConfig(tlsConfig)
 		err = cfg.ECH.ClientHandleUTLS(ctx, tlsConfig)

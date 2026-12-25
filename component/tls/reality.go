@@ -33,6 +33,30 @@ type RealityConfig struct {
 	ShortID   [RealityMaxShortIDLen]byte
 
 	SupportX25519MLKEM768 bool
+	NextProtos            []string // nil preserves the fingerprint, empty disables ALPN
+}
+
+func buildRealityHello(c *utls.UConn, config *utls.Config, protocols []string) error {
+	if err := c.BuildHandshakeState(); err != nil || protocols == nil {
+		return err
+	}
+	for i, ext := range c.Extensions {
+		if alpn, ok := ext.(*utls.ALPNExtension); ok {
+			if len(protocols) == 0 {
+				c.Extensions = append(c.Extensions[:i], c.Extensions[i+1:]...)
+				config.NextProtos = nil
+				c.HandshakeState.Hello.AlpnProtocols = nil
+			} else {
+				alpn.AlpnProtocols = protocols
+			}
+			return c.BuildHandshakeState()
+		}
+	}
+	if len(protocols) == 0 {
+		return nil
+	}
+	c.Extensions = append(c.Extensions, &utls.ALPNExtension{AlpnProtocols: protocols})
+	return c.BuildHandshakeState()
 }
 
 func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHelloID, serverName string, realityConfig *RealityConfig) (net.Conn, error) {
@@ -50,7 +74,7 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
 
 		uConn := utls.UClient(conn, uConfig, fingerprint)
 		verifier.UConn = uConn
-		err := uConn.BuildHandshakeState()
+		err := buildRealityHello(uConn, uConfig, realityConfig.NextProtos)
 		if err != nil {
 			return nil, err
 		}
