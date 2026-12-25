@@ -46,6 +46,7 @@ type Masque struct {
 	runLock   *semaphore.Weighted
 	running   atomic.Bool
 	runDevice atomic.Bool
+	tunCh     chan []byte
 
 	option MasqueOption
 }
@@ -337,6 +338,27 @@ func (w *Masque) startLocked(ctx context.Context) error {
 			return err
 		}
 		w.runDevice.Store(true)
+		w.tunCh = make(chan []byte)
+		go func() {
+			bufs := [][]byte{nil}
+			sizes := []int{0}
+			for w.runCtx.Err() == nil {
+				buf := pool.Get(pool.UDPBufferSize)
+				bufs[0] = buf
+				_, err := w.tunDevice.Read(bufs, sizes, 0)
+				if err != nil {
+					pool.Put(buf)
+					log.Errorln("[Masque](%s) error reading from TUN device: %v", w.name, err)
+					return
+				}
+				select {
+				case w.tunCh <- buf[:sizes[0]]:
+				case <-w.runCtx.Done():
+					pool.Put(buf)
+					return
+				}
+			}
+		}()
 	}
 
 	var pc net.PacketConn
@@ -376,17 +398,15 @@ func (w *Masque) startLocked(ctx context.Context) error {
 
 	go func() {
 		defer runCancel()
-		buf := pool.Get(pool.UDPBufferSize)
-		defer pool.Put(buf)
-		bufs := [][]byte{buf}
-		sizes := []int{0}
 		for runCtx.Err() == nil {
-			_, err := w.tunDevice.Read(bufs, sizes, 0)
-			if err != nil {
-				log.Errorln("[Masque](%s) error reading from TUN device: %v", w.name, err)
+			var buf []byte
+			select {
+			case buf = <-w.tunCh:
+			case <-runCtx.Done():
 				return
 			}
-			icmp, err := ipConn.WritePacket(buf[:sizes[0]])
+			icmp, err := ipConn.WritePacket(buf)
+			pool.Put(buf)
 			if err != nil {
 				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
 					log.Errorln("[Masque](%s) connection closed while writing to IP connection: %v", w.name, err)
@@ -410,7 +430,7 @@ func (w *Masque) startLocked(ctx context.Context) error {
 			buf, err := ipConn.ReadPacket()
 			if err != nil {
 				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
-					log.Errorln("[Masque](%s) connection closed while writing to IP connection: %v", w.name, err)
+					log.Errorln("[Masque](%s) connection closed while reading from IP connection: %v", w.name, err)
 					return
 				}
 				log.Warnln("[Masque](%s) error reading from IP connection: %v, continuing...", w.name, err)
