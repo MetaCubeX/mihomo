@@ -56,6 +56,7 @@ const (
 	ZeroTier
 	EasyTier
 	GostRelay
+	Tsubasa
 )
 
 const (
@@ -245,6 +246,8 @@ func (at AdapterType) String() string {
 		return "EasyTier"
 	case GostRelay:
 		return "GostRelay"
+	case Tsubasa:
+		return "Tsubasa"
 	case Relay:
 		return "Relay"
 	case Selector:

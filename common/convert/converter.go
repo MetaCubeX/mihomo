@@ -120,6 +120,10 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 
 			proxies = append(proxies, hysteria2)
 
+		case "tsubasa":
+			if node := convertTsubasa(line, names); node != nil {
+				proxies = append(proxies, node)
+			}
 		case "tuic":
 			// A temporary unofficial TUIC share link standard
 			// Modified from https://github.com/daeuniverse/dae/discussions/182

@@ -67,6 +67,19 @@ Build with gvisor tun stack:
 go build -tags with_gvisor
 ```
 
+### Tsubasa outbound
+
+The built-in [Tsubasa v2](https://github.com/AFK-in-RL/tsubasa/blob/v1.310.34/PROTOCOL.md)
+client supports TCP streams and UDP datagrams over UDP. It uses the existing
+Go 1.20 module dependencies. Build with `-tags no_tsubasa` to exclude it,
+or `-tags with_gvisor,no_tsubasa` to keep gVisor enabled.
+
+Use a server running `tsubasa-tun -streams` and see the [node example](docs/config.yaml).
+UDP forwarding requires server datagram support and each datagram must fit
+in one tunnel packet. Proxy providers accept direct UDP `tsubasa://` links
+in plain text or Base64 lists. Links with `via`, `look` or other transports
+are skipped.
+
 ### IPTABLES configuration
 
 Work on Linux OS which supported `iptables`
