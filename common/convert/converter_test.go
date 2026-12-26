@@ -527,3 +527,29 @@ func TestConvertsV2RaySSLegacyBase64(t *testing.T) {
 		})
 	}
 }
+
+func TestConvertsV2RaySSUserinfoBase64(t *testing.T) {
+	for _, tt := range []struct{ cipher, password string }{
+		{"aes-256-gcm", "~~~~"},
+		{"2022-blake3-aes-128-gcm", "AAECAwQFBgcICQoLDA0ODw=="},
+	} {
+		userinfo := tt.cipher + ":" + tt.password
+		for name, enc := range map[string]*base64.Encoding{
+			"padded":       base64.StdEncoding,
+			"unpadded":     base64.RawStdEncoding,
+			"url-padded":   base64.URLEncoding,
+			"url-unpadded": base64.RawURLEncoding,
+		} {
+			t.Run(tt.cipher+"/"+name, func(t *testing.T) {
+				proxies, err := ConvertsV2Ray([]byte("ss://" + enc.EncodeToString([]byte(userinfo)) + "@192.0.2.1:8888#ss-sip002"))
+				require.NoError(t, err)
+				require.Len(t, proxies, 1)
+				assert.Equal(t, tt.cipher, proxies[0]["cipher"])
+				assert.Equal(t, tt.password, proxies[0]["password"])
+
+				_, err = adapter.ParseProxy(proxies[0])
+				assert.NoError(t, err)
+			})
+		}
+	}
+}

@@ -2,7 +2,6 @@ package convert
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -441,18 +440,13 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 			)
 			cipher = cipherRaw
 			if password, found = urlSS.User.Password(); !found {
-				dcBuf, err := base64.RawURLEncoding.DecodeString(cipherRaw)
+				dcBuf, err := TryDecodeBase64(cipherRaw)
 				if err != nil {
-					dcBuf, _ = enc.DecodeString(cipherRaw)
+					continue
 				}
 				cipher, password, found = strings.Cut(string(dcBuf), ":")
 				if !found {
 					continue
-				}
-				err = VerifyMethod(cipher, password)
-				if err != nil {
-					dcBuf, _ = encRaw.DecodeString(cipherRaw)
-					cipher, password, found = strings.Cut(string(dcBuf), ":")
 				}
 			}
 
