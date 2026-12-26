@@ -58,10 +58,14 @@ func (vc *Conn) ReshapeBuffer(buffer *buf.Buffer) []*buf.Buffer {
 		if cutAt < 21 || cutAt > bufferLimit {
 			cutAt = xrayBufSize / 2
 		}
-		buffer2 := options.NewBuffer() // ensure the new buffer can send used in vc.WriteBuffer
-		buf.Must(buf.Error(buffer2.ReadFullFrom(buffer, cutAt)))
-		buffers = append(buffers, buffer2)
+		buffers = append(buffers, takeBufferPrefix(buffer, cutAt, options))
 	}
 	buffers = append(buffers, buffer)
 	return buffers
+}
+
+func takeBufferPrefix(buffer *buf.Buffer, size int, options N.ReadWaitOptions) *buf.Buffer {
+	prefix := options.NewBuffer()
+	buf.Must(buf.Error(prefix.ReadFullFrom(buffer, size)))
+	return prefix
 }
