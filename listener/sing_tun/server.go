@@ -367,6 +367,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		defaultInterfaceMonitor.RegisterCallback(func(defaultInterface *control.Interface, event int) {
 			if defaultInterface != nil {
 				log.Warnln("[TUN] default interface changed by monitor, => %s", defaultInterface.Name)
+				checkPlatformInterfaceOptions(l.tunName, defaultInterface.Name, defaultInterface.Index)
 			} else {
 				log.Errorln("[TUN] default interface lost by monitor")
 			}
@@ -520,6 +521,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		return
 	}
 	l.tunStack = tunStack
+	l.checkInterfaceOptions()
 
 	if l.autoRedirect != nil {
 		if len(l.options.RouteAddressSet) > 0 && len(l.routeAddressSet) == 0 {
@@ -609,6 +611,23 @@ func (l *Listener) OnReload() {
 	}
 	if l.cDialerInterfaceFinder != nil {
 		dialer.DefaultInterfaceFinder.CompareAndSwap(nil, l.cDialerInterfaceFinder)
+	}
+}
+
+func (l *Listener) checkInterfaceOptions() {
+	if l.tunName == "" {
+		return
+	}
+	if l.defaultInterfaceMonitor != nil {
+		if defaultInterface := l.defaultInterfaceMonitor.DefaultInterface(); defaultInterface != nil {
+			checkPlatformInterfaceOptions(l.tunName, defaultInterface.Name, defaultInterface.Index)
+			return
+		}
+	}
+	if interfaceName := dialer.DefaultInterface.Load(); interfaceName != "" {
+		if interfaceObj, err := iface.ResolveInterface(interfaceName); err == nil {
+			checkPlatformInterfaceOptions(l.tunName, interfaceObj.Name, interfaceObj.Index)
+		}
 	}
 }
 
