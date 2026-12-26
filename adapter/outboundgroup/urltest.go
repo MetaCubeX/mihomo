@@ -117,14 +117,17 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 
 		fast := proxies[0]
 		minDelay := fast.LastDelayForTestUrl(u.testUrl)
-		fastNotExist := true
+		// current is the group's node as the providers have it now: an update
+		// replaces a provider's proxies with new objects of the same names, and
+		// only those are health checked from then on.
+		var current C.Proxy
 
-		for _, proxy := range proxies[1:] {
+		for i, proxy := range proxies {
 			if u.fastNode != nil && proxy.Name() == u.fastNode.Name() {
-				fastNotExist = false
+				current = proxy
 			}
 
-			if !proxy.AliveForTestUrl(u.testUrl) {
+			if i == 0 || !proxy.AliveForTestUrl(u.testUrl) {
 				continue
 			}
 
@@ -136,8 +139,10 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 
 		}
 		// tolerance
-		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) || u.fastNode.LastDelayForTestUrl(u.testUrl) > fast.LastDelayForTestUrl(u.testUrl)+u.tolerance {
+		if current == nil || !current.AliveForTestUrl(u.testUrl) || current.LastDelayForTestUrl(u.testUrl) > fast.LastDelayForTestUrl(u.testUrl)+u.tolerance {
 			u.fastNode = fast
+		} else {
+			u.fastNode = current
 		}
 		return u.fastNode, nil
 	})
