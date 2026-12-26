@@ -527,3 +527,21 @@ func TestConvertsV2RaySSLegacyBase64(t *testing.T) {
 		})
 	}
 }
+
+// https://v1.hysteria.network/docs/uri-scheme/
+func TestConvertsV2Ray_hysteriaObfs(t *testing.T) {
+	for _, c := range []struct{ name, query, obfs string }{
+		{"xplus with password", "obfs=xplus&obfsParam=s3cret", "s3cret"},
+		{"xplus without password", "obfs=xplus", ""},
+		{"password in obfs", "obfs=s3cret", "s3cret"},
+		{"no obfs", "obfsParam=s3cret", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			proxies, err := ConvertsV2Ray([]byte("hysteria://example.com:443?auth=a&upmbps=10&downmbps=50&" + c.query + "#hy"))
+
+			require.NoError(t, err)
+			require.Len(t, proxies, 1)
+			assert.Equal(t, c.obfs, proxies[0]["obfs"])
+		})
+	}
+}
