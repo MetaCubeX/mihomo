@@ -118,7 +118,7 @@ func NewTrustTunnel(option TrustTunnelOption) (*TrustTunnel, error) {
 		MinStreams:            option.MinStreams,
 		MaxStreams:            option.MaxStreams,
 	}
-	echConfig, err := option.ECHOpts.Parse()
+	echConfig, err := option.ECHOpts.Parse(addr)
 	if err != nil {
 		return nil, err
 	}

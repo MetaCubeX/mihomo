@@ -19,6 +19,7 @@ import (
 	"github.com/metacubex/mihomo/common/buf"
 	"github.com/metacubex/mihomo/common/httputils"
 	"github.com/metacubex/mihomo/common/pool"
+	"github.com/metacubex/mihomo/component/ech"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/vmess"
@@ -261,9 +262,7 @@ func (t *Transport) Close() error {
 }
 
 func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Transport {
-	dialFunc := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		ctx, cancel := context.WithTimeout(ctx, C.DefaultTLSTimeout)
-		defer cancel()
+	dialTLSFunc := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		pconn, err := dialFn(ctx, network, addr)
 		if err != nil {
 			return nil, err
@@ -287,6 +286,15 @@ func NewTransport(dialFn DialFn, tlsConfig *vmess.TLSConfig, gunCfg *Config) *Tr
 			}
 		}
 		return conn, nil
+	}
+	dialFunc := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, C.DefaultTLSTimeout)
+		defer cancel()
+		// The connection is dialed here, possibly after the outbound's DialContext has returned,
+		// so a rejected ECH config is retried here with the config from retry_configs.
+		return ech.RetryOnRejection(ctx, func() (net.Conn, error) {
+			return dialTLSFunc(ctx, network, addr)
+		})
 	}
 
 	// use h2c mode to disallow the net/http fallback to http1.1

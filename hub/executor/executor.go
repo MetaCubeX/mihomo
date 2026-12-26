@@ -17,6 +17,7 @@ import (
 	"github.com/metacubex/mihomo/component/auth"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/ech"
 	"github.com/metacubex/mihomo/component/geodata"
 	mihomoHttp "github.com/metacubex/mihomo/component/http"
 	"github.com/metacubex/mihomo/component/iface"
@@ -87,6 +88,9 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	log.SetLevel(cfg.General.LogLevel)
 
 	tunnel.OnSuspend()
+
+	// keep the ECH configs servers send in retry_configs across restarts
+	ech.SetRetryConfigsStore(cachefile.Cache())
 
 	ca.ResetCertificate()
 	for _, c := range cfg.TLS.CustomTrustCert {

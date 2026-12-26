@@ -91,6 +91,25 @@ func testInboundVMessTLS(t *testing.T, inboundOptions inbound.VmessOption, outbo
 		}
 		testInboundVMess(t, inboundOptions, outboundOptions)
 	})
+	// the server has changed its ECH key: the first connection must still succeed
+	t.Run("ECH-retry", func(t *testing.T) {
+		inboundOptions := inboundOptions
+		outboundOptions := outboundOptions
+		inboundOptions.EchKey = echKeyPem
+		outboundOptions.ECHOpts = outbound.ECHOptions{
+			Enable: true,
+			Config: newECHStaleConfig(t),
+		}
+		testInboundVMess(t, inboundOptions, outboundOptions)
+	})
+	// neither the configuration nor DNS has an ECH config: it is asked of the server
+	t.Run("ECH-no-DNS", func(t *testing.T) {
+		inboundOptions := inboundOptions
+		outboundOptions := outboundOptions
+		inboundOptions.EchKey = echKeyPem
+		outboundOptions.ECHOpts = echOptionsNoDNS
+		testInboundVMess(t, inboundOptions, outboundOptions)
+	})
 	t.Run("mTLS", func(t *testing.T) {
 		inboundOptions := inboundOptions
 		outboundOptions := outboundOptions

@@ -3,10 +3,16 @@ package inbound_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/netip"
 	"os"
@@ -18,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/adapter/outbound"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/pool"
 	"github.com/metacubex/mihomo/common/utils"
@@ -38,7 +46,7 @@ var httpPath = "/inbound_test"
 var httpData = make([]byte, 2*pool.RelayBufferSize)
 var remoteAddr = netip.MustParseAddr("1.2.3.4")
 var userUUID = utils.NewUUIDV4().String()
-var tlsCertificate, tlsPrivateKey, tlsFingerprint, _ = ca.NewRandomTLSKeyPair(ca.KeyPairTypeP256)
+var tlsCertificate, tlsPrivateKey, tlsFingerprint = newCASignedKeyPair()
 var tlsAuthCertificate, tlsAuthPrivateKey, _, _ = ca.NewRandomTLSKeyPair(ca.KeyPairTypeP256)
 var tlsConfigCert, _ = tls.X509KeyPair([]byte(tlsCertificate), []byte(tlsPrivateKey))
 var tlsConfig = &tls.Config{Certificates: []tls.Certificate{tlsConfigCert}, NextProtos: []string{"h2", "http/1.1"}}
@@ -49,6 +57,20 @@ var realityShortid = "10f897e26c4b9478"
 var realityRealDial = false
 var echPublicSni = "public.sni"
 var echConfigBase64, echKeyPem, _ = ech.GenECHConfig(echPublicSni)
+
+// newECHStaleConfig returns an ECH config the servers have no key for, as after the server
+// changed its ECH key.
+func newECHStaleConfig(t *testing.T) string {
+	config, _, err := ech.GenECHConfig(echPublicSni)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return config
+}
+
+// echOptionsNoDNS is for a node that has no ECH config: the DNS query for it fails.
+var echOptionsNoDNS = outbound.ECHOptions{Enable: true, QueryServerName: "ech.invalid", PublicName: echPublicSni}
+
 var winGo120 = runtime.GOOS == "windows" && strings.HasPrefix(runtime.Version(), "go1.20")
 
 func init() {
@@ -111,17 +133,21 @@ func (tt *TestTunnel) Close() error {
 	return tt.CloseFn()
 }
 
+// The tests dial through adapter.Proxy, as mihomo does, so that its handling of ECH
+// retry_configs (dialing again at once) is covered.
+
 func (tt *TestTunnel) DoTest(t *testing.T, proxy C.ProxyAdapter) {
+	proxy = adapter.NewProxy(proxy)
 	tt.DoSequentialTestFn(t, proxy)
 	tt.DoConcurrentTestFn(t, proxy)
 }
 
 func (tt *TestTunnel) DoSequentialTest(t *testing.T, proxy C.ProxyAdapter) {
-	tt.DoSequentialTestFn(t, proxy)
+	tt.DoSequentialTestFn(t, adapter.NewProxy(proxy))
 }
 
 func (tt *TestTunnel) DoConcurrentTest(t *testing.T, proxy C.ProxyAdapter) {
-	tt.DoConcurrentTestFn(t, proxy)
+	tt.DoConcurrentTestFn(t, adapter.NewProxy(proxy))
 }
 
 func (tt *TestTunnel) NewDialer() C.Dialer {
@@ -366,4 +392,60 @@ func NewHttpTestTunnel() *TestTunnel {
 		NewDialerFn:        func() C.Dialer { return &TestDialer{dialer: dialer.NewDialer(), ctx: ctx} },
 	}
 	return tunnel
+}
+
+// newCASignedKeyPair returns a server certificate signed by a test CA which is added to the
+// trusted certificates. Besides the fingerprint pinning most tests use, it is valid for the
+// ECH public name, which is how a client verifies a server that rejects its ECH config.
+func newCASignedKeyPair() (certificate string, privateKey string, fingerprint string) {
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "mihomo inbound test CA"},
+		NotBefore:             time.Now().Add(-time.Hour * 24),
+		NotAfter:              time.Now().Add(time.Hour * 24 * 365),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	if err != nil {
+		panic(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		panic(err)
+	}
+	if err = ca.AddCertificate(string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}))); err != nil {
+		panic(err)
+	}
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: echPublicSni},
+		DNSNames:     []string{echPublicSni, "localhost"},
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
+		NotBefore:    time.Now().Add(-time.Hour * 24),
+		NotAfter:     time.Now().Add(time.Hour * 24 * 365),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}, caCert, &key.PublicKey, caKey)
+	if err != nil {
+		panic(err)
+	}
+	privBytes, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		panic(err)
+	}
+	certificate = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}))
+	privateKey = string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privBytes}))
+	fingerprint = ca.CalculateFingerprint(certDER)
+	return
 }

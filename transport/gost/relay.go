@@ -195,7 +195,7 @@ func (d *relayDialer) dialRelayServer(ctx context.Context, fallbackAddress strin
 			PrivateKey:        d.option.PrivateKey,
 			ClientFingerprint: d.option.ClientFingerprint,
 			Mux:               d.option.Mux,
-		})
+		}, nil) // no ECH
 		if err != nil {
 			_ = conn.Close()
 			return nil, err

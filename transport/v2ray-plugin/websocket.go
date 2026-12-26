@@ -30,8 +30,8 @@ type Option struct {
 	V2rayHttpUpgradeFastOpen bool
 }
 
-// NewV2rayObfs return a HTTPObfs
-func NewV2rayObfs(ctx context.Context, conn net.Conn, option *Option) (net.Conn, error) {
+// NewV2rayObfs uses redial if it has to make the connection again (see vmess.WebsocketConfig), and return a HTTPObfs
+func NewV2rayObfs(ctx context.Context, conn net.Conn, option *Option, redial func(ctx context.Context) (net.Conn, error)) (net.Conn, error) {
 	header := http.Header{}
 	for k, v := range option.Headers {
 		header.Add(k, v)
@@ -45,6 +45,7 @@ func NewV2rayObfs(ctx context.Context, conn net.Conn, option *Option) (net.Conn,
 		V2rayHttpUpgradeFastOpen: option.V2rayHttpUpgradeFastOpen,
 		ECHConfig:                option.ECHConfig,
 		Headers:                  header,
+		Redial:                   redial,
 	}
 
 	var err error

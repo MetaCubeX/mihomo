@@ -187,7 +187,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 	}
 
 	tlsClientConfig := tlsConfig
-	echConfig, err := option.ECHOpts.Parse()
+	echConfig, err := option.ECHOpts.Parse(addr)
 	if err != nil {
 		return nil, err
 	}
@@ -226,7 +226,8 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			if err != nil {
 				return nil, nil, err
 			}
-			return common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
+			packetConn, quicConn, err := common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
+			return packetConn, quicConn, echConfig.HandleQUICDial(tlsCfg, quicConn, err)
 		}),
 		SetBBRCongestion: func(quicConn *quic.Conn) {
 			common.SetCongestionController(quicConn, "bbr", option.CWND, option.BBRProfile)

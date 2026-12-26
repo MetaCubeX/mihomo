@@ -49,8 +49,8 @@ func (m *muxConn) Close() error {
 	return sessionErr
 }
 
-// NewGostWebsocket return a gost websocket
-func NewGostWebsocket(ctx context.Context, conn net.Conn, option *Option) (net.Conn, error) {
+// NewGostWebsocket uses redial if it has to make the connection again (see vmess.WebsocketConfig), and return a gost websocket
+func NewGostWebsocket(ctx context.Context, conn net.Conn, option *Option, redial func(ctx context.Context) (net.Conn, error)) (net.Conn, error) {
 	header := http.Header{}
 	for k, v := range option.Headers {
 		header.Add(k, v)
@@ -62,6 +62,7 @@ func NewGostWebsocket(ctx context.Context, conn net.Conn, option *Option) (net.C
 		Path:              option.Path,
 		ECHConfig:         option.ECHConfig,
 		Headers:           header,
+		Redial:            redial,
 		ClientFingerprint: option.ClientFingerprint,
 	}
 

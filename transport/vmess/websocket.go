@@ -14,10 +14,12 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/buf"
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/ech"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	"github.com/metacubex/mihomo/log"
@@ -40,7 +42,7 @@ type websocketConn struct {
 
 type websocketWithEarlyDataConn struct {
 	conn     N.ExtendedConn
-	underlay net.Conn
+	underlay atomic.Pointer[net.Conn] // replaced if dial has to dial again
 	dialed   chan struct{}
 	cancel   context.CancelFunc
 	ctx      context.Context
@@ -60,6 +62,11 @@ type WebsocketConfig struct {
 	ClientFingerprint        string
 	V2rayHttpUpgrade         bool
 	V2rayHttpUpgradeFastOpen bool
+
+	// Redial makes another connection to the server, like the one given to StreamWebsocketConn.
+	// With early data, the TLS handshake is only made at the first write, when it is too late
+	// for the caller to dial again if the server rejects ECH and sends a new config.
+	Redial func(ctx context.Context) (net.Conn, error)
 }
 
 // Read implements net.Conn.Read()
@@ -186,7 +193,23 @@ func (wsedc *websocketWithEarlyDataConn) dial(earlyData []byte) error {
 		return fmt.Errorf("failed to encode early data tail: %w", err)
 	}
 
-	conn, err := streamWebsocketConn(wsedc.ctx, wsedc.underlay, wsedc.config, base64DataBuf)
+	redial := false
+	dial := func() (net.Conn, error) {
+		if redial {
+			if err := wsedc.redial(); err != nil {
+				return nil, err
+			}
+		}
+		redial = true
+		return streamWebsocketConn(wsedc.ctx, wsedc.getUnderlay(), wsedc.config, base64DataBuf)
+	}
+	var conn net.Conn
+	var err error
+	if wsedc.config.Redial != nil {
+		conn, err = ech.RetryOnRejection(wsedc.ctx, dial)
+	} else {
+		conn, err = dial()
+	}
 	if err != nil {
 		_ = wsedc.Close()
 		return fmt.Errorf("failed to dial WebSocket: %w", err)
@@ -199,6 +222,27 @@ func (wsedc *websocketWithEarlyDataConn) dial(earlyData []byte) error {
 	}
 
 	return err
+}
+
+func (wsedc *websocketWithEarlyDataConn) getUnderlay() net.Conn {
+	return *wsedc.underlay.Load()
+}
+
+// redial replaces the underlying connection.
+func (wsedc *websocketWithEarlyDataConn) redial() error {
+	_ = wsedc.getUnderlay().Close()
+	ctx, cancel := context.WithTimeout(wsedc.ctx, dialer.DefaultTCPTimeout)
+	defer cancel()
+	conn, err := wsedc.config.Redial(ctx)
+	if err != nil {
+		return err
+	}
+	wsedc.underlay.Store(&conn)
+	if err = wsedc.ctx.Err(); err != nil { // closed in the meantime, maybe before the Store
+		_ = conn.Close()
+		return err
+	}
+	return nil
 }
 
 func (wsedc *websocketWithEarlyDataConn) Write(b []byte) (int, error) {
@@ -244,7 +288,7 @@ func (wsedc *websocketWithEarlyDataConn) Close() error {
 	case <-wsedc.dialed:
 		return wsedc.conn.Close()
 	default:
-		return wsedc.underlay.Close()
+		return wsedc.getUnderlay().Close()
 	}
 }
 
@@ -253,7 +297,7 @@ func (wsedc *websocketWithEarlyDataConn) LocalAddr() net.Addr {
 	case <-wsedc.dialed:
 		return wsedc.conn.LocalAddr()
 	default:
-		return wsedc.underlay.LocalAddr()
+		return wsedc.getUnderlay().LocalAddr()
 	}
 }
 
@@ -262,7 +306,7 @@ func (wsedc *websocketWithEarlyDataConn) RemoteAddr() net.Addr {
 	case <-wsedc.dialed:
 		return wsedc.conn.RemoteAddr()
 	default:
-		return wsedc.underlay.RemoteAddr()
+		return wsedc.getUnderlay().RemoteAddr()
 	}
 }
 
@@ -296,7 +340,7 @@ func (wsedc *websocketWithEarlyDataConn) FrontHeadroom() int {
 }
 
 func (wsedc *websocketWithEarlyDataConn) Upstream() any {
-	return wsedc.underlay
+	return wsedc.getUnderlay()
 }
 
 //func (wsedc *websocketWithEarlyDataConn) LazyHeadroom() bool {
@@ -321,17 +365,17 @@ func (wsedc *websocketWithEarlyDataConn) NeedHandshake() bool {
 
 func streamWebsocketWithEarlyDataConn(conn net.Conn, c *WebsocketConfig) (net.Conn, error) {
 	ctx, cancel := context.WithCancel(context.Background())
-	conn = &websocketWithEarlyDataConn{
-		dialed:   make(chan struct{}),
-		cancel:   cancel,
-		ctx:      ctx,
-		underlay: conn,
-		config:   c,
+	wsedc := &websocketWithEarlyDataConn{
+		dialed: make(chan struct{}),
+		cancel: cancel,
+		ctx:    ctx,
+		config: c,
 	}
+	wsedc.underlay.Store(&conn)
 	// websocketWithEarlyDataConn can't correct handle Deadline
 	// it will not apply the already set Deadline after Dial()
 	// so call N.NewDeadlineConn to add a safe wrapper
-	return N.NewDeadlineConn(conn), nil
+	return N.NewDeadlineConn(wsedc), nil
 }
 
 func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig, earlyData *bytes.Buffer) (_ net.Conn, err error) {
@@ -372,8 +416,7 @@ func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig,
 			if err = tlsC.BuildWebsocketHandshakeState(tlsConn, tlsConfig); err != nil {
 				return nil, fmt.Errorf("parse url %s error: %w", c.Path, err)
 			}
-			err = tlsConn.HandshakeContext(ctx)
-			if err != nil {
+			if err = c.ECHConfig.HandshakeUTLS(ctx, tlsConfig, tlsConn); err != nil {
 				return nil, err
 			}
 			conn = tlsConn
@@ -385,7 +428,7 @@ func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig,
 			tlsConn := tls.Client(conn, config)
 			err = tlsConn.HandshakeContext(ctx)
 			if err != nil {
-				return nil, err
+				return nil, c.ECHConfig.HandleHandshakeError(config, err)
 			}
 			conn = tlsConn
 		}

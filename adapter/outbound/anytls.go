@@ -121,7 +121,7 @@ func NewAnyTLS(option AnyTLSOption) (*AnyTLS, error) {
 		MinIdleSession:           option.MinIdleSession,
 		DisableReuse:             option.DisableReuse,
 	}
-	echConfig, err := option.ECHOpts.Parse()
+	echConfig, err := option.ECHOpts.Parse(addr)
 	if err != nil {
 		return nil, err
 	}
