@@ -352,7 +352,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 		Host:   c.cfg.Host,
 		Path:   c.cfg.NormalizedPath(),
 	}
-	pr, pw := io.Pipe()
+	pr, pw := httputils.NewUploadPipe()
 
 	conn := &Conn{writer: pw}
 
@@ -406,7 +406,9 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			_ = resp.Body.Close()
-			wrc.CloseWithError(fmt.Errorf("xhttp stream-one bad status: %s", resp.Status))
+			err = fmt.Errorf("xhttp stream-one bad status: %s", resp.Status)
+			_ = pr.CloseWithError(err)
+			wrc.CloseWithError(err)
 			return
 		}
 		wrc.Set(resp.Body)
@@ -425,7 +427,6 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 
 	conn.reader = wrc
 	conn.onClose = func() {
-		_ = pr.Close()
 		httputils.CloseTransport(transport)
 		reqCancel()
 	}
@@ -455,7 +456,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 		Host:   downloadCfg.Host,
 		Path:   downloadCfg.NormalizedPath(),
 	}
-	pr, pw := io.Pipe()
+	pr, pw := httputils.NewUploadPipe()
 
 	conn := &Conn{writer: pw}
 
@@ -567,7 +568,6 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 
 	conn.reader = wrc
 	conn.onClose = func() {
-		_ = pr.Close()
 		httputils.CloseTransport(uploadTransport)
 		httputils.CloseTransport(downloadTransport)
 		reqCancel()

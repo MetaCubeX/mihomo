@@ -16,7 +16,6 @@ import (
 
 	"github.com/metacubex/mihomo/common/atomic"
 	"github.com/metacubex/mihomo/common/contextutils"
-	"github.com/metacubex/mihomo/common/pool"
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
@@ -45,7 +44,9 @@ type Masque struct {
 	runCancel context.CancelFunc
 	runLock   *semaphore.Weighted
 	running   atomic.Bool
-	runDevice atomic.Bool
+
+	tunReadLock *semaphore.Weighted
+	tunPending  []byte // packet handed off between tunnels, guarded by tunReadLock
 
 	option MasqueOption
 }
@@ -331,18 +332,21 @@ func (w *Masque) run(ctx context.Context) error {
 }
 
 func (w *Masque) startLocked(ctx context.Context) error {
-	if !w.runDevice.Load() {
+	if w.tunReadLock == nil { // first init
 		err := w.tunDevice.Start()
 		if err != nil {
 			return err
 		}
-		w.runDevice.Store(true)
+		w.tunReadLock = semaphore.NewWeighted(1)
+	}
+	mtu, err := w.tunDevice.MTU()
+	if err != nil {
+		return err
 	}
 
 	var pc net.PacketConn
 	var closer io.Closer
 	var ipConn masque.IpConn
-	var err error
 	if w.h2Transport != nil {
 		closer, ipConn, err = masque.ConnectTunnelH2(ctx, w.h2Transport, w.uri)
 		if err != nil {
@@ -376,17 +380,18 @@ func (w *Masque) startLocked(ctx context.Context) error {
 
 	go func() {
 		defer runCancel()
-		buf := pool.Get(pool.UDPBufferSize)
-		defer pool.Put(buf)
+		buf := make([]byte, mtu)
 		bufs := [][]byte{buf}
 		sizes := []int{0}
 		for runCtx.Err() == nil {
-			_, err := w.tunDevice.Read(bufs, sizes, 0)
+			packet, err := w.readTunPacket(runCtx, bufs, sizes, 0)
 			if err != nil {
-				log.Errorln("[Masque](%s) error reading from TUN device: %v", w.name, err)
+				if runCtx.Err() == nil {
+					log.Errorln("[Masque](%s) error reading from TUN device: %v", w.name, err)
+				}
 				return
 			}
-			icmp, err := ipConn.WritePacket(buf[:sizes[0]])
+			icmp, err := ipConn.WritePacket(packet)
 			if err != nil {
 				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
 					log.Errorln("[Masque](%s) connection closed while writing to IP connection: %v", w.name, err)
@@ -410,7 +415,7 @@ func (w *Masque) startLocked(ctx context.Context) error {
 			buf, err := ipConn.ReadPacket()
 			if err != nil {
 				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
-					log.Errorln("[Masque](%s) connection closed while writing to IP connection: %v", w.name, err)
+					log.Errorln("[Masque](%s) connection closed while reading from IP connection: %v", w.name, err)
 					return
 				}
 				log.Warnln("[Masque](%s) error reading from IP connection: %v, continuing...", w.name, err)
@@ -424,6 +429,32 @@ func (w *Masque) startLocked(ctx context.Context) error {
 	}()
 
 	return nil
+}
+
+func (w *Masque) readTunPacket(ctx context.Context, bufs [][]byte, sizes []int, offset int) ([]byte, error) {
+	// Canceling a tunnel cannot interrupt a blocked TUN read. Serialize reads
+	// across reconnects, but release the lock before WritePacket can block.
+	if err := w.tunReadLock.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	defer w.tunReadLock.Release(1)
+
+	packet := w.tunPending
+	if packet == nil {
+		if _, err := w.tunDevice.Read(bufs, sizes, offset); err != nil {
+			return nil, err
+		}
+		packet = bufs[0][offset : offset+sizes[0]]
+	} else {
+		w.tunPending = nil
+	}
+	if err := ctx.Err(); err != nil {
+		// This may be the next tunnel's first packet. We can pass it on without
+		// copying because the canceled reader exits without reusing its buffer.
+		w.tunPending = packet
+		return nil, err
+	}
+	return packet, nil
 }
 
 // Close implements C.ProxyAdapter
