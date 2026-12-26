@@ -36,6 +36,14 @@ type result struct {
 	Error error
 }
 
+// detachedContext keeps the values of a context but drops its deadline and
+// cancellation.  It is the Go 1.20 equivalent of context.WithoutCancel.
+type detachedContext struct{ context.Context }
+
+func (detachedContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (detachedContext) Done() <-chan struct{}       { return nil }
+func (detachedContext) Err() error                  { return nil }
+
 type Resolver struct {
 	ipv6                  bool
 	ipv6Timeout           time.Duration
@@ -335,7 +343,13 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err er
 	}
 
 	if fallbackMsg == nil {
-		fallbackMsg = r.asyncExchange(ctx, r.fallback, m)
+		// Lazy fallback starts only after the main resolvers have failed.  The
+		// context passed to ipExchange is already near (or past) its deadline by
+		// then, so give the fallback its own budget.  The relay timeout is raised
+		// to 2*DefaultDNSTimeout to leave room for both phases.
+		fallbackCtx, cancel := context.WithTimeout(detachedContext{ctx}, resolver.DefaultDNSTimeout)
+		defer cancel()
+		fallbackMsg = r.asyncExchange(fallbackCtx, r.fallback, m)
 	}
 	res = <-fallbackMsg
 	msg, err = res.Msg, res.Error
