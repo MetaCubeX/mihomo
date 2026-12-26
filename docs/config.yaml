@@ -1295,6 +1295,20 @@ proxies: # socks5
     # initial-connection-receive-window： 20971520
     # max-connection-receive-window： 20971520
 
+  # Tsubasa v2（默认内置，构建时可用 no_tsubasa 排除）。服务端需启用 tsubasa-tun -streams。
+  # 仅支持 UDP 传输。代理 UDP 目标还需要服务端支持数据报。
+  # - name: "Tsubasa"
+  #   type: tsubasa
+  #   server: example.org
+  #   port: 15300
+  #   password: "替换为服务端密码"
+  #   udp: true         # 默认开启，控制是否允许代理 UDP 目标
+  #   paths: 1          # 同一会话的 UDP 路径数，1–16
+  #   mtu: 1452         # 外层 UDP 载荷上限，内层数据报还需留出协议开销，不支持分片
+  #   fec: false        # 发送额外的前向纠错包
+  #   obfs: false       # 与服务端配置一致
+  #   obfs-prefix: none # 开启 obfs 后可选 tls
+
   # wireguard
   - name: "wg"
     type: wireguard
