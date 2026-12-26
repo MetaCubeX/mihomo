@@ -29,6 +29,8 @@ type Wisp struct {
 	werr      error
 	finSent   bool
 	halfTimer *time.Timer
+	halfSeq   uint64
+	halfLast  time.Time
 	finRecv   bool
 	closed    bool
 	dgrams    [][]byte
@@ -210,10 +212,7 @@ func (st *Wisp) Write(p []byte) (int, error) {
 }
 
 func (st *Wisp) finishWriteLocked() {
-	if st.halfTimer != nil {
-		st.halfTimer.Stop()
-		st.halfTimer = nil
-	}
+	st.stopHalfLocked()
 	st.out = nil
 }
 
@@ -229,6 +228,7 @@ func (st *Wisp) take(b []byte, frame int) ([]byte, bool) {
 	}
 	b = appendFrame(b, frameData, st.id, st.out[:n], nil)
 	st.out, st.taken, st.credit = st.out[n:], st.taken+n, st.credit-n
+	st.touchHalfLocked()
 	if len(st.out) == 0 {
 		notify(st.writable)
 		return b, false
@@ -266,14 +266,7 @@ func (st *Wisp) CloseWrite() error {
 	if st.finRecv {
 		finished = st.finishLocked()
 	} else {
-		st.halfTimer = time.AfterFunc(st.sess.halfClose, func() {
-			st.mu.Lock()
-			expired := !st.closed && !st.finRecv
-			st.mu.Unlock()
-			if expired {
-				_ = st.Abort()
-			}
-		})
+		st.armHalfTimerLocked()
 	}
 	st.mu.Unlock()
 	notify(st.writable)
@@ -289,6 +282,47 @@ func (st *Wisp) CloseWrite() error {
 		st.sess.remove(st.id)
 	}
 	return nil
+}
+
+func (st *Wisp) armHalfTimerLocked() {
+	if st.halfTimer != nil || st.closed || st.finRecv || !st.finSent {
+		return
+	}
+	st.halfSeq++
+	seq := st.halfSeq
+	st.halfLast = time.Now()
+	st.halfTimer = time.AfterFunc(st.sess.halfClose, func() { st.halfExpired(seq) })
+}
+
+func (st *Wisp) touchHalfLocked() {
+	if st.finSent && !st.finRecv && !st.closed {
+		st.halfLast = time.Now()
+	}
+}
+
+func (st *Wisp) stopHalfLocked() {
+	if st.halfTimer != nil {
+		st.halfTimer.Stop()
+		st.halfTimer = nil
+	}
+	st.halfSeq++
+	st.halfLast = time.Time{}
+}
+
+func (st *Wisp) halfExpired(seq uint64) {
+	st.mu.Lock()
+	if st.closed || st.finRecv || !st.finSent || st.halfSeq != seq {
+		st.mu.Unlock()
+		return
+	}
+	wait := st.sess.halfClose - time.Since(st.halfLast)
+	if wait > 0 {
+		st.mu.Unlock()
+		time.AfterFunc(wait, func() { st.halfExpired(seq) })
+		return
+	}
+	st.mu.Unlock()
+	_ = st.Abort()
 }
 
 func (st *Wisp) abortWith(err error) bool {
@@ -313,10 +347,7 @@ func (st *Wisp) finishLocked() bool {
 		return false
 	}
 	st.closed = true
-	if st.halfTimer != nil {
-		st.halfTimer.Stop()
-		st.halfTimer = nil
-	}
+	st.stopHalfLocked()
 	st.releaseLocked(st.charged)
 	st.buf = nil
 	st.off = 0
@@ -352,10 +383,7 @@ func (st *Wisp) end(err error) {
 	if st.werr == nil {
 		st.werr = err
 	}
-	if st.halfTimer != nil {
-		st.halfTimer.Stop()
-		st.halfTimer = nil
-	}
+	st.stopHalfLocked()
 	st.out = nil
 	notify(st.readable)
 	notify(st.writable)
@@ -405,6 +433,9 @@ func (st *Wisp) receive(p []byte) error {
 		st.off = 0
 	}
 	st.buf = append(st.buf, p...)
+	if len(p) > 0 {
+		st.touchHalfLocked()
+	}
 	notify(st.readable)
 	return nil
 }
@@ -412,10 +443,7 @@ func (st *Wisp) receive(p []byte) error {
 func (st *Wisp) receiveFin() {
 	st.mu.Lock()
 	st.finRecv = true
-	if st.halfTimer != nil {
-		st.halfTimer.Stop()
-		st.halfTimer = nil
-	}
+	st.stopHalfLocked()
 	if st.rerr == nil {
 		st.rerr = io.EOF
 	}
