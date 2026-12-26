@@ -164,7 +164,7 @@ func (p *Proxy) MarshalJSON() ([]byte, error) {
 // URLTest get the delay for the specified URL
 // implements C.Proxy
 func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
-	var satisfied bool
+	var statusCode int
 
 	defer func() {
 		alive := err == nil
@@ -186,7 +186,10 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			}
 		})
 
-		if !satisfied {
+		if err == nil && expectedStatus != nil && !expectedStatus.Check(uint16(statusCode)) {
+			// A status mismatch affects this URL, not general connectivity.
+			err = fmt.Errorf("unexpected HTTP status %d", statusCode)
+			t = 0
 			record.Delay = 0
 			alive = false
 		}
@@ -273,7 +276,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		}
 	}
 
-	satisfied = resp != nil && (expectedStatus == nil || expectedStatus.Check(uint16(resp.StatusCode)))
+	statusCode = resp.StatusCode
 	t = uint16(time.Since(start) / time.Millisecond)
 	if t == 0 {
 		// a zero delay means a failed test to callers, so report a test
