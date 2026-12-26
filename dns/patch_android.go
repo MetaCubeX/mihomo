@@ -3,6 +3,7 @@
 package dns
 
 import (
+	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/resolver"
 )
 
@@ -24,6 +25,9 @@ func UpdateSystemDNS(addr []string) {
 	}
 
 	systemResolver = transform(ns, nil)
+
+	// CMFA uses its system DNS callback to report underlying network changes.
+	dialer.NotifyNetworkChange()
 }
 
 func (c *systemClient) getDnsClients() ([]dnsClient, error) {

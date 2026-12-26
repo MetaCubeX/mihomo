@@ -371,6 +371,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 				log.Errorln("[TUN] default interface lost by monitor")
 			}
 			iface.FlushCache()
+			dialer.NotifyNetworkChange()
 			resolver.ResetConnection() // reset resolver's connection after default interface changed
 		})
 		err = defaultInterfaceMonitor.Start()
