@@ -49,7 +49,12 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 			hysteria["server"] = urlHysteria.Hostname()
 			hysteria["port"] = urlHysteria.Port()
 			hysteria["sni"] = query.Get("peer")
-			hysteria["obfs"] = query.Get("obfs")
+			// obfs names the mode and obfsParam carries the password, which is what the outbound takes
+			obfs := query.Get("obfs")
+			if obfs == "xplus" {
+				obfs = query.Get("obfsParam")
+			}
+			hysteria["obfs"] = obfs
 			if alpn := query.Get("alpn"); alpn != "" {
 				hysteria["alpn"] = strings.Split(alpn, ",")
 			}
