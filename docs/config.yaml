@@ -1823,6 +1823,8 @@ proxy-groups:
   # fallback 将按照 url 测试结果按照节点顺序选择
   - name: "fallback-auto"
     type: fallback
+    # non-preemptive: true # 当前节点可用时，即使更高优先级的节点恢复也不切回。默认 false
+    # failure-threshold: 2 # 当前自动选择的节点连续几次健康检查失败后才切换。默认 1，设为 0 等同于 1
     proxies:
       - ss1
       - ss2
