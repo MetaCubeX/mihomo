@@ -509,6 +509,7 @@ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
 		if err != nil {
 			log.Errorln("Start TUN listening error: %s", err.Error())
 			tunConf.Enable = false
+			tunConf.FileDescriptor = 0
 		}
 	}()
 
