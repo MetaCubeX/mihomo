@@ -6,6 +6,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/ipv6"
 	"github.com/metacubex/mihomo/component/process"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/updater"
@@ -52,7 +53,7 @@ type configSchema struct {
 	BindAddress       *string                  `json:"bind-address"`
 	Mode              *tunnel.TunnelMode       `json:"mode"`
 	LogLevel          *log.LogLevel            `json:"log-level"`
-	IPv6              *bool                    `json:"ipv6"`
+	IPv6              *ipv6.Mode               `json:"ipv6"`
 	Sniffing          *bool                    `json:"sniffing"`
 	TcpConcurrent     *bool                    `json:"tcp-concurrent"`
 	FindProcessMode   *process.FindProcessMode `json:"find-process-mode"`
@@ -396,7 +397,8 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if general.IPv6 != nil {
-		resolver.DisableIPv6 = !*general.IPv6
+		ipv6.SetMode(*general.IPv6)
+		resolver.DisableIPv6 = *general.IPv6 == ipv6.Off
 	}
 
 	render.NoContent(w, r)
