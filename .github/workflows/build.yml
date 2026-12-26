@@ -480,6 +480,8 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: '${{ env.REGISTRY }}/${{ github.repository }}'
+          labels: |
+            org.opencontainers.image.description=Another Mihomo Kernel.
       
       # Extract metadata (tags, labels) for Docker
       # https://github.com/docker/metadata-action
@@ -493,7 +495,9 @@ jobs:
             ${{ github.event.inputs.version }}
           flavor: |
             latest=true
-          labels: org.opencontainers.image.version=${{ github.event.inputs.version }}
+          labels: |
+            org.opencontainers.image.version=${{ github.event.inputs.version }}
+            org.opencontainers.image.description=Another Mihomo Kernel.
       
       - name: Show files
         run: |
