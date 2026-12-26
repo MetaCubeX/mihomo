@@ -43,13 +43,11 @@ type HealthCheck struct {
 
 func (hc *HealthCheck) process() {
 	ticker := time.NewTicker(hc.interval)
-	go hc.check()
+	go hc.checkOnUpdate()
 	for {
 		select {
 		case <-ticker.C:
-			lastTouch := hc.lastTouch.Load()
-			since := time.Since(lastTouch)
-			if !hc.lazy || since < hc.interval {
+			if hc.shouldCheck() {
 				hc.check()
 			} else {
 				log.Debugln("Skip once health check because we are lazy")
@@ -120,7 +118,40 @@ func (hc *HealthCheck) touch() {
 	hc.lastTouch.Store(time.Now())
 }
 
+func (hc *HealthCheck) shouldCheck() bool {
+	return !hc.lazy || time.Since(hc.lastTouch.Load()) < hc.interval
+}
+
+type idleCheckKey struct{}
+
+type idleCheck struct {
+	mu     sync.Mutex
+	groups []interface{ Touch() }
+}
+
+// ShouldTouch records groups visited by an idle probe so that a failed
+// probe can still schedule their normal recovery checks.
+func ShouldTouch(ctx context.Context, group interface{ Touch() }) bool {
+	check, _ := ctx.Value(idleCheckKey{}).(*idleCheck)
+	if check == nil {
+		return true
+	}
+	check.mu.Lock()
+	check.groups = append(check.groups, group)
+	check.mu.Unlock()
+	return false
+}
+
+func (hc *HealthCheck) checkOnUpdate() {
+	// Always probe new entries. Only an idle lazy provider can defer touches.
+	hc.runCheck(!hc.shouldCheck())
+}
+
 func (hc *HealthCheck) check() {
+	hc.runCheck(false)
+}
+
+func (hc *HealthCheck) runCheck(idle bool) {
 	if len(hc.proxies) == 0 {
 		return
 	}
@@ -133,12 +164,12 @@ func (hc *HealthCheck) check() {
 
 		// execute default health check
 		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
-		hc.execute(b, hc.url, id, option)
+		hc.execute(b, hc.url, id, option, idle)
 
 		// execute extra health check
 		if len(hc.extra) != 0 {
 			for url, option := range hc.extra {
-				hc.execute(b, url, id, option)
+				hc.execute(b, url, id, option, idle)
 			}
 		}
 		_ = b.Wait()
@@ -147,7 +178,7 @@ func (hc *HealthCheck) check() {
 	})
 }
 
-func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption) {
+func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption, idle bool) {
 	url = strings.TrimSpace(url)
 	if len(url) == 0 {
 		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
@@ -180,8 +211,21 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
 		b.Go(func() error {
 			ctx, cancel := context.WithTimeout(hc.ctx, hc.timeout)
 			defer cancel()
+			var check *idleCheck
+			if idle {
+				check = new(idleCheck)
+				ctx = context.WithValue(ctx, idleCheckKey{}, check)
+			}
 			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
-			_, _ = p.URLTest(ctx, url, expectedStatus)
+			_, err := p.URLTest(ctx, url, expectedStatus)
+			if check != nil && hc.ctx.Err() == nil && (err != nil || !p.AliveForTestUrl(url)) {
+				check.mu.Lock()
+				groups := check.groups
+				check.mu.Unlock()
+				for _, group := range groups {
+					group.Touch()
+				}
+			}
 			log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, p.AliveForTestUrl(url), p.LastDelayForTestUrl(url), uid)
 			return nil
 		})
