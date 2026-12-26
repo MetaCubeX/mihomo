@@ -161,6 +161,13 @@ func ParseListener(mapping map[string]any) (C.InboundListener, error) {
 			return nil, err
 		}
 		listener, err = IN.NewMieru(mieruOption)
+	case "nakis":
+		nakisOption := &IN.NakisOption{}
+		err = decoder.Decode(mapping, nakisOption)
+		if err != nil {
+			return nil, err
+		}
+		listener, err = IN.NewNakis(nakisOption)
 	case "sudoku":
 		sudokuOption := &IN.SudokuOption{}
 		err = decoder.Decode(mapping, sudokuOption)
