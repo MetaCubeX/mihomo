@@ -894,6 +894,13 @@ func (c *ControlChannel) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
+func (c *ControlChannel) ReadDeadline() time.Time {
+	c.mu.Lock()
+	deadline := c.readDeadline
+	c.mu.Unlock()
+	return deadline
+}
+
 func (c *ControlChannel) signalReadWakeLocked() {
 	if c.readWake != nil {
 		close(c.readWake)
