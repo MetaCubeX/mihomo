@@ -41,6 +41,7 @@ import (
 	RW "github.com/metacubex/mihomo/rules/wrapper"
 	T "github.com/metacubex/mihomo/tunnel"
 
+	yamlv3 "go.yaml.in/yaml/v3"
 	"golang.org/x/exp/slices"
 )
 
@@ -471,6 +472,8 @@ type RawConfig struct {
 	TLS           RawTLS                    `yaml:"tls" json:"tls"`
 
 	ClashForAndroid RawClashForAndroid `yaml:"clash-for-android" json:"clash-for-android"`
+
+	allowProviderDNS bool
 }
 
 // Parse config
@@ -617,8 +620,22 @@ func UnmarshalRawConfig(buf []byte) (*RawConfig, error) {
 		return nil, fmt.Errorf("decrypt config error: %w", err)
 	}
 
-	if err := yaml.Unmarshal(buf, rawCfg); err != nil {
+	var doc yamlv3.Node
+	if err := yaml.Unmarshal(buf, &doc); err != nil {
 		return nil, err
+	}
+	if err := doc.Decode(rawCfg); err != nil {
+		return nil, err
+	}
+	// Record omission before clients can inject their built-in DNS defaults.
+	if len(rawCfg.ProxyProvider) > 0 && !rawCfg.DNS.Enable {
+		var root struct {
+			DNS yamlv3.Node `yaml:"dns"`
+		}
+		if err := doc.Decode(&root); err != nil {
+			return nil, err
+		}
+		rawCfg.allowProviderDNS = root.DNS.IsZero()
 	}
 
 	return rawCfg, nil
@@ -932,6 +949,11 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 		return nil, nil, err
 	}
 
+	var parseServerDNS provider.ServerDNSParser
+	if cfg.allowProviderDNS && len(cfg.DNS.ProxyServerNameserver) == 0 {
+		parseServerDNS = parseProviderDNS
+	}
+
 	var AllProviders []string
 	// parse and initial providers
 	for name, mapping := range providersConfig {
@@ -939,7 +961,7 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 			return nil, nil, fmt.Errorf("can not defined a provider called `%s`", provider.ReservedName)
 		}
 
-		pd, err := provider.ParseProxyProvider(name, mapping, T.Tunnel)
+		pd, err := provider.ParseProxyProviderWithDNS(name, mapping, T.Tunnel, parseServerDNS)
 		if err != nil {
 			return nil, nil, fmt.Errorf("parse proxy provider %s error: %w", name, err)
 		}
@@ -1412,6 +1434,36 @@ func parseNameServerPolicy(nsPolicy *orderedmap.OrderedMap[string, any], adapter
 	}
 
 	return policy, nil
+}
+
+// Only use the provider's upstreams for its own proxy server lookups.
+func parseProviderDNS(node *yamlv3.Node) (resolver.Resolver, error) {
+	var cfg struct {
+		Enable  bool                                `yaml:"enable"`
+		Servers []string                            `yaml:"proxy-server-nameserver"`
+		Policy  *orderedmap.OrderedMap[string, any] `yaml:"proxy-server-nameserver-policy"`
+	}
+	if err := node.Decode(&cfg); err != nil {
+		return nil, err
+	}
+	if !cfg.Enable || len(cfg.Servers) == 0 {
+		return nil, nil
+	}
+	servers, err := parseNameServer(cfg.Servers, false, false)
+	if err != nil {
+		return nil, err
+	}
+	// Subscriptions cannot refer to rule sets or trigger geodata loading.
+	for p := cfg.Policy.Oldest(); p != nil; p = p.Next() {
+		if p.Value == nil || strings.Contains(p.Key, ":") {
+			return nil, errors.New("expected a domain pattern and nameservers")
+		}
+	}
+	policy, err := parseNameServerPolicy(cfg.Policy, "dns.proxy-server-nameserver-policy", nil, false, false)
+	if err != nil {
+		return nil, err
+	}
+	return dns.NewResolver(dns.Config{Main: servers, Policy: policy}).Resolver, nil
 }
 
 func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS, error) {
