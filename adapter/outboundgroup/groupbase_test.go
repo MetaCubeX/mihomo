@@ -101,3 +101,89 @@ func TestGroupBaseMaxFailedTriggersHealthCheckWithoutDeadlock(t *testing.T) {
 	gb.failedTestMux.Unlock()
 	require.Equal(t, 0, times)
 }
+
+type blockingProvider struct {
+	P.ProxyProvider
+	started   chan struct{}
+	done      chan struct{}
+	release   chan struct{}
+	startOnce sync.Once
+	calls     atomic.Int32
+}
+
+func (m *blockingProvider) HealthCheck() {
+	m.calls.Add(1)
+	m.startOnce.Do(func() { close(m.started) })
+	<-m.release
+	select {
+	case m.done <- struct{}{}:
+	default:
+	}
+}
+
+func TestGroupBaseBlockedHealthCheckDoesNotBacklogFailures(t *testing.T) {
+	p := &blockingProvider{
+		started: make(chan struct{}),
+		done:    make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	gb := NewGroupBase(GroupBaseOption{
+		Name:           "test-burst",
+		Type:           C.URLTest,
+		TestTimeout:    5000,
+		MaxFailedTimes: 5,
+		Providers:      []P.ProxyProvider{p},
+	})
+	err := errors.New("upstream offline")
+
+	for i := 0; i < 5; i++ {
+		gb.onDialFailed(C.Shadowsocks, err, gb.healthCheck)
+	}
+
+	select {
+	case <-p.started:
+	case <-time.After(3 * time.Second):
+		close(p.release)
+		t.Fatal("health check did not start")
+	}
+
+	for i := 0; i < 512; i++ {
+		gb.onDialFailed(C.Shadowsocks, err, gb.healthCheck)
+	}
+
+	lockAcquired := make(chan struct{})
+	go func() {
+		gb.failedTestMux.Lock()
+		gb.failedTestMux.Unlock()
+		close(lockAcquired)
+	}()
+
+	select {
+	case <-lockAcquired:
+	case <-time.After(500 * time.Millisecond):
+		close(p.release)
+		t.Fatal("failedTestMux remained blocked while healthCheck was running")
+	}
+
+	require.Equal(t, int32(1), p.calls.Load())
+
+	close(p.release)
+	select {
+	case <-p.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("health check did not finish after release")
+	}
+
+	require.Eventually(t, func() bool {
+		if gb.failedTesting.Load() {
+			return false
+		}
+		gb.failedTestMux.Lock()
+		times := gb.failedTimes
+		gb.failedTestMux.Unlock()
+		return times == 0
+	}, 2*time.Second, 10*time.Millisecond)
+
+	time.Sleep(50 * time.Millisecond)
+	require.Equal(t, int32(1), p.calls.Load())
+}

@@ -271,6 +271,10 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 		return
 	}
 
+	if gb.failedTesting.Load() {
+		return
+	}
+
 	go func() {
 		if strings.Contains(err.Error(), "connection refused") {
 			fn()
@@ -278,6 +282,10 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 		}
 
 		gb.failedTestMux.Lock()
+		if gb.failedTesting.Load() {
+			gb.failedTestMux.Unlock()
+			return
+		}
 		shouldHealthCheck := false
 
 		gb.failedTimes++
@@ -294,6 +302,7 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 			log.Debugln("ProxyGroup: %s failed count: %d", gb.Name(), gb.failedTimes)
 			if gb.failedTimes >= gb.maxFailedTimes {
 				log.Warnln("because %s failed multiple times, activate health check", gb.Name())
+				gb.failedTimes = 0
 				shouldHealthCheck = true
 			}
 		}
