@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/url"
 	"sync"
@@ -143,7 +142,7 @@ func (c *Client) resetHealthCheckTimer() {
 
 func (c *Client) roundTrip(ctx context.Context, request *http.Request, conn *httpConn) error {
 	c.startOnce.Do(c.start)
-	pipeReader, pipeWriter := io.Pipe()
+	pipeReader, pipeWriter := httputils.NewUploadPipe()
 	request.Body = pipeReader
 	*conn = httpConn{
 		writer:  pipeWriter,

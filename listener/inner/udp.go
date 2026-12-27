@@ -3,7 +3,6 @@ package inner
 import (
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"sync"
@@ -83,9 +82,6 @@ func (c *innerUDPPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	case datagram := <-c.readChan:
 		n := copy(p, datagram.data)
 		_ = pool.Put(datagram.data)
-		if n < len(datagram.data) {
-			return n, datagram.addr, io.ErrShortBuffer
-		}
 		return n, datagram.addr, nil
 	}
 }

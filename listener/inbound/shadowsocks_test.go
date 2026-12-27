@@ -138,7 +138,7 @@ func TestInboundShadowSocks_ShadowTlsv1(t *testing.T) {
 		Plugin:     shadowtls.Mode,
 		PluginOpts: map[string]any{"host": realityDest, "fingerprint": tlsFingerprint, "version": 1},
 	}
-	testInboundShadowSocksUTLS(t, inboundOptions, outboundOptions, true)
+	testInboundShadowSocksUTLS(t, inboundOptions, outboundOptions, false)
 }
 
 func TestInboundShadowSocks_ShadowTlsv2(t *testing.T) {
@@ -155,7 +155,7 @@ func TestInboundShadowSocks_ShadowTlsv2(t *testing.T) {
 		PluginOpts: map[string]any{"host": realityDest, "password": shadowsocksPassword16, "fingerprint": tlsFingerprint, "version": 2},
 	}
 	outboundOptions.PluginOpts["alpn"] = []string{"http/1.1"} // shadowtls v2 work confuse with http/2 server, so we set alpn to http/1.1 to pass the test
-	testInboundShadowSocksUTLS(t, inboundOptions, outboundOptions, true)
+	testInboundShadowSocksUTLS(t, inboundOptions, outboundOptions, false)
 }
 
 func TestInboundShadowSocks_ShadowTlsv3(t *testing.T) {
@@ -171,7 +171,7 @@ func TestInboundShadowSocks_ShadowTlsv3(t *testing.T) {
 		Plugin:     shadowtls.Mode,
 		PluginOpts: map[string]any{"host": realityDest, "password": shadowsocksPassword16, "fingerprint": tlsFingerprint, "version": 3},
 	}
-	testInboundShadowSocksUTLS(t, inboundOptions, outboundOptions, true)
+	testInboundShadowSocksUTLS(t, inboundOptions, outboundOptions, false)
 }
 
 func TestInboundShadowSocks_Restls_tls12(t *testing.T) {

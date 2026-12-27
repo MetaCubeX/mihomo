@@ -122,6 +122,23 @@ func TestStructure_WeakType(t *testing.T) {
 	assert.Equal(t, goal, s)
 }
 
+func TestStructure_WeakTypeFloatToString(t *testing.T) {
+	rawMap := map[string]any{
+		"foo": 1,
+		"bar": []any{1.5, 2024.12, float32(0.25), 100.0, -3.75},
+	}
+
+	goal := &BazSlice{
+		Foo: 1,
+		Bar: []string{"1.5", "2024.12", "0.25", "100", "-3.75"},
+	}
+
+	s := &BazSlice{}
+	err := weakTypeDecoder.Decode(rawMap, s)
+	assert.Nil(t, err)
+	assert.Equal(t, goal, s)
+}
+
 func TestStructure_Nest(t *testing.T) {
 	rawMap := map[string]any{
 		"foo": 1,
