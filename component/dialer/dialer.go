@@ -64,13 +64,17 @@ func DialContext(ctx context.Context, network, address string, options ...Option
 		}
 		return serialDialContext(ctx, network, ips, port, opt)
 	case "tcp", "udp":
+		fallbackResolver := opt.resolver
+		if fallbackResolver == nil {
+			fallbackResolver = resolver.ProxyServerHostResolver
+		}
 		if tcpConcurrent {
 			if opt.prefer != 4 && opt.prefer != 6 {
-				return parallelDialContext(ctx, network, ips, port, opt)
+				return dialWithIPv4Fallback(ctx, parallelDialContext, network, address, ips, port, opt, fallbackResolver)
 			}
-			return dualStackDialContext(ctx, parallelDialContext, network, ips, port, opt)
+			return dualStackDialContextWithFallback(ctx, parallelDialContext, network, address, ips, port, opt, fallbackResolver)
 		}
-		return dualStackDialContext(ctx, serialDialContext, network, ips, port, opt)
+		return dualStackDialContextWithFallback(ctx, serialDialContext, network, address, ips, port, opt, fallbackResolver)
 	default:
 		return nil, ErrorInvalidedNetworkStack
 	}
@@ -311,6 +315,68 @@ loop:
 		return fallback.Conn, nil
 	}
 	return nil, errors.Join(errs...)
+}
+
+func dualStackDialContextWithFallback(ctx context.Context, dialFn dialFunc, network, address string, ips []netip.Addr, port string, opt option, r resolver.Resolver) (net.Conn, error) {
+	conn, err := dualStackDialContext(ctx, dialFn, network, ips, port, opt)
+	if err != nil {
+		return dialIPv4Fallback(ctx, dialFn, network, address, ips, port, opt, r, err)
+	}
+	return conn, nil
+}
+
+func dialWithIPv4Fallback(ctx context.Context, dialFn dialFunc, network, address string, ips []netip.Addr, port string, opt option, r resolver.Resolver) (net.Conn, error) {
+	conn, err := dialFn(ctx, network, ips, port, opt)
+	if err != nil {
+		return dialIPv4Fallback(ctx, dialFn, network, address, ips, port, opt, r, err)
+	}
+	return conn, nil
+}
+
+// dialIPv4Fallback retries address on its IPv4 addresses when the previous dial
+// used only IPv6 addresses and failed because IPv6 is unreachable. On a network
+// without an IPv6 route, a name whose IPv4 addresses were not in the first
+// lookup would otherwise fail even when the host has usable IPv4 addresses.
+func dialIPv4Fallback(ctx context.Context, dialFn dialFunc, network, address string, ips []netip.Addr, port string, opt option, r resolver.Resolver, dialErr error) (net.Conn, error) {
+	if !shouldFallbackIPv4(address, ips, dialErr) {
+		return nil, dialErr
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, dialErr
+	}
+	ipv4s, err := resolver.LookupIPv4WithResolver(ctx, host, r)
+	if err != nil || len(ipv4s) == 0 {
+		return nil, dialErr
+	}
+	conn, err := dialFn(ctx, network, ipv4s, port, opt)
+	if err != nil {
+		return nil, errors.Join(dialErr, err)
+	}
+	return conn, nil
+}
+
+func shouldFallbackIPv4(address string, ips []netip.Addr, err error) bool {
+	if len(ips) == 0 || !isUnreachableNetworkError(err) {
+		return false
+	}
+	for _, ip := range ips {
+		if ip.Unmap().Is4() {
+			return false
+		}
+	}
+	host, _, splitErr := net.SplitHostPort(address)
+	if splitErr != nil || host == "" {
+		return false
+	}
+	if _, parseErr := netip.ParseAddr(host); parseErr == nil {
+		return false
+	}
+	return true
+}
+
+func isUnreachableNetworkError(err error) bool {
+	return errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.EADDRNOTAVAIL)
 }
 
 func parallelDialContext(ctx context.Context, network string, ips []netip.Addr, port string, opt option) (net.Conn, error) {
