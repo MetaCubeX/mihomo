@@ -261,7 +261,7 @@ type ipStackWireguardDevice struct {
 }
 
 func (d *ipStackWireguardDevice) BatchSize() int {
-	return 1
+	return 1 // make users who are concerned about memory usage happy
 }
 
 func (d *ipStackWireguardDevice) File() *os.File {
