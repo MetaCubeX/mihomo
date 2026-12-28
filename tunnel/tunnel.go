@@ -67,6 +67,9 @@ var (
 	snifferDispatcher *sniffer.Dispatcher
 	sniffingEnable    = false
 
+	// redirHostRouteOnly: a name found by its address is for the rules only
+	redirHostRouteOnly = atomic.NewBool(false)
+
 	ruleUpdateCallback = utils.NewCallback[P.RuleProvider]()
 )
 
@@ -154,6 +157,13 @@ func SetSniffing(b bool) {
 		sniffingEnable = b
 		configMux.Unlock()
 	}
+}
+
+// SetRedirHostRouteOnly makes redir-host dial the address the client chose. The
+// name last seen with that address is still matched by the rules, but no longer
+// sent to the proxy: many names share one address, so it may be another site's.
+func SetRedirHostRouteOnly(b bool) {
+	redirHostRouteOnly.Store(b)
 }
 
 func IsSniffing() bool {
@@ -297,7 +307,12 @@ func preHandleMetadata(metadata *C.Metadata) error {
 	// preprocess enhanced-mode metadata
 	if needLookupIP(metadata) {
 		host, exist := resolver.FindHostByIP(metadata.DstIP)
-		if exist {
+		if exist && redirHostRouteOnly.Load() && !resolver.IsFakeIP(metadata.DstIP) {
+			if metadata.SniffHost == "" { // UDP is sniffed before this, and that name is the real one
+				metadata.SniffHost = host
+			}
+			metadata.DNSMode = C.DNSMapping
+		} else if exist {
 			metadata.Host = host
 			metadata.DNSMode = C.DNSMapping
 			if resolver.IsFakeIP(metadata.DstIP) {

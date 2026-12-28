@@ -606,3 +606,11 @@ func TestDispatcherSkipList(t *testing.T) {
 		assert.False(t, cached)
 	})
 }
+
+// With redir-host-route-only the name found by the address is in SniffHost.
+func TestForceDomainSeesTheNameFoundByAddress(t *testing.T) {
+	sd := &Dispatcher{forceDomain: []C.DomainMatcher{domainMatcherFunc(func(s string) bool { return s == "a.example.com" })}}
+	assert.True(t, sd.shouldOverride(&C.Metadata{Host: "a.example.com"}))
+	assert.True(t, sd.shouldOverride(&C.Metadata{SniffHost: "a.example.com"}))
+	assert.False(t, sd.shouldOverride(&C.Metadata{SniffHost: "b.example.com"}))
+}

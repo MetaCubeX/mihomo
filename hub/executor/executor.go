@@ -236,6 +236,7 @@ func updateNTP(c *config.NTP) {
 }
 
 func updateDNS(c *config.DNS, generalIPv6 bool) {
+	tunnel.SetRedirHostRouteOnly(c.RedirHostRouteOnly)
 	if !c.Enable {
 		resolver.DefaultResolver = nil
 		resolver.DefaultHostMapper = nil

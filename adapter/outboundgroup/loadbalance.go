@@ -45,13 +45,17 @@ func getKey(metadata *C.Metadata) string {
 		return ""
 	}
 
-	if metadata.Host != "" {
+	host := metadata.Host
+	if host == "" {
+		host = metadata.SniffHost // dialed by address, the name is known all the same
+	}
+	if host != "" {
 		// ip host
-		if ip := net.ParseIP(metadata.Host); ip != nil {
-			return metadata.Host
+		if ip := net.ParseIP(host); ip != nil {
+			return host
 		}
 
-		if etld, err := publicsuffix.EffectiveTLDPlusOne(metadata.Host); err == nil {
+		if etld, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil {
 			return etld
 		}
 	}

@@ -299,6 +299,12 @@ dns:
   # 配置fakeip查询返回的TTL，非必要情况下请勿修改
   fake-ip-ttl: 1
 
+  # redir-host 模式下，由 IP 反查得到的域名仅用于规则匹配，连接仍使用客户端原本的目标 IP，默认 false
+  # 多个域名可能共用同一 IP，反查得到的域名不一定是客户端实际访问的域名
+  # 对 fake-ip 模式下返回真实 IP 的域名（fake-ip-filter）同样生效
+  # 开启后 hosts 与 direct-nameserver 不再改变此类连接的目标地址
+  # redir-host-route-only: true
+
   # use-hosts: true # 查询 hosts
 
   # 配置后面的nameserver、fallback和nameserver-policy向dns服务器的连接过程是否遵守遵守rules规则

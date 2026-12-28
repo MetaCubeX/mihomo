@@ -75,7 +75,7 @@ func (sd *Dispatcher) shouldOverride(metadata *C.Metadata) bool {
 
 func (sd *Dispatcher) forceSniff(metadata *C.Metadata) bool {
 	for _, matcher := range sd.forceDomain {
-		if matcher.MatchDomain(metadata.Host) {
+		if matcher.MatchDomain(metadata.RuleHost()) {
 			return true
 		}
 	}
