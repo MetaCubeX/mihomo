@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -309,7 +310,15 @@ func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
 }
 
 func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
+	old := tunnel.Providers()
 	tunnel.UpdateProxies(proxies, providers)
+	// The finalizers of nested groups take several collections to run: until then
+	// the replaced health checks would go on asking through servers no longer in use.
+	for _, p := range old {
+		if c, ok := p.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}
 }
 
 func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map[string]P.RuleProvider) {
