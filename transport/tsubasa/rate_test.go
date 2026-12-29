@@ -146,16 +146,19 @@ func TestRateResume(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		trip, peak time.Duration
+		size       int
 		share      float64
 		want       resumeStage
 	}{
-		{100, 100, 1, resumeSkipped},
-		{40, 40, .94, resumeAccepted},
-		{40, 40, .93, resumeRejected},
-		{40, 71, 1, resumeRejected},
+		{100, 100, 1200, 1, resumeSkipped},
+		// Exactly 6% loss is allowed even when the byte estimate is fractional.
+		{40, 40, 1200, .94, resumeAccepted},
+		{40, 40, DefaultMTU, .94, resumeAccepted},
+		{40, 40, 1200, .93, resumeRejected},
+		{40, 71, 1200, 1, resumeRejected},
 	} {
 		var r pathRate
-		r.init(1200)
+		r.init(tc.size)
 		r.resume = memory.lookup(address, now)
 		r.minimum = tc.trip * time.Millisecond
 		r.checkResume(now, r.initial())
@@ -167,16 +170,17 @@ func TestRateResume(t *testing.T) {
 			if r.bandwidth != 10e6 || !r.resuming() {
 				t.Fatal("did not start at half rate")
 			}
-			phase, cycle := r.tag(false, false, false, now, 1200, r.minimum, true)
+			phase, cycle := r.tag(false, false, false, now, tc.size, r.minimum, true)
 			r.resume.longest = tc.peak * time.Millisecond
 			r.checkResume(now.Add(r.minimum), 0)
 			if r.resume.stage != resumeChecking {
 				t.Fatal("decided before the first flight was accounted for")
 			}
-			r.count(phase, cycle, 1200, tc.share)
+			r.count(phase, cycle, float64(tc.size), tc.share)
 		}
 		if r.resume.stage != tc.want {
-			t.Fatal(tc, r.resume.stage)
+			t.Fatalf("trip %dms, peak %dms, %d bytes, share %g: got stage %d, want %d",
+				tc.trip, tc.peak, tc.size, tc.share, r.resume.stage, tc.want)
 		}
 	}
 }

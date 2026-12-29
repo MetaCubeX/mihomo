@@ -223,7 +223,10 @@ func (r *pathRate) validateResume() {
 		return
 	}
 	usual := max(c.hint.loss, c.hint.observed)
-	if c.lost/seen > usual+max(.05, usual/2) || c.longest > r.minimum*3/2+10*time.Millisecond {
+	maxLoss := usual + max(.05, usual/2)
+	// Compare delivered bytes directly. Rounding in total - total*share
+	// can put a sample exactly at the loss limit just over it.
+	if c.received < seen*(1-maxLoss) || c.longest > r.minimum*3/2+10*time.Millisecond {
 		r.retreat(c.received / 2 / max(c.until.Sub(c.started), r.minimum).Seconds())
 		return
 	}
