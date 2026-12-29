@@ -8,7 +8,7 @@ import (
 )
 
 func (r *receiver) report(now time.Time, caps uint64, room int) []byte {
-	return reportPacket(r.reportBody(now, caps, room))
+	return appendReport(nil, r.reportBody(now, caps, room))
 }
 
 func dataFrame(id, offset uint64, data []byte, fin bool) []byte {
@@ -37,7 +37,7 @@ func TestStripeRepair(t *testing.T) {
 		var rx receiver
 		payload := bytes.Repeat([]byte{123}, 1200)
 		for i := 0; i < 3; i++ {
-			b := append(m.tx.header(), dataFrame(1, uint64(i*len(payload)), payload, false)...)
+			b := append(m.tx.header(nil), dataFrame(1, uint64(i*len(payload)), payload, false)...)
 			b, g = m.member(l, b, memberFlags{}, now)
 			if i == 1 {
 				continue
@@ -56,7 +56,7 @@ func TestStripeRepair(t *testing.T) {
 			t.Fatal("wrong repair decision", whole)
 		}
 		for i := 1; i <= g.cost(); i++ {
-			p, ok := parseStreamPacket(m.repairPacket(g, l, false))
+			p, ok := parseStreamPacket(m.repairPacket(nil, g, l, false))
 			if !ok || p.parity == nil || p.parity.whole != whole {
 				t.Fatal("invalid repair", i)
 			}
@@ -180,7 +180,7 @@ func TestStreamKeepalive(t *testing.T) {
 	s := newSession(&wire{client: true}, Config{MTU: DefaultMTU}, nil, nil)
 	m := s.newMux(1)
 	now, later := s.epoch, s.epoch.Add(time.Minute)
-	m.tx.header()
+	m.tx.header(nil)
 	m.tx.track(0, 1)
 	m.sentPacket(now)
 	m.newStream(1)
@@ -273,7 +273,7 @@ func TestLegacyDatagramStripe(t *testing.T) {
 	now := s.epoch
 	m.tx.datagrams = []queuedDatagram{{id: 1, data: []byte("a"), at: now}}
 	m.tx.backlog = 1
-	b, g, _ := m.packetBody(sendPlan{lane: l}, m.packetSize(), now)
+	b, g, _ := m.packetBody(nil, sendPlan{lane: l}, m.packetSize(), now)
 	p, ok := parseStreamPacket(b)
 	if !ok || p.first != 1 || g == nil || !g.optional || m.probeRepair(now) != nil {
 		t.Fatal("pure datagram required retransmission")
@@ -281,7 +281,7 @@ func TestLegacyDatagramStripe(t *testing.T) {
 	m.tx.datagrams = []queuedDatagram{{id: 1, data: []byte("b"), at: now}}
 	m.tx.backlog = 1
 	m.sendReliable(appendInts([]byte{streamCredit}, 1, 1024))
-	b, mixed, _ := m.packetBody(sendPlan{lane: l}, m.packetSize(), now)
+	b, mixed, _ := m.packetBody(nil, sendPlan{lane: l}, m.packetSize(), now)
 	p, ok = parseStreamPacket(b)
 	if !ok || mixed != g || mixed.optional || len(p.frames) != 2 || p.frames[0].kind != streamCredit || p.frames[1].kind != streamDatagram {
 		t.Fatal("expected a reliable mixed stripe with credit first")

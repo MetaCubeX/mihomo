@@ -78,6 +78,7 @@ func (s *session) newMux(token uint32) *mux {
 		m.sendReliable(appendInts([]byte{streamWindows}, limits.initial, limits.conn))
 	}
 	if s.server != nil {
+		s.inbox.bind(m)
 		m.measured.from = addrPort(s.remote).Addr()
 		if p := s.paths[s.steady]; p != nil && p.tx.rate.resume == nil && !p.tx.rate.filled {
 			p.tx.rate.resume = s.server.resumeRate(s.identity, m.measured.from, time.Now())
@@ -102,6 +103,7 @@ func (m *mux) stop(err error) {
 	m.remember()
 	for _, c := range m.streams {
 		c.readable.wake()
+		c.discardOutput()
 	}
 	for pc := range m.packetConns {
 		pc.readable.wake()
@@ -220,7 +222,9 @@ func (m *mux) queueInput(p streamPacket) {
 		return
 	}
 	m.input = append(m.input, p)
-	m.reschedule()
+	if len(m.input) == 1 {
+		m.reschedule()
+	}
 }
 
 func (m *mux) processInput(now time.Time) {
@@ -308,13 +312,8 @@ func (m *mux) handle(p streamPacket, now time.Time) {
 	}
 	if m.rx.immediate || m.rx.pending >= m.ackEvery && !m.reportsQueued() || m.ackDelay == 0 {
 		m.rx.immediate = true
-		m.reschedule()
 	} else if due := now.Add(m.ackDelay); m.rx.pending > 0 && (m.rx.ackAt.IsZero() || due.Before(m.rx.ackAt)) {
 		m.rx.ackAt = due
-		m.reschedule()
-	}
-	if !m.rx.deadline().IsZero() {
-		m.reschedule()
 	}
 }
 

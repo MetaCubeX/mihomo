@@ -206,7 +206,7 @@ func (m *mux) probeRepair(now time.Time) *outputStripe {
 	return nil
 }
 
-func (m *mux) repairPacket(g *outputStripe, l *lane, ride bool) []byte {
+func (m *mux) repairPacket(dst []byte, g *outputStripe, l *lane, ride bool) []byte {
 	if g.poke > 0 {
 		g.poke--
 	}
@@ -219,7 +219,7 @@ func (m *mux) repairPacket(g *outputStripe, l *lane, ride bool) []byte {
 	symbol := encodeRepair(packets, seed, false)
 	g.parity++
 
-	b := m.tx.header()
+	b := m.tx.header(dst)
 	back, span := m.tx.number-g.first, g.last-g.first
 	count := len(g.sources)
 	brief := g.brief || g.priority

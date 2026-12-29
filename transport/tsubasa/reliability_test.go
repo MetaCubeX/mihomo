@@ -79,14 +79,15 @@ func TestFlowControl(t *testing.T) {
 	if testing.Short() {
 		t.Skip("transfer beyond stream and connection windows")
 	}
-	client := testPair(t, Config{}, echoHandler, nil)
+	// Each write must resume after the scheduler drains part of this stream.
+	client := testPair(t, Config{StreamSendBuffer: 48 << 10}, echoHandler, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
-		go func(seed byte) {
+		go func() {
 			defer wg.Done()
 			conn, err := client.DialContext(ctx, "tcp", "example.org:443")
 			if err != nil {
@@ -95,7 +96,7 @@ func TestFlowControl(t *testing.T) {
 			}
 			defer conn.Close()
 			conn.SetDeadline(deadline)
-			want := bytes.Repeat([]byte{seed}, 64<<10)
+			want := randomBytes(64 << 10)
 			got := make([]byte, len(want))
 			for n := 0; n <= streamWindow; n += len(want) {
 				if _, err = conn.Write(want); err != nil {
@@ -107,7 +108,7 @@ func TestFlowControl(t *testing.T) {
 					return
 				}
 			}
-		}(byte(i))
+		}()
 	}
 	wg.Wait()
 }
@@ -125,7 +126,18 @@ func TestStreamCredit(t *testing.T) {
 	if m.sent != 0 || a.sendable() != 100 || b.sendable() != 100 {
 		t.Fatal("queued data spent credit before a path was selected")
 	}
+	ready, blocked := a.writeSignal().wait(), b.writeSignal().wait()
 	a.appendStream(nil, 1000, &memberFlags{})
+	select {
+	case <-ready:
+	default:
+		t.Fatal("sender did not wake its writer")
+	}
+	select {
+	case <-blocked:
+		t.Fatal("sender woke a different stream")
+	default:
+	}
 	m.readyStreams(s.epoch)
 	if m.tx.eligible == 0 || m.tx.ready[0] != b || b.sendable() != 75 || a.sendable() != 0 {
 		t.Fatal("stalled reader blocked a second stream")

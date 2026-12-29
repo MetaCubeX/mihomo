@@ -43,7 +43,7 @@ func (m *mux) terminate(err error) {
 
 func (s *session) goneFrame(token uint32) []byte {
 	m := mux{session: s, token: token}
-	return m.streamFrame(reportPacket(bytes.Repeat([]byte{streamGone}, 1+randv2.IntN(40))))
+	return m.streamFrame(appendReport(nil, bytes.Repeat([]byte{streamGone}, 1+randv2.IntN(40))))
 }
 
 func (s *session) sendGone(now time.Time, send func(*udpPath, []byte)) time.Time {
@@ -109,7 +109,7 @@ func (s *session) sendFarewells() {
 		if p.full() {
 			return
 		}
-		b, err := s.wire.sealOn(p.id, s.pad(data))
+		b, err := s.wire.sealOn(nil, p.id, s.pad(data))
 		if err != nil {
 			return
 		}

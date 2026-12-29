@@ -20,8 +20,9 @@ const (
 	frameStream       = 0x0f
 	frameShortStream  = 0x13
 
-	streamHeaderSize      = 1 + 2 + 4 // type, length, token
-	shortStreamHeaderSize = 1 + 1     // type and low token byte
+	streamTokenOffset     = 1 + 2 // type, length
+	streamHeaderSize      = streamTokenOffset + 4
+	shortStreamHeaderSize = 1 + 1 // type and low token byte
 
 	keepMoved = 1
 	keepOver  = 2
@@ -45,6 +46,7 @@ type outboundFrame struct {
 
 type session struct {
 	mu        sync.Mutex
+	inbox     serverInbox
 	config    Config
 	identity  *credentials
 	line      rateLine
@@ -197,7 +199,7 @@ func (s *session) emit(p []byte) bool {
 }
 
 func (s *session) emitOn(path *udpPath, p []byte) bool {
-	return s.enqueue(outboundFrame{data: p, path: path})
+	return s.enqueue(outboundFrame{data: p, path: path, filler: !carriesTraffic(p[0] & frameTypeMask)})
 }
 
 func (s *session) enqueue(frame outboundFrame) bool {
@@ -222,6 +224,9 @@ func (s *session) shutdown(err error) {
 		return
 	}
 	s.closed = err
+	if s.server != nil {
+		s.inbox.bind(nil)
+	}
 	s.finishDrain()
 	if s.plan != nil {
 		s.plan.cancel()
@@ -280,6 +285,9 @@ func (s *session) run() {
 	streamsFirst := false
 	for {
 		s.mu.Lock()
+		if s.server != nil {
+			s.processPackets()
+		}
 		now := time.Now()
 		next := now.Add(s.tick(now))
 		if s.closed != nil {
@@ -366,15 +374,15 @@ func (s *session) dispatch(link *session) {
 
 // Seal and start delivery measurements only when the socket is ready.
 // Waiting in the local queue is not part of the network round trip.
-func (s *session) prepare(p *udpPath, frame outboundFrame) []byte {
+func (s *session) prepare(dst []byte, p *udpPath, frame outboundFrame) []byte {
 	if frame.sealed {
 		return frame.data
 	}
 	if s.closed != nil {
 		return nil
 	}
-	b := frame.data
-	b = s.attachFields(b, p, frame.reports, time.Now())
+	now := time.Now()
+	b := s.attachFields(frame.data, p, frame.reports, now)
 	if len(b) == 1 && b[0] == frameNone {
 		// Other traffic has already carried everything due.
 		return nil
@@ -390,12 +398,11 @@ func (s *session) prepare(p *udpPath, frame outboundFrame) []byte {
 		b = s.pad(b)
 	}
 	w := s.outgoingWire(b)
-	b, err = w.sealOn(p.id, b)
+	b, err = w.sealOn(dst, p.id, b)
 	if err != nil {
 		s.shutdown(err)
 		return nil
 	}
-	now := time.Now()
 	if w.mode == quic && w.client {
 		p.flowAt = now
 		if p.flow != [quicCIDSize]byte{} {
@@ -476,6 +483,7 @@ func (s *session) tick(now time.Time) time.Duration {
 	next = s.tendFlows(now, next)
 	if s.resting(now) {
 		if sweep {
+			s.inbox.rest()
 			for _, m := range s.muxes {
 				m.expire(now)
 			}
@@ -543,9 +551,10 @@ func (s *session) receive(b []byte, remote net.Addr, listener net.PacketConn) bo
 	if s.closed != nil {
 		return false
 	}
+	now := time.Now()
 	plain, path, n, fresh := s.wire.open(b)
 	if plain == nil {
-		if s.drain != nil && s.receiveLate(b, time.Now()) {
+		if s.drain != nil && s.receiveLate(b, now) {
 			return true
 		}
 		if s.kem != nil {
@@ -557,7 +566,10 @@ func (s *session) receive(b []byte, remote net.Addr, listener net.PacketConn) bo
 		return s.processKEM(plain)
 	}
 	s.kem = nil
-	now := time.Now()
+	return s.receivePacket(plain, path, n, fresh, remote, listener, now)
+}
+
+func (s *session) receivePacket(plain []byte, path byte, n uint64, fresh bool, remote net.Addr, listener net.PacketConn, now time.Time) bool {
 	p := s.paths[path]
 	if fresh && listener != nil && (p == nil || p.listener != listener || !sameAddr(p.remote, remote)) {
 		p = s.acceptPath(path, remote, listener, now)

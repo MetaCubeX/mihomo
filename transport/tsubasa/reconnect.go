@@ -253,6 +253,7 @@ func (s *session) continueStream(token uint32, p streamPacket, now time.Time) bo
 	s.inheritLink(old)
 	s.stopWriters()
 	old.linkState = s.linkState
+	old.inbox.bind(m)
 	s.paths = [maxPaths]*udpPath{}
 	server.mu.Unlock()
 	s.shutdown(errSessionClosed)

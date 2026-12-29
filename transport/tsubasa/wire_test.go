@@ -69,10 +69,12 @@ func checkTraffic(t *testing.T, a, b *wire) {
 		if w == a {
 			peer = b
 		}
+		var packet []byte
+		var err error
 		for _, seq := range []uint64{0, 1, 1 << 23, 1<<24 - 1, 1 << 24, 1<<24 + 2, 1<<24 + 1} {
 			w.keys.seq[0].Store(seq)
 			body := []byte{frameKeepalive, 0, 0}
-			packet, err := w.seal(body)
+			packet, err = w.sealOn(packet, 0, body)
 			if err != nil {
 				t.Fatal(err)
 			}

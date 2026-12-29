@@ -1,7 +1,6 @@
 package tsubasa
 
 import (
-	"bytes"
 	"math/bits"
 	"sort"
 	"time"
@@ -106,7 +105,7 @@ func (c *Conn) appendStream(body []byte, room int, flags *memberFlags) ([]byte, 
 	} else {
 		body = appendInts(append(body, streamData, fin), c.id, offset, uint64(n))
 	}
-	body = append(body, c.output.Next(n)...)
+	body = c.output.take(body, n)
 	c.written += uint64(n)
 	c.sent += uint64(n)
 	c.recent += uint64(n)
@@ -118,10 +117,7 @@ func (c *Conn) appendStream(body []byte, room int, flags *memberFlags) ([]byte, 
 	f := &flags.sent[len(flags.sent)-1]
 	f.n, f.fin = n, fin != 0
 	c.tx.backlog -= n
-	if c.output.Len() == 0 && c.output.Cap() > 64<<10 {
-		c.output = bytes.Buffer{}
-	}
-	c.writable.wake()
+	c.writeReady.wake()
 	return body, true
 }
 
@@ -423,16 +419,16 @@ func (m *mux) memberReserve(l *lane, head int) int {
 	return memberRoom
 }
 
-func (m *mux) packetBody(p sendPlan, size int, now time.Time) (body []byte, member *outputStripe, data bool) {
+func (m *mux) packetBody(dst []byte, p sendPlan, size int, now time.Time) (body []byte, member *outputStripe, data bool) {
 	t := &m.tx
 	if p.repair != nil {
-		body = m.repairPacket(p.repair, p.lane, p.ride)
+		body = m.repairPacket(dst, p.repair, p.lane, p.ride)
 		data = true
 		if !p.ride {
 			return
 		}
 	} else {
-		body = t.header()
+		body = t.header(dst)
 	}
 	t.behindTail = false
 	room := size - m.memberReserve(p.lane, t.headSize(t.number))
@@ -492,10 +488,11 @@ func (turn *sendTurn) nextFrame(now time.Time, next *time.Time) outboundFrame {
 	}
 	var report []byte
 	var reports uint16
+	var prefix int
 	if !p.behind && m.rx.largest > 0 && (due || !m.rx.ackAt.IsZero()) {
 		report = m.rx.reportBody(now, m.wire.caps, m.packetSize())
 		reports = m.reportPaths(p.lane.udpPath, m.rx.pending == 0)
-		space := 1 + varintSize(uint64(len(report))) + len(report)
+		space := reportPacketSize(report)
 		fits := head+space+need <= room
 		if g := p.repair; g != nil {
 			symbol := (g.longest+g.cost()-1)/g.cost() + symbolLengthSize
@@ -507,13 +504,24 @@ func (turn *sendTurn) nextFrame(now time.Time, next *time.Time) outboundFrame {
 			}
 			report, reports = nil, 0
 		} else {
+			prefix = space
 			size -= space
 		}
 	}
-	own, member, data := m.packetBody(p, size-reserved, now)
-	b := own
+	// Build the numbered body after the header and report. Only that body
+	// belongs to the stripe, so the writer can still add path fields later.
+	capacity := size
+	if p.repair == nil && need == 0 && t.backlog < size {
+		capacity = min(size, head+t.backlog+streamFrameOverhead+memberRoom)
+	}
+	frame := make([]byte, streamHeaderSize, streamHeaderSize+prefix+capacity)
 	if len(report) > 0 {
-		b = append(reportPacket(report), own...)
+		frame = appendReport(frame, report)
+	}
+	own, member, data := m.packetBody(frame[len(frame):], p, size-reserved, now)
+	frame = append(frame, own...)
+	b := frame[streamHeaderSize:]
+	if len(report) > 0 {
 		m.reported(now, p.lane, reports)
 	}
 	if member != nil && (member.brief || member.priority) {
@@ -536,5 +544,5 @@ func (turn *sendTurn) nextFrame(now time.Time, next *time.Time) outboundFrame {
 	if p.duplicate && member != nil && !member.brief {
 		m.copyShort(report, own, p.lane, speed, now)
 	}
-	return outboundFrame{data: m.streamFrame(b), path: p.lane.udpPath, stream: m, reports: reports, filler: !data, cost: cost}
+	return outboundFrame{data: m.putStreamHeader(frame), path: p.lane.udpPath, stream: m, reports: reports, filler: !data, cost: cost}
 }

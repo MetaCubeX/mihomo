@@ -58,7 +58,7 @@ func (s *session) announceMove(now time.Time) {
 	}
 	old := *d.old.wire
 	old.mode = raw
-	proof, err := old.sealOn(d.old.steady, be.AppendUint32([]byte{frameKeepalive, keepMoved}, s.wire.id))
+	proof, err := old.sealOn(nil, d.old.steady, be.AppendUint32([]byte{frameKeepalive, keepMoved}, s.wire.id))
 	if err == nil {
 		s.declare(fieldPlace, proof)
 		s.emit([]byte{frameKeepalive})
@@ -132,8 +132,13 @@ func (s *session) receiveLate(packet []byte, now time.Time) bool {
 	if d == nil || now.Sub(d.start) >= drainTime {
 		return false
 	}
+	plain, path, _, _ := d.old.wire.open(packet)
+	return s.latePacket(plain, path, now)
+}
+
+func (s *session) latePacket(plain []byte, path byte, now time.Time) bool {
+	d := s.drain
 	old := d.old
-	plain, path, _, _ := old.wire.open(packet)
 	body, _, ok := splitFrame(plain)
 	if !ok {
 		return false

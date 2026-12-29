@@ -64,9 +64,9 @@ func (t *sender) headSize(number uint64) int {
 	return varintSize(number) + varintSize(number-t.watermark(number))
 }
 
-func (t *sender) header() []byte {
+func (t *sender) header(dst []byte) []byte {
 	t.number++
-	return appendInts(make([]byte, 0, 32), t.number, t.number-t.watermark(t.number))
+	return appendInts(dst, t.number, t.number-t.watermark(t.number))
 }
 
 func (t *sender) track(id byte, size int) {
@@ -124,16 +124,22 @@ func (m *mux) sendReliable(frame []byte) {
 }
 
 func (m *mux) streamFrame(body []byte) []byte {
-	header := m.streamHeader()
-	if header == shortStreamHeaderSize && !m.inWindow(len(body)+header+m.wire.overhead()) {
-		b := make([]byte, header, header+len(body))
+	b := make([]byte, streamHeaderSize, streamHeaderSize+len(body))
+	return m.putStreamHeader(append(b, body...))
+}
+
+// Reserve the long header until we know whether the frame needs padding.
+func (m *mux) putStreamHeader(b []byte) []byte {
+	size := len(b) - streamHeaderSize
+	if m.streamHeader() == shortStreamHeaderSize && !m.inWindow(size+shortStreamHeaderSize+m.wire.overhead()) {
+		b = b[streamHeaderSize-shortStreamHeaderSize:]
 		b[0], b[1] = frameShortStream, byte(m.token)
-		return append(b, body...)
+	} else {
+		b[0] = frameStream
+		be.PutUint16(b[1:], uint16(size))
+		be.PutUint32(b[streamTokenOffset:], m.token)
 	}
-	b := make([]byte, 0, streamHeaderSize+len(body))
-	b = be.AppendUint16(append(b, frameStream), uint16(len(body)))
-	b = be.AppendUint32(b, m.token)
-	return append(b, body...)
+	return b
 }
 
 func (m *mux) streamHeader() int {
@@ -164,10 +170,12 @@ func (m *mux) reportsQueued() bool {
 // Reports can pass a full congestion window. Charge their overhead to
 // the next paced transmission, and let the selected path report first.
 func (m *mux) ackFrame(l *lane, body []byte, reports uint16, now time.Time) outboundFrame {
-	b := reportPacket(body)
-	l.reportBytes += len(b) + m.streamOverhead() + m.reportSize(reports)
+	size := reportPacketSize(body) + m.reportSize(reports)
+	frame := make([]byte, streamHeaderSize, streamHeaderSize+size)
+	frame = appendReport(frame, body)
+	l.reportBytes += size + m.streamOverhead()
 	m.reported(now, l, reports)
-	return outboundFrame{data: m.streamFrame(b), path: l.udpPath, reports: reports, filler: true}
+	return outboundFrame{data: m.putStreamHeader(frame), path: l.udpPath, reports: reports, filler: true}
 }
 
 func (m *mux) packetSize() int {

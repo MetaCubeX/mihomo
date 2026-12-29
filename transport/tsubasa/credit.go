@@ -33,6 +33,11 @@ func (c Config) limits() streamLimits {
 func (m *mux) resize(limits streamLimits) {
 	previous := m.limits
 	m.limits = limits
+	if limits.sendBuffer > previous.sendBuffer {
+		for _, c := range m.streams {
+			c.writeReady.wake()
+		}
+	}
 	if limits.initial == previous.initial && limits.conn == previous.conn {
 		return
 	}

@@ -288,6 +288,11 @@ func parseStreamPacket(b []byte) (p streamPacket, ok bool) {
 	return p, !r.bad && (p.first == 0 || p.first >= p.base && uint64(p.index) <= p.number-p.first)
 }
 
-func reportPacket(body []byte) []byte {
-	return append(appendInts([]byte{streamReport}, uint64(len(body))), body...)
+func reportPacketSize(body []byte) int {
+	return 1 + varintSize(uint64(len(body))) + len(body)
+}
+
+func appendReport(dst, body []byte) []byte {
+	dst = appendInts(append(dst, streamReport), uint64(len(body)))
+	return append(dst, body...)
 }

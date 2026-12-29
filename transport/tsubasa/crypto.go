@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 
 	"golang.org/x/crypto/argon2"
@@ -159,7 +160,10 @@ type keyPair struct {
 	tx, rx cipher.AEAD
 	phase  uint64
 	seq    [maxPaths]atomic.Uint64
-	window [maxPaths]*replayWindow
+
+	// A link migration proof shares the listener's replay window.
+	receiveMu sync.Mutex
+	window    [maxPaths]*replayWindow
 }
 
 func trafficKeys(secret, context []byte, pq, client bool) *keyPair {
@@ -410,10 +414,10 @@ func (k *credentials) maskHeader(mode wireMode, dst, header, sample []byte) byte
 var errKeyExhausted = errors.New("tsubasa: key exhausted")
 
 func (w *wire) seal(frame []byte) ([]byte, error) {
-	return w.sealOn(0, frame)
+	return w.sealOn(nil, 0, frame)
 }
 
-func (w *wire) sealOn(path byte, frame []byte) ([]byte, error) {
+func (w *wire) sealOn(dst []byte, path byte, frame []byte) ([]byte, error) {
 	if path >= maxPaths {
 		return nil, errMalformed
 	}
@@ -430,7 +434,11 @@ func (w *wire) sealOn(path byte, frame []byte) ([]byte, error) {
 	if long {
 		skip = 0
 	}
-	b := make([]byte, skip+h+len(frame)+gcmTagSize)
+	size := skip + h + len(frame) + gcmTagSize
+	if cap(dst) < size {
+		dst = make([]byte, size)
+	}
+	b := dst[:size]
 	header := b[skip : skip+h]
 	be.PutUint32(header, w.id)
 	header[sessionIDSize] = byte(counter >> packetNumberBits)
@@ -509,6 +517,8 @@ func (w *wire) open(b []byte) ([]byte, byte, uint64, bool) {
 			return nil, 0, 0, false
 		}
 	}
+	w.keys.receiveMu.Lock()
+	defer w.keys.receiveMu.Unlock()
 	window := w.keys.window[path]
 	if window == nil {
 		window = &replayWindow{}

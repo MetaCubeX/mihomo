@@ -704,7 +704,7 @@ func TestStreamPathReports(t *testing.T) {
 	}
 	for _, invalid := range [][]byte{{maxPaths, 0}, {1, 9}} {
 		b := append([]byte{streamTally, 7, 6, 6, 0, streamPaths, 1}, invalid...)
-		if _, ok := parseStreamPacket(reportPacket(b)); ok {
+		if _, ok := parseStreamPacket(appendReport(nil, b)); ok {
 			t.Fatal("accepted invalid path progress", invalid)
 		}
 	}
@@ -717,7 +717,11 @@ func TestLateStreamPacket(t *testing.T) {
 	s.startDrain(s.epoch)
 	s.resumeStreams(s.epoch)
 	b := []byte{1, 1, 0, streamPing}
-	s.drain.old.receiveStream(0, frameShortStream, b, s.epoch)
+	s.wire = &wire{caps: capabilities, client: true}
+	s.inbox.waiting = []receivedPacket{{
+		wire: s.drain.old.wire, from: &endpoint{}, at: s.epoch, plain: append([]byte{frameShortStream}, b...),
+	}}
+	s.processPackets()
 	if len(m.input) != 1 || m.streamHeader() != streamHeaderSize {
 		t.Fatal("late packet confirmed the token on a new link")
 	}
@@ -734,20 +738,38 @@ func TestPathRebinding(t *testing.T) {
 	s := newSession(rx, Config{MTU: DefaultMTU}, nil, nil)
 	a, b := newMemoryPacketConn(1), newMemoryPacketConn(2)
 	send := func() []byte {
-		data, err := tx.sealOn(1, []byte{frameKeepalive})
+		data, err := tx.sealOn(nil, 1, []byte{frameKeepalive})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return data
 	}
 	first, late, moved := send(), send(), send()
-	if !s.receive(first, a, a) || !s.receive(moved, b, b) || !s.receive(late, a, a) {
+	if !s.receive(first, a, a) {
+		t.Fatal("failed to establish path")
+	}
+	s.server = &Server{}
+	s.newMux(1)
+	old, current := &endpoint{pc: a}, &endpoint{pc: b}
+	if !current.receive(s, rx.id, moved, b) || !old.receive(s, rx.id, late, a) {
 		t.Fatal("failed to deliver authenticated out-of-order packets")
 	}
 	bad := send()
 	bad[len(bad)-1] ^= 1
-	if s.receive(bad, a, a) || s.receive(moved, a, a) || s.paths[1].listener != b || s.paths[1].remote != b {
-		t.Fatal("late, damaged or replayed packet changed the return address")
+	if old.receive(s, rx.id, bad, a) || old.receive(s, rx.id, moved, a) || len(s.inbox.waiting) != 2 {
+		t.Fatal("damaged or replayed packet reached the session queue")
+	}
+	s.processPackets()
+	if s.paths[1].listener != b || s.paths[1].remote != b {
+		t.Fatal("late packet changed the return address")
+	}
+	if !old.receive(s, rx.id, send(), a) {
+		t.Fatal("failed to queue packet before listener removal")
+	}
+	old.closed.Store(true)
+	s.processPackets()
+	if s.paths[1].listener != b {
+		t.Fatal("queued packet reactivated a removed listener")
 	}
 }
 

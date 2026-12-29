@@ -93,6 +93,9 @@ func (s *session) queueFrame(p *udpPath, frame outboundFrame) {
 
 func (s *session) writePath(p *udpPath, queue <-chan outboundFrame) {
 	defer s.writers.Done()
+	// A write owns the ciphertext until it returns. Pre-sealed frames
+	// belong to their sender and must never become scratch space.
+	var buf []byte
 	for frame := range queue {
 		s.mu.Lock()
 		link := s
@@ -114,10 +117,13 @@ func (s *session) writePath(p *udpPath, queue <-chan outboundFrame) {
 				w.waiting = time.Now()
 			}
 		}
-		b := link.prepare(p, frame)
+		b := link.prepare(buf, p, frame)
 		s.mu.Unlock()
 		if b == nil {
 			continue
+		}
+		if !frame.sealed {
+			buf = b
 		}
 		if err := p.write(b); err != nil && p.conn != nil {
 			s.lostPath(p, err)

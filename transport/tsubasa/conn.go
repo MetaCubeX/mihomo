@@ -1,12 +1,13 @@
 package tsubasa
 
 import (
-	"bytes"
 	"io"
 	"net"
 	"os"
 	"sort"
 	"time"
+
+	"github.com/metacubex/mihomo/common/pool"
 )
 
 const (
@@ -67,6 +68,56 @@ type segment struct {
 	data   []byte
 }
 
+// Keep queued writes in pooled blocks so refilling a partially drained
+// stream doesn't copy its entire backlog under the session lock.
+type streamBuffer struct {
+	blocks     [][]byte
+	head, size int
+}
+
+func (b *streamBuffer) Len() int { return b.size }
+
+func (b *streamBuffer) write(p []byte) {
+	const blockSize = 32 << 10
+	b.size += len(p)
+	for len(p) != 0 {
+		last := len(b.blocks) - 1
+		if last < 0 || len(b.blocks[last]) == cap(b.blocks[last]) {
+			b.blocks = append(b.blocks, pool.Get(blockSize)[:0])
+			last++
+		}
+		tail := b.blocks[last]
+		n := min(len(p), cap(tail)-len(tail))
+		b.blocks[last] = append(tail, p[:n]...)
+		p = p[n:]
+	}
+}
+
+func (b *streamBuffer) take(dst []byte, n int) []byte {
+	b.size -= n
+	for n > 0 {
+		block := b.blocks[0]
+		k := min(n, len(block)-b.head)
+		dst = append(dst, block[b.head:b.head+k]...)
+		n -= k
+		b.head += k
+		if b.head == len(block) {
+			pool.Put(block)
+			b.blocks[0] = nil
+			b.blocks = b.blocks[1:]
+			b.head = 0
+		}
+	}
+	return dst
+}
+
+func (b *streamBuffer) reset() {
+	for _, block := range b.blocks {
+		pool.Put(block)
+	}
+	*b = streamBuffer{}
+}
+
 // Conn carries one TCP byte stream or one connected UDP flow. A UDP read
 // consumes exactly one message, even if the caller supplied a short buffer.
 type Conn struct {
@@ -77,7 +128,7 @@ type Conn struct {
 	closed                      error
 	readClosed, writeClosed     bool
 	readDeadline, writeDeadline time.Time
-	readable                    signal
+	readable, writeReady        signal
 	sendMax, written, creditAt  uint64
 	peerTold                    bool
 	recvMax, high, read         uint64
@@ -92,7 +143,7 @@ type Conn struct {
 
 	// The sender holds these until a path is available. Numbering a
 	// packet here would put a new request behind every queued bulk write.
-	output                             bytes.Buffer
+	output                             streamBuffer
 	opening                            []byte
 	listed, finPending                 bool
 	unacked                            int
@@ -271,6 +322,15 @@ func (c *Conn) Write(b []byte) (int, error) {
 	return c.write(b)
 }
 
+// UDP writers share the session queue. A TCP writer waits only for space
+// in its own stream, even when other streams on the same mux are busy.
+func (c *Conn) writeSignal() *signal {
+	if c.udp {
+		return &c.session.writable
+	}
+	return &c.writeReady
+}
+
 func (c *Conn) write(b []byte) (int, error) {
 	n := 0
 	for {
@@ -299,14 +359,16 @@ func (c *Conn) write(b []byte) (int, error) {
 		case c.output.Len() < c.limits.sendBuffer:
 			// The queue belongs to this writer. Connection credit is shared
 			// only when the scheduler takes bytes for a packet.
+			if c.output.Len() == 0 {
+				c.queue()
+			}
 			size := min(len(b)-n, c.limits.sendBuffer-c.output.Len())
-			c.output.Write(b[n : n+size])
+			c.output.write(b[n : n+size])
 			c.tx.backlog += size
-			c.queue()
 			n += size
 			continue
 		}
-		ch, deadline := c.writable.wait(), c.writeDeadline
+		ch, deadline := c.writeSignal().wait(), c.writeDeadline
 		c.mu.Unlock()
 		err := waitFor(ch, deadline)
 		c.mu.Lock()
@@ -329,7 +391,7 @@ func (c *Conn) closeWrite() {
 		c.writeClosed = true
 		c.finPending = true
 		c.queue()
-		c.writable.wake()
+		c.writeSignal().wake()
 	}
 }
 
@@ -374,7 +436,7 @@ func (c *Conn) setClosed(err error) {
 	}
 	c.closed = err
 	c.readable.wake()
-	c.writable.wake()
+	c.writeSignal().wake()
 	if c.pc != nil {
 		if c.pc.flows[c.destination.String()] == c {
 			delete(c.pc.flows, c.destination.String())
@@ -410,9 +472,9 @@ func (c *Conn) reap() {
 // cancels both. Only bytes already assigned to packets cost peer credit.
 func (c *Conn) discardOutput() {
 	c.tx.backlog -= c.output.Len()
-	c.output = bytes.Buffer{}
+	c.output.reset()
 	c.opening, c.finPending = nil, false
-	c.writable.wake()
+	c.writeSignal().wake()
 }
 
 func (c *Conn) reset(err error) {
@@ -464,7 +526,7 @@ func (c *Conn) SetDeadline(t time.Time) error {
 	defer c.mu.Unlock()
 	c.readDeadline, c.writeDeadline = t, t
 	c.readable.wake()
-	c.writable.wake()
+	c.writeSignal().wake()
 	return nil
 }
 
@@ -480,6 +542,6 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.writeDeadline = t
-	c.writable.wake()
+	c.writeSignal().wake()
 	return nil
 }
