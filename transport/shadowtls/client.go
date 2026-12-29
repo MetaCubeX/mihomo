@@ -186,12 +186,7 @@ func uTLSHandshakeFunc(config *tls.Config, clientFingerprint string, version int
 		if fingerprint, ok := tlsC.GetFingerprint(clientFingerprint); ok {
 			tlsConn := tlsC.UClient(conn, tlsConfig, fingerprint)
 			if slices.Equal(tlsConfig.NextProtos, WsALPN) {
-				if err := tlsC.BuildWebsocketHandshakeState(tlsConn); err != nil {
-					return err
-				}
-			}
-			if version == 2 { // ShadowTLS v2 not work with X25519MLKEM768
-				if err := tlsC.BuildRemovedX25519MLKEM768HandshakeState(tlsConn); err != nil {
+				if err := tlsC.BuildWebsocketHandshakeState(tlsConn, tlsConfig); err != nil {
 					return err
 				}
 			}

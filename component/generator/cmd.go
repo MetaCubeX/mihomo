@@ -3,9 +3,11 @@ package generator
 import (
 	"encoding/base64"
 	"fmt"
+	"strconv"
 
 	"github.com/metacubex/mihomo/component/ech"
 	"github.com/metacubex/mihomo/transport/sudoku"
+	"github.com/metacubex/mihomo/transport/sudoku/tsudoku/session"
 	"github.com/metacubex/mihomo/transport/vless/encryption"
 
 	"github.com/gofrs/uuid/v5"
@@ -13,7 +15,7 @@ import (
 
 func Main(args []string) {
 	if len(args) < 1 {
-		panic("Using: generate uuid/reality-keypair/wg-keypair/ech-keypair/vless-mlkem768/vless-x25519/sudoku-keypair")
+		panic("Using: generate uuid/ss-password/reality-keypair/wg-keypair/ech-keypair/vless-mlkem768/vless-x25519/sudoku-keypair/sudoku-v2-keypair/sudoku-v2-user")
 	}
 	switch args[0] {
 	case "uuid":
@@ -22,6 +24,19 @@ func Main(args []string) {
 			panic(err)
 		}
 		fmt.Println(newUUID.String())
+	case "ss-password":
+		if len(args) != 2 {
+			panic("Using: generate ss-password <128|256|512>")
+		}
+		bits, err := strconv.Atoi(args[1])
+		if err != nil || (bits != 128 && bits != 256 && bits != 512) {
+			panic("Using: generate ss-password <128|256|512>")
+		}
+		password, err := GenShadowsocksPassword(bits)
+		if err != nil {
+			panic(err)
+		}
+		fmt.Println(password)
 	case "reality-keypair":
 		privateKey, err := GenX25519PrivateKey()
 		if err != nil {
@@ -88,5 +103,28 @@ func Main(args []string) {
 		// Output: Available Private Key for client, Master Public Key for server
 		fmt.Println("PrivateKey: " + privateKey)
 		fmt.Println("PublicKey: " + publicKey)
+	case "sudoku-v2-keypair":
+		privateKey, publicKey := session.GenerateKey()
+		fmt.Println("PrivateKey: " + privateKey)
+		fmt.Println("PublicKey: " + publicKey)
+		fmt.Println("-----------------------")
+		fmt.Println("      Lazy-Config      ")
+		fmt.Println("-----------------------")
+		fmt.Printf("[Server] key: \"%s\"\n", privateKey)
+		fmt.Printf("[Client] server-key: \"%s\"\n", publicKey)
+	case "sudoku-v2-user":
+		// a user's private key, and its credential for the server
+		privateKey, _ := session.GenerateKey()
+		credential, err := session.Credential(privateKey)
+		if err != nil {
+			panic(err)
+		}
+		fmt.Println("PrivateKey: " + privateKey)
+		fmt.Println("Credential: " + credential)
+		fmt.Println("-----------------------")
+		fmt.Println("      Lazy-Config      ")
+		fmt.Println("-----------------------")
+		fmt.Printf("[Server] users: [{key: \"%s\"}]\n", credential)
+		fmt.Printf("[Client] key: \"%s\"\n", privateKey)
 	}
 }

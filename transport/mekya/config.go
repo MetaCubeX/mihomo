@@ -14,3 +14,10 @@ type Config struct {
 	MaxSimultaneousWriteConnection int
 	PacketWritingBuffer            int
 }
+
+func (c Config) pollingIntervalInitial() int {
+	if c.PollingIntervalInitial <= 0 {
+		return 200
+	}
+	return c.PollingIntervalInitial
+}

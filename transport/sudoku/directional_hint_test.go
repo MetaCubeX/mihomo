@@ -31,8 +31,7 @@ func TestDirectionalCustomTableRotationHintRoundTrip(t *testing.T) {
 	serverCfg.Key = key
 	serverCfg.AEADMethod = "chacha20-poly1305"
 	serverCfg.Tables = serverTables
-	serverCfg.PaddingMin = 0
-	serverCfg.PaddingMax = 0
+	serverCfg.PaddingRate = 0
 	serverCfg.EnablePureDownlink = true
 	serverCfg.HandshakeTimeoutSeconds = 5
 	serverCfg.DisableHTTPMask = true

@@ -19,8 +19,7 @@ func newHTTPMaskEarlyCodecConfig(cfg *ProtocolConfig, psk string) EarlyCodecConf
 		PSK:                psk,
 		AEAD:               cfg.AEADMethod,
 		EnablePureDownlink: cfg.EnablePureDownlink,
-		PaddingMin:         cfg.PaddingMin,
-		PaddingMax:         cfg.PaddingMax,
+		PaddingMax:         cfg.paddingMax(),
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	. "github.com/metacubex/mihomo/common/convert"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // https://v2.hysteria.network/zh/docs/developers/URI-Scheme/
@@ -41,6 +42,30 @@ func TestConvertsV2Ray_normal(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestConvertsV2Ray_hysteria2AuthUserinfo(t *testing.T) {
+	tests := []struct {
+		name string
+		uri  string
+		auth string
+	}{
+		{"escaped password", "hysteria2://test%20%2B%2F%3A%40%23%3F%25@192.0.2.1:443/#hy2", "test +/:@#?%"},
+		{"userpass", "hy2://user:pass%20word%2B@192.0.2.1:443/#hy2", "user:pass word+"},
+		{"literal percent escape", "hy2://test%252F@192.0.2.1:443/#hy2", "test%2F"},
+		{"literal plus", "hy2://test+value@192.0.2.1:443/#hy2", "test+value"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			proxies, err := ConvertsV2Ray([]byte(tc.uri))
+			if !assert.NoError(t, err) || !assert.Len(t, proxies, 1) {
+				return
+			}
+			assert.Equal(t, tc.auth, proxies[0]["password"])
+			_, err = adapter.ParseProxy(proxies[0])
+			assert.NoError(t, err)
+		})
+	}
+}
+
 func TestConvertsV2Ray_hysteria2PortHopping(t *testing.T) {
 	uri := "hysteria2://letmein@example.com:443,5000-6000/?sni=example.com#hop"
 	proxies, err := ConvertsV2Ray([]byte(uri))
@@ -51,6 +76,25 @@ func TestConvertsV2Ray_hysteria2PortHopping(t *testing.T) {
 
 	_, err = adapter.ParseProxy(proxies[0])
 	assert.NoError(t, err)
+}
+
+func TestConvertsV2Ray_hysteria2PortHoppingIPv6(t *testing.T) {
+	for _, tc := range []struct{ uri, server, port, ports string }{
+		{"hysteria2://letmein@[2001:db8::1]:443,5000-6000/?sni=example.com#hop", "2001:db8::1", "443", "443,5000-6000"},
+		{"hysteria2://letmein@[2001:db8::1]:5000-6000/?sni=example.com#range", "2001:db8::1", "5000", "5000-6000"},
+		{"hysteria2://letmein@[fe80::1%25eth0]:443,5000-6000/?sni=example.com#zone", "fe80::1%eth0", "443", "443,5000-6000"},
+	} {
+		proxies, err := ConvertsV2Ray([]byte(tc.uri))
+		if !assert.NoError(t, err) || !assert.Len(t, proxies, 1) {
+			continue
+		}
+		assert.Equal(t, tc.server, proxies[0]["server"])
+		assert.Equal(t, tc.port, proxies[0]["port"])
+		assert.Equal(t, tc.ports, proxies[0]["ports"])
+
+		_, err = adapter.ParseProxy(proxies[0])
+		assert.NoError(t, err)
+	}
 }
 
 func TestConvertsV2Ray_hysteria2RealmScheme(t *testing.T) {
@@ -328,4 +372,158 @@ func TestConvertsV2RayVmessBase64HTTPRemappedToH2Transport(t *testing.T) {
 
 	_, err = adapter.ParseProxy(proxies[0])
 	assert.NoError(t, err)
+}
+
+// httpupgrade is a ws-opts mode of the ws transport, not a network of its
+// own, so links with type=httpupgrade must become network ws with
+// v2ray-http-upgrade set.
+func TestConvertsV2RayVlessHTTPUpgrade(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		link     string
+		fastOpen bool
+	}{
+		{"without ed", "vless://uuid@example.com:443?security=tls&type=httpupgrade&host=cdn.example.com&path=%2Fup#vless-hu", false},
+		{"with ed", "vless://uuid@example.com:443?security=tls&type=httpupgrade&host=cdn.example.com&path=%2Fup&ed=2048#vless-hu", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			proxies, err := ConvertsV2Ray([]byte(tt.link))
+			assert.Nil(t, err)
+			assert.Len(t, proxies, 1)
+			assert.Equal(t, "ws", proxies[0]["network"])
+
+			wsOpts, ok := proxies[0]["ws-opts"].(map[string]any)
+			assert.True(t, ok)
+			assert.Equal(t, true, wsOpts["v2ray-http-upgrade"])
+			assert.Equal(t, "/up", wsOpts["path"])
+			assert.Equal(t, "cdn.example.com", wsOpts["headers"].(map[string]any)["Host"])
+			if tt.fastOpen {
+				assert.Equal(t, true, wsOpts["v2ray-http-upgrade-fast-open"])
+			} else {
+				assert.NotContains(t, wsOpts, "v2ray-http-upgrade-fast-open")
+			}
+			assert.NotContains(t, wsOpts, "max-early-data")
+
+			_, err = adapter.ParseProxy(proxies[0])
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestConvertsV2RayVlessWSNotHTTPUpgrade(t *testing.T) {
+	proxies, err := ConvertsV2Ray([]byte("vless://uuid@example.com:443?security=tls&type=ws&host=cdn.example.com&path=%2Fws&ed=2048#vless-ws"))
+	assert.Nil(t, err)
+	assert.Len(t, proxies, 1)
+	assert.Equal(t, "ws", proxies[0]["network"])
+	wsOpts := proxies[0]["ws-opts"].(map[string]any)
+	assert.NotContains(t, wsOpts, "v2ray-http-upgrade")
+	assert.Equal(t, 2048, wsOpts["max-early-data"])
+}
+
+func TestConvertsV2RayVmessBase64HTTPUpgrade(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		path     string
+		fastOpen bool
+	}{
+		{"without ed", "/up", false},
+		{"with ed", "/up?ed=2048", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			payload := `{"v":"2","ps":"vmess-hu","add":"server.example.com","port":"443",` +
+				`"id":"b831381d-6324-4d53-ad4f-8cda48b30811","aid":"0","scy":"auto",` +
+				`"net":"httpupgrade","type":"none","host":"cdn.example.com","path":"` + tt.path + `","tls":"tls"}`
+			vmessTest := "vmess://" + base64.StdEncoding.EncodeToString([]byte(payload))
+
+			proxies, err := ConvertsV2Ray([]byte(vmessTest))
+			assert.Nil(t, err)
+			assert.Len(t, proxies, 1)
+			assert.Equal(t, "ws", proxies[0]["network"])
+
+			wsOpts, ok := proxies[0]["ws-opts"].(map[string]any)
+			assert.True(t, ok)
+			assert.Equal(t, true, wsOpts["v2ray-http-upgrade"])
+			assert.Equal(t, "/up", wsOpts["path"])
+			assert.Equal(t, map[string]any{"Host": "cdn.example.com"}, wsOpts["headers"])
+			if tt.fastOpen {
+				assert.Equal(t, true, wsOpts["v2ray-http-upgrade-fast-open"])
+			} else {
+				assert.NotContains(t, wsOpts, "v2ray-http-upgrade-fast-open")
+			}
+			assert.NotContains(t, wsOpts, "max-early-data")
+
+			_, err = adapter.ParseProxy(proxies[0])
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestConvertsV2RayTrojanHTTPUpgrade(t *testing.T) {
+	proxies, err := ConvertsV2Ray([]byte("trojan://secret@example.com:443?security=tls&type=httpupgrade&host=cdn.example.com&path=%2Fup#trojan-hu"))
+	assert.Nil(t, err)
+	assert.Len(t, proxies, 1)
+	assert.Equal(t, "ws", proxies[0]["network"])
+
+	wsOpts, ok := proxies[0]["ws-opts"].(map[string]any)
+	assert.True(t, ok)
+	assert.Equal(t, true, wsOpts["v2ray-http-upgrade"])
+	assert.Equal(t, "/up", wsOpts["path"])
+	headers, ok := wsOpts["headers"].(map[string]any)
+	assert.True(t, ok)
+	assert.Equal(t, "cdn.example.com", headers["Host"])
+
+	_, err = adapter.ParseProxy(proxies[0])
+	assert.NoError(t, err)
+}
+
+func TestConvertsV2RayTrojanWSHost(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		link string
+		host any
+	}{
+		{"with host", "trojan://secret@192.0.2.1:443?security=tls&type=ws&host=cdn.example.com&path=%2Fws#trojan-ws", "cdn.example.com"},
+		{"host and sni", "trojan://secret@192.0.2.1:443?security=tls&sni=front.example.com&type=ws&host=cdn.example.com&path=%2Fws#trojan-ws", "cdn.example.com"},
+		{"without host", "trojan://secret@192.0.2.1:443?security=tls&type=ws&path=%2Fws#trojan-ws", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			proxies, err := ConvertsV2Ray([]byte(tt.link))
+			require.NoError(t, err)
+			require.Len(t, proxies, 1)
+			assert.Equal(t, "ws", proxies[0]["network"])
+
+			wsOpts, ok := proxies[0]["ws-opts"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, "/ws", wsOpts["path"])
+			headers, ok := wsOpts["headers"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, tt.host, headers["Host"])
+
+			_, err = adapter.ParseProxy(proxies[0])
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestConvertsV2RaySSLegacyBase64(t *testing.T) {
+	plain := "aes-256-gcm:~~~~@192.0.2.1:8888"
+	for name, enc := range map[string]*base64.Encoding{
+		"padded":       base64.StdEncoding,
+		"unpadded":     base64.RawStdEncoding,
+		"url-padded":   base64.URLEncoding,
+		"url-unpadded": base64.RawURLEncoding,
+	} {
+		t.Run(name, func(t *testing.T) {
+			proxies, err := ConvertsV2Ray([]byte("ss://" + enc.EncodeToString([]byte(plain)) + "#ss-legacy"))
+			require.NoError(t, err)
+			require.Len(t, proxies, 1)
+			assert.Equal(t, "192.0.2.1", proxies[0]["server"])
+			assert.Equal(t, "8888", proxies[0]["port"])
+			assert.Equal(t, "aes-256-gcm", proxies[0]["cipher"])
+			assert.Equal(t, "~~~~", proxies[0]["password"])
+
+			_, err = adapter.ParseProxy(proxies[0])
+			assert.NoError(t, err)
+		})
+	}
 }
