@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -119,6 +120,86 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 			}
 
 			proxies = append(proxies, hysteria2)
+
+		case "tsubasa":
+			u, err := url.Parse(line)
+			if err != nil || u.Hostname() == "" || u.User == nil {
+				continue
+			}
+			if port, err := strconv.ParseUint(u.Port(), 10, 16); err != nil || port == 0 {
+				continue
+			}
+			password := u.User.Username()
+			if suffix, ok := u.User.Password(); ok {
+				password += ":" + suffix
+			}
+			query := u.Query()
+			if password == "" || query.Get("via") != "" {
+				continue
+			}
+			look := strings.ToLower(query.Get("look"))
+			switch strings.ToLower(query.Get("transport")) {
+			case "", "udp", "faketcp-auto":
+			case "tcp":
+				// Legacy links used tcp/tls for what is now QUIC over UDP.
+				if look == "tls" {
+					look = "quic"
+				}
+			default:
+				continue
+			}
+			tsubasa := map[string]any{
+				"type":     scheme,
+				"server":   u.Hostname(),
+				"port":     u.Port(),
+				"password": password,
+				"udp":      true,
+			}
+			switch strings.ToLower(query.Get("obfs")) {
+			case "", "none":
+			case "tls":
+				if look != "" {
+					continue
+				}
+				// Like yamabiko, let the transport choose the obfs prefix.
+				tsubasa["obfs"] = true
+			default:
+				continue
+			}
+			if look != "" {
+				if look != "quic" {
+					continue
+				}
+				tsubasa["look"] = look
+				if sni := query.Get("sni"); sni != "" {
+					tsubasa["look-name"] = sni
+				}
+				if strings.EqualFold(query.Get("hello"), "browser") {
+					tsubasa["hello"] = "browser"
+				}
+			}
+			if also := query.Get("also"); also != "" {
+				addresses := strings.Split(also, ",")
+				valid := true
+				for _, address := range addresses {
+					if _, err := netip.ParseAddr(address); err != nil {
+						if addr, err := netip.ParseAddrPort(address); err != nil || addr.Port() == 0 {
+							valid = false
+							break
+						}
+					}
+				}
+				if !valid {
+					continue
+				}
+				tsubasa["also"] = addresses
+			}
+			name := u.Fragment
+			if name == "" {
+				name = u.Host
+			}
+			tsubasa["name"] = uniqueName(names, name)
+			proxies = append(proxies, tsubasa)
 
 		case "tuic":
 			// A temporary unofficial TUIC share link standard
