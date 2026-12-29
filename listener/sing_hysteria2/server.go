@@ -23,6 +23,7 @@ import (
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/ntp"
 	"github.com/metacubex/mihomo/transport/tuic/common"
+	webrtcobfs "github.com/metacubex/mihomo/transport/webrtc-obfs"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httputil"
@@ -102,6 +103,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 	var salamanderPassword string
 	var geckoPassword string
 	var geckoMinPacketSize, geckoMaxPacketSize int
+	var webrtcSecret string
 	if len(config.Obfs) > 0 {
 		if config.ObfsPassword == "" {
 			return nil, errors.New("missing obfs password")
@@ -113,6 +115,8 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 			geckoPassword = config.ObfsPassword
 			geckoMinPacketSize = config.ObfsMinPacketSize
 			geckoMaxPacketSize = config.ObfsMaxPacketSize
+		case "webrtc":
+			webrtcSecret = webrtcobfs.DeriveSTUNSecret(config.ObfsPassword)
 		default:
 			return nil, fmt.Errorf("unknown obfs type: %s", config.Obfs)
 		}
@@ -258,6 +262,13 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 
 		if err := sockopt.UDPReuseaddr(ul); err != nil {
 			log.Warnln("Failed to Reuse UDP Address: %s", err)
+		}
+
+		if webrtcSecret != "" {
+			ul = webrtcobfs.WrapServerPacketConnWithConfig(ul, webrtcobfs.ServerConfig{
+				Strict:      true,
+				STUNSecrets: []string{webrtcSecret},
+			})
 		}
 
 		sl.udpListeners = append(sl.udpListeners, ul)
