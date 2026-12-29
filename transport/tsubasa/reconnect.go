@@ -212,7 +212,6 @@ func (s *session) replaceLink(c *Client, fresh *session, now time.Time, updated 
 	s.resumeStreams(now)
 	s.announceMove(now)
 	s.startPaths(c)
-	s.writable.wake()
 }
 
 // A full token on a newly authenticated server link can name an existing
@@ -253,7 +252,7 @@ func (s *session) continueStream(token uint32, p streamPacket, now time.Time) bo
 	s.inheritLink(old)
 	s.stopWriters()
 	old.linkState = s.linkState
-	old.inbox.bind(m)
+	old.inbox.bind(old)
 	s.paths = [maxPaths]*udpPath{}
 	server.mu.Unlock()
 	s.shutdown(errSessionClosed)
@@ -326,6 +325,8 @@ func (s *session) resumeStreams(now time.Time) {
 		m.tx.backoff, m.tx.probes = 0, 0
 	}
 	s.previous.detach()
+	// A datagram writer may still be waiting for room on the old link.
+	s.writable.wake()
 	s.reschedule()
 }
 

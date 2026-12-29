@@ -2,6 +2,7 @@ package tsubasa
 
 import (
 	"bytes"
+	"encoding/binary"
 	"time"
 )
 
@@ -185,7 +186,6 @@ func (c *Conn) sendDatagram(b []byte) (bool, error) {
 		c.reschedule()
 		return true, nil
 	}
-	header := appendInts(be.AppendUint32([]byte{datagramMarker}, c.token), c.id)
 	// QUIC performs path MTU discovery through loss. Never turn one of
 	// its probes into a fragmented success (wire v2, §5.13).
 	if len(b) > quicMinInitialSize && b[0]&quicFixedBit != 0 {
@@ -193,19 +193,33 @@ func (c *Conn) sendDatagram(b []byte) (bool, error) {
 			return true, nil
 		}
 	}
+	var prefix [1 + 4 + binary.MaxVarintLen64]byte // marker, token, stream ID
+	prefix[0] = datagramMarker
+	header := appendInts(be.AppendUint32(prefix[:1], c.token), c.id)
 	total := len(header) + len(b)
-	hdr, size := c.datagramSize(total)
-	if size <= 0 {
+	frameHeader, chunk := c.datagramSize(total)
+	if chunk <= 0 {
 		return false, ErrDatagramTooLarge
 	}
-	required := (total + size - 1) / size
+	required := (total + chunk - 1) / chunk
 	if required > maxFragments {
 		return false, ErrDatagramTooLarge
+	}
+	// Drain older fragments first. Never number another datagram while
+	// all usable paths are full, even if the session queue has room.
+	if len(c.out) != 0 {
+		c.dispatch(c.session)
+	}
+	if c.datagramPaths() == 0 {
+		return false, nil
 	}
 	if c.group != nil {
 		k := c.group.size
 		groups := (min(len(c.group.packets), k-1) + required + k - 1) / k
 		required += groups * max(minBurstRepairs, c.group.redundancy)
+	} else if c.along == nil {
+		// At least the first fragment goes straight to a path writer.
+		required--
 	}
 	// A large legacy FEC group can emit more repairs than the default
 	// queue holds. Admit the entire datagram before numbering it.
@@ -215,51 +229,71 @@ func (c *Conn) sendDatagram(b []byte) (bool, error) {
 	if required > cap(c.out)-len(c.out) {
 		return false, nil
 	}
-	payload := append(header, b...)
-	d := &c.datagrams
-	seq := d.sendSeq
-	d.sendSeq++
+	c.sendDatagramFrames(header, b, frameHeader, chunk)
+	return true, nil
+}
+
+func (s *session) sendDatagramFrames(header, b []byte, frameHeader, chunk int) {
+	seq := s.sendSeq
+	s.sendSeq++
+	total := len(header) + len(b)
+	protected := s.along != nil || s.group != nil
 	var frames [][]byte
-	if hdr == shortDataHeaderSize {
-		frames = append(frames, append(append24([]byte{frameShortData}, seq), payload...))
-	} else if hdr == dataHeaderSize {
-		p := be.AppendUint16([]byte{frameData}, uint16(total))
-		p = be.AppendUint32(p, seq)
-		frames = append(frames, append(p, payload...))
-	} else {
-		for off := 0; off < total; off += size {
-			end := off + size
-			if end > total {
-				end = total
-			}
-			p := be.AppendUint16([]byte{frameFragment}, uint16(seq))
+	for off := 0; off < total; off += chunk {
+		n := min(chunk, total-off)
+		var path *udpPath
+		if !protected {
+			path = s.pickPath()
+		}
+		var p []byte
+		var buf *packetBuffer
+		if path != nil {
+			buf = s.buffers.get(frameHeader + n)
+			p = buf.data
+		} else {
+			p = make([]byte, 0, frameHeader+n)
+		}
+		switch frameHeader {
+		case shortDataHeaderSize:
+			p = append24(append(p, frameShortData), seq)
+		case dataHeaderSize:
+			p = be.AppendUint16(append(p, frameData), uint16(total))
+			p = be.AppendUint32(p, seq)
+		case fragmentHeaderSize:
+			p = be.AppendUint16(append(p, frameFragment), uint16(seq))
 			p = be.AppendUint32(p, seq)
 			p = be.AppendUint16(p, uint16(off))
 			p = be.AppendUint16(p, uint16(total))
-			frames = append(frames, appendVector(p, payload[off:end]))
+			p = be.AppendUint16(p, uint16(n))
 		}
-	}
-	// The encoded length is part of each FEC symbol. Include the padding
-	// before computing parity, exactly as the receiver sees the source.
-	if hdr != shortDataHeaderSize && c.avoidHigh != 0 {
-		overhead, top := c.datagramBudget()
-		for i, frame := range frames {
-			if c.avoidHigh < top && c.inWindow(overhead+len(frame)) {
-				frames[i] = extendSymbol(frame, c.avoidHigh+1-overhead)
+		// Read the stream header and payload as one message without first
+		// copying them into a second, contiguous datagram.
+		k := min(len(header), n)
+		p = append(append(p, header[:k]...), b[:n-k]...)
+		header, b = header[k:], b[n-k:]
+
+		// Padding is part of the symbol covered by parity.
+		if frameHeader != shortDataHeaderSize && s.avoidHigh != 0 {
+			overhead, top := s.datagramBudget()
+			if s.avoidHigh < top && s.inWindow(overhead+len(p)) {
+				p = extendSymbol(p, s.avoidHigh+1-overhead)
 			}
 		}
-	}
-	switch {
-	case c.along != nil:
-		c.sendProtected(frames, time.Now())
-	case c.group != nil:
-		c.group.send(c.session, frames, total, time.Now())
-	default:
-		for _, p := range frames {
-			c.emit(p)
+		switch {
+		case protected:
+			frames = append(frames, p)
+		case path != nil:
+			s.queueFrame(path, outboundFrame{data: p, buffer: buf, cost: len(p) + s.wire.sealedOverhead()})
+		default:
+			// The remaining fragments already have space reserved.
+			s.emit(p)
 		}
 	}
-	return true, nil
+	if s.along != nil {
+		s.sendProtected(frames, time.Now())
+	} else if s.group != nil {
+		s.group.send(s, frames, total, time.Now())
+	}
 }
 
 func (d *datagrams) expire(now time.Time) {

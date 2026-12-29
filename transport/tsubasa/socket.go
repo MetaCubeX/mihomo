@@ -103,12 +103,17 @@ func (s *session) writePath(p *udpPath, queue <-chan outboundFrame) {
 			link = d.old
 		}
 		if link.paths[p.id] != p || s.closed != nil && !s.ending {
+			frame.buffer.release()
 			s.mu.Unlock()
 			return
 		}
 		w := &p.writes
 		if w.queue == queue {
-			if p.full() || link.stalled&(1<<p.id) != 0 {
+			full := p.full()
+			if full {
+				link.writable.wake()
+			}
+			if full || link.stalled&(1<<p.id) != 0 {
 				s.reschedule()
 			}
 			w.pending--
@@ -118,6 +123,7 @@ func (s *session) writePath(p *udpPath, queue <-chan outboundFrame) {
 			}
 		}
 		b := link.prepare(buf, p, frame)
+		frame.buffer.release()
 		s.mu.Unlock()
 		if b == nil {
 			continue

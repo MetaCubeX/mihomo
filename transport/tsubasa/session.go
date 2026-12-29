@@ -35,6 +35,7 @@ type Handler func(network, address string, conn *Conn)
 
 type outboundFrame struct {
 	data      []byte
+	buffer    *packetBuffer
 	path      *udpPath // nil lets the scheduler choose at send time
 	stream    *mux     // only for numbered stream packets
 	cost      int
@@ -46,7 +47,8 @@ type outboundFrame struct {
 
 type session struct {
 	mu        sync.Mutex
-	inbox     serverInbox
+	inbox     packetInbox
+	buffers   packetBuffers
 	config    Config
 	identity  *credentials
 	line      rateLine
@@ -147,6 +149,7 @@ func newSession(w *wire, c Config, local, remote net.Addr) *session {
 	}
 	return &session{
 		config:   c,
+		buffers:  packetBuffers{limit: c.limits().conn / 8},
 		identity: w.credentials,
 		local:    local,
 		schedule: make(chan struct{}, 1),
@@ -224,9 +227,8 @@ func (s *session) shutdown(err error) {
 		return
 	}
 	s.closed = err
-	if s.server != nil {
-		s.inbox.bind(nil)
-	}
+	s.inbox.bind(nil)
+	s.buffers = packetBuffers{}
 	s.finishDrain()
 	if s.plan != nil {
 		s.plan.cancel()
@@ -285,9 +287,7 @@ func (s *session) run() {
 	streamsFirst := false
 	for {
 		s.mu.Lock()
-		if s.server != nil {
-			s.processPackets()
-		}
+		s.processPackets()
 		now := time.Now()
 		next := now.Add(s.tick(now))
 		if s.closed != nil {
@@ -466,6 +466,7 @@ func (s *session) tick(now time.Time) time.Duration {
 	sweep := now.Sub(s.lastSweep) >= time.Second
 	if sweep {
 		s.lastSweep = now
+		s.trimBuffers(now)
 		s.datagrams.expire(now)
 		if s.wire.caps&capWaits == 0 && now.Sub(s.lastRead) > idleTimeout {
 			for _, m := range s.muxes {
@@ -483,7 +484,6 @@ func (s *session) tick(now time.Time) time.Duration {
 	next = s.tendFlows(now, next)
 	if s.resting(now) {
 		if sweep {
-			s.inbox.rest()
 			for _, m := range s.muxes {
 				m.expire(now)
 			}
@@ -566,10 +566,15 @@ func (s *session) receive(b []byte, remote net.Addr, listener net.PacketConn) bo
 		return s.processKEM(plain)
 	}
 	s.kem = nil
-	return s.receivePacket(plain, path, n, fresh, remote, listener, now)
+	// This first packet bypassed the inbox. Subsequent stream packets
+	// already run in the session loop and need no second wake-up.
+	s.reschedule()
+	return s.receivePacket(receivedPacket{plain: plain, path: path, number: n, fresh: fresh, remote: remote, at: now}, listener)
 }
 
-func (s *session) receivePacket(plain []byte, path byte, n uint64, fresh bool, remote net.Addr, listener net.PacketConn, now time.Time) bool {
+func (s *session) receivePacket(packet receivedPacket, listener net.PacketConn) bool {
+	plain, path, n := packet.plain, packet.path, packet.number
+	fresh, remote, now := packet.fresh, packet.remote, packet.at
 	p := s.paths[path]
 	if fresh && listener != nil && (p == nil || p.listener != listener || !sameAddr(p.remote, remote)) {
 		p = s.acceptPath(path, remote, listener, now)
@@ -663,7 +668,7 @@ func (s *session) receivePacket(plain []byte, path byte, n uint64, fresh bool, r
 	case frameProbe:
 		s.receivedProbe(body)
 	case frameStream, frameShortStream:
-		s.receiveStream(path, kind, body, now)
+		s.receiveStream(path, kind, body, now, packet.buffer)
 	case frameData, frameShortData, frameFragment:
 		if s.wire.caps&capDatagramPacket != 0 {
 			s.receiveData(kind, body, now)
@@ -682,7 +687,7 @@ func (s *session) receivePacket(plain []byte, path byte, n uint64, fresh bool, r
 	return true
 }
 
-func (s *session) receiveStream(path, kind byte, b []byte, now time.Time) {
+func (s *session) receiveStream(path, kind byte, b []byte, now time.Time, buf *packetBuffer) {
 	r := cursor{b: b}
 	var token uint32
 	var data []byte
@@ -713,7 +718,7 @@ func (s *session) receiveStream(path, kind byte, b []byte, now time.Time) {
 	if !ok {
 		return
 	}
-	p.path = path
+	p.path, p.buffer = path, buf
 	m := s.muxes[token]
 	if m == nil {
 		if s.wire.client || p.gone || token == s.lastToken && now.Before(s.tokenUntil) {

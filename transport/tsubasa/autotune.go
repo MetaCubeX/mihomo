@@ -113,7 +113,9 @@ func (s *session) autotune(now, next time.Time) time.Time {
 		t.base, t.next = current, earlier(t.until, now.Add(prefixCheck))
 	}
 	if mode != s.wire.mode {
+		s.inbox.mu.Lock()
 		s.wire.mode = mode
+		s.inbox.mu.Unlock()
 		s.updateMTU()
 	}
 	return earlier(next, t.next)

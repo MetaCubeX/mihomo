@@ -124,6 +124,7 @@ func (s *session) startClient(c *Client) {
 }
 
 func (s *session) startPaths(c *Client) {
+	s.inbox.bind(s)
 	ctx, cancel := context.WithCancel(c.ctx)
 	now := time.Now()
 	s.plan = &pathPlan{
@@ -156,12 +157,12 @@ func (s *session) startPaths(c *Client) {
 		if p != nil {
 			s.probe(p)
 			s.workers.Add(1)
-			go s.readPath(p)
+			go s.readPath(p, s.wire)
 		}
 	}
 }
 
-func (s *session) readPath(p *udpPath) {
+func (s *session) readPath(p *udpPath, w *wire) {
 	defer s.workers.Done()
 	buf := make([]byte, maxPacketSize)
 	for {
@@ -173,7 +174,15 @@ func (s *session) readPath(p *udpPath) {
 			s.lostPath(p, err)
 			return
 		}
-		s.receive(buf[:n], nil, nil)
+		// This reader can outlive a link replacement.
+		q := &s.inbox
+		q.mu.Lock()
+		if q.wire == nil {
+			q.mu.Unlock()
+			return
+		}
+		s.queuePacket(receivedPacket{wire: w}, buf[:n])
+		q.mu.Unlock()
 	}
 }
 
@@ -543,8 +552,8 @@ func (s *session) openPath(id byte, target netip.AddrPort, purpose pathPurpose, 
 	plan.hop.latest = now
 	s.probe(p)
 	s.workers.Add(1)
+	go s.readPath(p, s.wire)
 	s.mu.Unlock()
-	go s.readPath(p)
 	if old != nil {
 		_ = old.conn.Close()
 	}

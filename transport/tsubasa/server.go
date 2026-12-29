@@ -289,56 +289,6 @@ func (e *endpoint) sweep(now time.Time) {
 	e.trimResting(now, false)
 }
 
-// Keep the shared socket reading while a session encodes or recovers
-// a stripe. Only authenticated packets of an established link can queue.
-// The session lock may be followed by the inbox lock, never the reverse.
-type serverInbox struct {
-	mu      sync.Mutex
-	wire    *wire
-	limit   uint64
-	waiting []receivedPacket
-	bytes   uint64
-
-	// The session takes a whole slice, then processes up to receiveTurn
-	// packets at a time without holding the inbox lock.
-	batch []receivedPacket
-	next  int
-}
-
-type receivedPacket struct {
-	wire   *wire
-	from   *endpoint
-	remote net.Addr
-	at     time.Time
-	plain  []byte
-	number uint64
-	path   byte
-	fresh  bool
-}
-
-// Bind after the first stream confirms the link and on migration. Queued
-// packets retain their original link until it finishes draining.
-func (q *serverInbox) bind(m *mux) {
-	q.mu.Lock()
-	if m == nil {
-		q.wire = nil
-		q.waiting, q.batch = nil, nil
-		q.bytes, q.next = 0, 0
-	} else {
-		q.wire, q.limit = m.wire, m.limits.conn
-	}
-	q.mu.Unlock()
-}
-
-func (q *serverInbox) rest() {
-	q.mu.Lock()
-	if len(q.waiting) == 0 && q.next == len(q.batch) {
-		q.waiting, q.batch = nil, nil
-		q.next = 0
-	}
-	q.mu.Unlock()
-}
-
 func (e *endpoint) receive(s *session, id uint32, b []byte, remote net.Addr) bool {
 	q := &s.inbox
 	q.mu.Lock()
@@ -348,52 +298,7 @@ func (e *endpoint) receive(s *session, id uint32, b []byte, remote net.Addr) boo
 		return s.receive(b, remote, e.pc)
 	}
 	defer q.mu.Unlock()
-	now := time.Now()
-	plain, path, n, fresh := q.wire.open(b)
-	if plain == nil {
-		return false
-	}
-	// A fixed packet count can turn a burst inside the advertised window
-	// into loss and more repairs. Also bound the number of tiny packets.
-	if q.bytes+uint64(len(plain)) > q.limit || len(q.waiting) >= receiveSpan {
-		return true
-	}
-	q.waiting = append(q.waiting, receivedPacket{
-		wire: q.wire, from: e, remote: remote, at: now,
-		plain: plain, number: n, path: path, fresh: fresh,
-	})
-	q.bytes += uint64(len(plain))
-	if len(q.waiting) == 1 {
-		s.reschedule()
-	}
-	return true
-}
-
-func (s *session) processPackets() {
-	q := &s.inbox
-	for i := 0; i < receiveTurn && s.closed == nil; i++ {
-		if q.next == len(q.batch) {
-			q.mu.Lock()
-			q.batch, q.waiting = q.waiting, q.batch[:0]
-			q.bytes, q.next = 0, 0
-			q.mu.Unlock()
-			if len(q.batch) == 0 {
-				return
-			}
-		}
-		p := q.batch[q.next]
-		q.batch[q.next] = receivedPacket{}
-		q.next++
-		if p.from.closed.Load() {
-			continue
-		}
-		if p.wire == s.wire {
-			s.receivePacket(p.plain, p.path, p.number, p.fresh, p.remote, p.from.pc, p.at)
-		} else if d := s.drain; d != nil && p.wire == d.old.wire {
-			s.latePacket(p.plain, p.path, p.at)
-		}
-	}
-	s.reschedule()
+	return s.queuePacket(receivedPacket{wire: q.wire, from: e, remote: remote}, b)
 }
 
 func (e *endpoint) deliver(id uint32, mode wireMode, keys *credentials, b []byte, addr net.Addr) bool {

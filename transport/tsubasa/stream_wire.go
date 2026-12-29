@@ -89,6 +89,7 @@ type streamParity struct {
 type streamPacket struct {
 	path   byte
 	brief  bool
+	buffer *packetBuffer
 	ack    *tally
 	gone   bool
 	copied bool

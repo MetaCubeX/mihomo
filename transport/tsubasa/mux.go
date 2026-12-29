@@ -78,7 +78,7 @@ func (s *session) newMux(token uint32) *mux {
 		m.sendReliable(appendInts([]byte{streamWindows}, limits.initial, limits.conn))
 	}
 	if s.server != nil {
-		s.inbox.bind(m)
+		s.inbox.bind(s)
 		m.measured.from = addrPort(s.remote).Addr()
 		if p := s.paths[s.steady]; p != nil && p.tx.rate.resume == nil && !p.tx.rate.filled {
 			p.tx.rate.resume = s.server.resumeRate(s.identity, m.measured.from, time.Now())
@@ -98,6 +98,9 @@ func (m *mux) stop(err error) {
 		return
 	}
 	m.err = err
+	for _, p := range m.input {
+		p.buffer.release()
+	}
 	m.input = nil
 	m.saveRate(time.Now())
 	m.remember()
@@ -221,10 +224,8 @@ func (m *mux) queueInput(p streamPacket) {
 	if m.err != nil || len(m.input) >= receiveSpan {
 		return
 	}
+	p.buffer.retain()
 	m.input = append(m.input, p)
-	if len(m.input) == 1 {
-		m.reschedule()
-	}
 }
 
 func (m *mux) processInput(now time.Time) {
@@ -233,6 +234,7 @@ func (m *mux) processInput(now time.Time) {
 		p := m.input[i]
 		m.input[i] = streamPacket{}
 		m.handle(p, now)
+		p.buffer.release()
 		if m.err != nil {
 			return
 		}
@@ -262,7 +264,7 @@ func (m *mux) handle(p streamPacket, now time.Time) {
 	} else if path := m.paths[p.path]; path != nil && path.tx.rtt > 0 {
 		m.rx.trip = path.tx.rtt
 	}
-	for _, f := range m.rx.accept(p, now) {
+	for i, f := range m.rx.accept(p, now) {
 		if m.err != nil {
 			return
 		}
@@ -295,7 +297,12 @@ func (m *mux) handle(p streamPacket, now time.Time) {
 			}
 		case streamData:
 			if c := m.peerStream(f.id); c != nil {
-				c.receive(f.offset, f.data, f.fin)
+				// Recovered frames follow the received ones and own their data.
+				var buf *packetBuffer
+				if i < len(p.frames) {
+					buf = p.buffer
+				}
+				c.receive(f.offset, f.data, f.fin, buf)
 				if c.pc != nil && f.fin {
 					c.closeWrite()
 					c.finish(net.ErrClosed)
@@ -331,6 +338,7 @@ func (m *mux) peerReset(id uint64, code byte) {
 		// filled. The reader still owns the contiguous bytes and datagrams.
 		m.consume(c.high - c.read)
 		for n := len(c.segments); n > 0 && c.segments[n-1].offset >= c.contiguous; n-- {
+			c.segments[n-1].buffer.release()
 			c.segments[n-1] = segment{}
 			c.segments = c.segments[:n-1]
 		}

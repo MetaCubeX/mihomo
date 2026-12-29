@@ -514,12 +514,17 @@ func (turn *sendTurn) nextFrame(now time.Time, next *time.Time) outboundFrame {
 	if p.repair == nil && need == 0 && t.backlog < size {
 		capacity = min(size, head+t.backlog+streamFrameOverhead+memberRoom)
 	}
-	frame := make([]byte, streamHeaderSize, streamHeaderSize+prefix+capacity)
+	buf := m.buffers.get(streamHeaderSize + prefix + capacity)
+	frame := buf.data[:streamHeaderSize]
 	if len(report) > 0 {
 		frame = appendReport(frame, report)
 	}
 	own, member, data := m.packetBody(frame[len(frame):], p, size-reserved, now)
 	frame = append(frame, own...)
+	buf.data = frame
+	if member != nil {
+		member.buffers = append(member.buffers, buf.retain())
+	}
 	b := frame[streamHeaderSize:]
 	if len(report) > 0 {
 		m.reported(now, p.lane, reports)
@@ -544,5 +549,5 @@ func (turn *sendTurn) nextFrame(now time.Time, next *time.Time) outboundFrame {
 	if p.duplicate && member != nil && !member.brief {
 		m.copyShort(report, own, p.lane, speed, now)
 	}
-	return outboundFrame{data: m.putStreamHeader(frame), path: p.lane.udpPath, stream: m, reports: reports, filler: !data, cost: cost}
+	return outboundFrame{data: m.putStreamHeader(frame), buffer: buf, path: p.lane.udpPath, stream: m, reports: reports, filler: !data, cost: cost}
 }

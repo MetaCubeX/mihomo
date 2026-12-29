@@ -133,10 +133,11 @@ func (s *session) receiveLate(packet []byte, now time.Time) bool {
 		return false
 	}
 	plain, path, _, _ := d.old.wire.open(packet)
-	return s.latePacket(plain, path, now)
+	return s.latePacket(receivedPacket{plain: plain, path: path, at: now})
 }
 
-func (s *session) latePacket(plain []byte, path byte, now time.Time) bool {
+func (s *session) latePacket(packet receivedPacket) bool {
+	plain, path, now := packet.plain, packet.path, packet.at
 	d := s.drain
 	old := d.old
 	body, _, ok := splitFrame(plain)
@@ -149,7 +150,7 @@ func (s *session) latePacket(plain []byte, path byte, now time.Time) bool {
 		// A late packet can only belong to a connection still open.
 		if old.paths[path] != nil && (kind == frameShortStream ||
 			len(body) >= streamHeaderSize-1 && old.muxes[be.Uint32(body[2:])] != nil) {
-			old.receiveStream(path, kind, body, now)
+			old.receiveStream(path, kind, body, now, packet.buffer)
 		}
 	case frameNack:
 		old.answerNack(body, now)

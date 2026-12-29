@@ -66,6 +66,7 @@ func waitFor(ch <-chan struct{}, deadline time.Time) error {
 type segment struct {
 	offset uint64
 	data   []byte
+	buffer *packetBuffer
 }
 
 // Keep queued writes in pooled blocks so refilling a partially drained
@@ -165,7 +166,7 @@ func (c *Conn) RemoteAddr() net.Addr {
 	return c.remote
 }
 
-func (c *Conn) receive(offset uint64, data []byte, fin bool) {
+func (c *Conn) receive(offset uint64, data []byte, fin bool, buf *packetBuffer) {
 	end := offset + uint64(len(data))
 	if len(data) > 0 {
 		c.answer = 0
@@ -203,6 +204,8 @@ func (c *Conn) receive(offset uint64, data []byte, fin bool) {
 		}
 		if at < n && c.segments[at].offset == offset {
 			if len(c.segments[at].data) < len(data) {
+				c.segments[at].buffer.release()
+				c.segments[at].buffer = buf.retain()
 				c.segments[at].data = data
 			}
 		} else if n >= maxStreamSegments {
@@ -211,7 +214,7 @@ func (c *Conn) receive(offset uint64, data []byte, fin bool) {
 		} else {
 			c.segments = append(c.segments, segment{})
 			copy(c.segments[at+1:], c.segments[at:])
-			c.segments[at] = segment{offset: offset, data: data}
+			c.segments[at] = segment{offset: offset, data: data, buffer: buf.retain()}
 		}
 		if offset <= c.contiguous && end > c.contiguous {
 			c.contiguous = end
@@ -304,6 +307,7 @@ func (c *Conn) readBytes(b []byte) int {
 				break
 			}
 		}
+		s.buffer.release()
 		*s = segment{}
 		c.segments = c.segments[1:]
 	}
@@ -322,7 +326,7 @@ func (c *Conn) Write(b []byte) (int, error) {
 	return c.write(b)
 }
 
-// UDP writers share the session queue. A TCP writer waits only for space
+// UDP writers share the available paths. A TCP writer waits only for space
 // in its own stream, even when other streams on the same mux are busy.
 func (c *Conn) writeSignal() *signal {
 	if c.udp {
@@ -408,6 +412,9 @@ func (c *Conn) closeRead() {
 		if c.pc == nil {
 			c.queuedBytes -= c.packetBytes + len(c.packets)*packetCost
 			c.packets, c.packetBytes = nil, 0
+		}
+		for _, seg := range c.segments {
+			seg.buffer.release()
 		}
 		c.segments = nil
 		if c.closed == nil {

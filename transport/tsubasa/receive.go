@@ -1,6 +1,7 @@
 package tsubasa
 
 import (
+	"bytes"
 	"sort"
 	"time"
 )
@@ -12,6 +13,7 @@ type inputStripe struct {
 	brief      bool
 	sources    [][]byte
 	repairs    []repair
+	buffers    []*packetBuffer
 	count      int
 	span       uint64
 	whole      bool // true when the code uses one symbol per packet
@@ -23,7 +25,14 @@ func (g *inputStripe) complete() bool {
 	return g.count > 0 && g.held == g.count
 }
 
-func (g *inputStripe) add(index int, data []byte) {
+func (g *inputStripe) release() {
+	for _, b := range g.buffers {
+		b.release()
+	}
+	g.buffers, g.sources, g.repairs, g.size = nil, nil, nil, 0
+}
+
+func (g *inputStripe) add(index int, data []byte, buf *packetBuffer) {
 	if g.complete() || g.count != 0 && index >= g.count {
 		return
 	}
@@ -32,6 +41,9 @@ func (g *inputStripe) add(index int, data []byte) {
 	}
 	if g.sources[index] == nil {
 		g.sources[index] = data
+		if buf != nil {
+			g.buffers = append(g.buffers, buf.retain())
+		}
 		g.size += len(data)
 		g.held++
 	}
@@ -63,7 +75,9 @@ func (g *inputStripe) addRepair(p *streamParity) {
 			return
 		}
 	}
-	g.repairs = append(g.repairs, p.repair)
+	// A repair can ride in a member of another stripe. Keep just the
+	// equation so either stripe can release its packets independently.
+	g.repairs = append(g.repairs, repair{seed: p.seed, data: bytes.Clone(p.data)})
 	g.size += len(p.data)
 }
 
@@ -156,6 +170,7 @@ func (r *receiver) advance(base uint64) {
 	for k, g := range r.stripes {
 		if k < base {
 			r.used -= g.size
+			g.release()
 			delete(r.stripes, k)
 		}
 	}
@@ -264,7 +279,7 @@ func (r *receiver) accept(p streamPacket, now time.Time) []streamFrame {
 		g := r.stripe(p.first)
 		g.brief = p.brief
 		old := g.size
-		g.add(p.index, p.body)
+		g.add(p.index, p.body, p.buffer)
 		frames = r.rebuild(frames, p.first, g)
 		r.used += g.size - old
 	}
@@ -292,13 +307,13 @@ func (r *receiver) rebuild(frames []streamFrame, first uint64, g *inputStripe) [
 	before := g.held
 	for _, p := range g.rebuild(first) {
 		if r.mark(p.number) {
-			g.add(p.index, p.body)
+			g.add(p.index, p.body, nil)
 			frames = append(frames, p.frames...)
 		}
 	}
 	if g.complete() {
 		// Only the completion record is needed until the watermark moves.
-		g.sources, g.repairs, g.size = nil, nil, 0
+		g.release()
 		if !g.brief {
 			r.immediate, r.whole = true, reportRepeats
 		} else if before < g.held {
@@ -333,6 +348,7 @@ func (r *receiver) reportBody(now time.Time, caps uint64, size int) []byte {
 			}
 			if later[k]&(1<<g.path) != 0 {
 				r.used -= g.size
+				g.release()
 				delete(r.stripes, id)
 				continue
 			}

@@ -74,6 +74,27 @@ func TestDatagramQueue(t *testing.T) {
 	if m.queuedBytes != 0 || len(a.packets) != 0 {
 		t.Fatal("held packets after close")
 	}
+
+	// Hold the writer still. A full path must apply backpressure before
+	// assigning a sequence number, without spilling into the session queue.
+	c := m.newStream(5)
+	c.udp = true
+	s.paths[0].writes.queue = make(chan outboundFrame, pathQueueSize)
+	for i := 0; i < pathQueueSize; i++ {
+		if ok, err := c.sendDatagram([]byte{byte(i)}); !ok || err != nil {
+			t.Fatal(i, err)
+		}
+	}
+	if ok, err := c.sendDatagram(nil); ok || err != nil || len(s.out) != 0 || s.sendSeq != pathQueueSize {
+		t.Fatal("queued past a full writer", ok, err, s.sendSeq)
+	}
+	second := newPath(1, nil, DefaultMTU, s.epoch)
+	second.writes.queue = make(chan outboundFrame, pathQueueSize)
+	s.installPath(second, s.epoch)
+	s.activePaths |= 1 << second.id
+	if ok, err := c.sendDatagram(nil); !ok || err != nil || second.writes.pending != 1 {
+		t.Fatal("full writer blocked another path", ok, err)
+	}
 }
 
 func TestDatagramRepair(t *testing.T) {

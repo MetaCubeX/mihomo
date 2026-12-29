@@ -124,6 +124,7 @@ type pathSet struct {
 
 func (s *session) pathChanged() {
 	s.updateMTU()
+	s.writable.wake()
 	if s.plan != nil {
 		s.plan.check = time.Time{}
 	}
@@ -409,9 +410,7 @@ func (s *session) writablePaths(mask uint16) uint16 {
 	return mask
 }
 
-// Packet-mode UDP (including datagrams on streams) rotates through the
-// active set. A stream has its own per-packet scheduler.
-func (s *session) pickPath() *udpPath {
+func (s *session) datagramPaths() uint16 {
 	mask := s.writablePaths(s.activePaths)
 	for bitsLeft := mask; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
 		id := bits.TrailingZeros16(bitsLeft)
@@ -419,6 +418,13 @@ func (s *session) pickPath() *udpPath {
 			mask &^= 1 << id
 		}
 	}
+	return mask
+}
+
+// Packet-mode UDP (including datagrams on streams) rotates through the
+// active set. A stream has its own per-packet scheduler.
+func (s *session) pickPath() *udpPath {
+	mask := s.datagramPaths()
 	if mask == 0 {
 		return nil
 	}

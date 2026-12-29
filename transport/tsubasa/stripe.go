@@ -36,6 +36,7 @@ type outputStripe struct {
 	on                                *lane
 	sent, quiet, rideBy               time.Time
 	sources                           [][]byte
+	buffers                           []*packetBuffer
 	numbers                           []uint64
 	flying                            []repairFlight
 	size, longest                     int
@@ -365,6 +366,10 @@ func (m *mux) releaseStripes(now time.Time) {
 		g.sentFrames = nil
 		t.inFlight -= len(g.sources)
 		t.bytes -= g.size
+		for _, b := range g.buffers {
+			b.release()
+		}
+		g.buffers = nil
 		g.sources, g.numbers, g.flying = nil, nil, nil
 	}
 	if len(left) == len(t.pending) {

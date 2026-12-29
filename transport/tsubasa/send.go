@@ -171,11 +171,11 @@ func (m *mux) reportsQueued() bool {
 // the next paced transmission, and let the selected path report first.
 func (m *mux) ackFrame(l *lane, body []byte, reports uint16, now time.Time) outboundFrame {
 	size := reportPacketSize(body) + m.reportSize(reports)
-	frame := make([]byte, streamHeaderSize, streamHeaderSize+size)
-	frame = appendReport(frame, body)
+	buf := m.buffers.get(streamHeaderSize + size)
+	buf.data = appendReport(buf.data[:streamHeaderSize], body)
 	l.reportBytes += size + m.streamOverhead()
 	m.reported(now, l, reports)
-	return outboundFrame{data: m.putStreamHeader(frame), path: l.udpPath, reports: reports, filler: true}
+	return outboundFrame{data: m.putStreamHeader(buf.data), buffer: buf, path: l.udpPath, reports: reports, filler: true}
 }
 
 func (m *mux) packetSize() int {

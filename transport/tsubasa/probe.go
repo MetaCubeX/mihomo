@@ -371,6 +371,7 @@ func (s *session) maintainPaths(now, next time.Time) time.Time {
 	}
 	if s.stalled != stalled {
 		s.stalled = stalled
+		s.writable.wake()
 		s.updateMTU()
 	}
 	s.evaluate(now)

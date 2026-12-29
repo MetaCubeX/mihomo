@@ -711,21 +711,49 @@ func TestStreamPathReports(t *testing.T) {
 }
 
 func TestLateStreamPacket(t *testing.T) {
-	s := newSession(&wire{caps: capabilities, client: true}, Config{MTU: DefaultMTU}, nil, nil)
+	keys := testCredentials()
+	rx := &wire{credentials: keys, caps: capabilities, client: true, keys: trafficKeys(keys.psk, nil, true, true)}
+	tx := &wire{credentials: keys, caps: capabilities, keys: trafficKeys(keys.psk, nil, true, false)}
+	s := newSession(rx, Config{MTU: DefaultMTU}, nil, nil)
 	m := s.newMux(0x80000001)
 	m.peerKnows = true
-	s.startDrain(s.epoch)
-	s.resumeStreams(s.epoch)
 	b := []byte{1, 1, 0, streamPing}
+	packet, err := tx.seal(append([]byte{frameShortStream}, b...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hold the session lock through the move. The reader must still be
+	// able to queue the first packet and read the duplicate.
+	a, peer := net.Pipe()
+	defer peer.Close()
+	s.mu.Lock()
+	defer func() {
+		s.shutdown(net.ErrClosed)
+		s.mu.Unlock()
+		a.Close()
+		s.workers.Wait()
+	}()
+	s.inbox.bind(s)
+	s.paths[0].conn = a
+	s.workers.Add(1)
+	go s.readPath(s.paths[0], rx)
+	if err := peer.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := peer.Write(packet); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.startDrain(s.epoch)
 	s.wire = &wire{caps: capabilities, client: true}
-	s.inbox.waiting = []receivedPacket{{
-		wire: s.drain.old.wire, from: &endpoint{}, at: s.epoch, plain: append([]byte{frameShortStream}, b...),
-	}}
+	s.inbox.bind(s)
+	s.resumeStreams(s.epoch)
 	s.processPackets()
 	if len(m.input) != 1 || m.streamHeader() != streamHeaderSize {
 		t.Fatal("late packet confirmed the token on a new link")
 	}
-	s.receiveStream(0, frameShortStream, b, s.epoch)
+	s.receiveStream(0, frameShortStream, b, s.epoch, nil)
 	if m.streamHeader() != shortStreamHeaderSize {
 		t.Fatal("current link did not confirm the token")
 	}
