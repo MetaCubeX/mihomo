@@ -80,7 +80,7 @@ func (s *session) movedFrom(proof []byte) {
 		return
 	}
 	defer old.mu.Unlock()
-	if old.closed != nil || old.wire.id != id || !s.epoch.After(old.epoch) {
+	if old.closed != nil || old.wire.id != id || s.linkSerial <= old.linkSerial {
 		return
 	}
 	w := *old.wire

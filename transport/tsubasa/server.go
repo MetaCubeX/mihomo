@@ -45,6 +45,7 @@ type Server struct {
 	lastSweep   time.Time
 	mu          sync.RWMutex
 	used        map[[x25519KeySize]byte]time.Time
+	linkSerial  uint64
 	sessions    map[uint32]*session
 	streams     map[streamKey]*mux
 	listeners   map[*endpoint]uint16
@@ -402,6 +403,10 @@ func (e *endpoint) start(w *wire, addr net.Addr) *session {
 		s.kem = &kemExchange{start: time.Now()}
 	}
 	e.mu.Lock()
+	// Two handshakes can finish in the same clock tick. Order links by
+	// registration so only a newer link can take over existing streams.
+	e.linkSerial++
+	s.linkSerial = e.linkSerial
 	e.sessions[w.id] = s
 	e.mu.Unlock()
 	go s.run()

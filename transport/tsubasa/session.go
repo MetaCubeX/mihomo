@@ -75,6 +75,7 @@ type session struct {
 // A new authenticated link can carry the same streams. Their lifetime,
 // lock and flow-control state belong to the session above.
 type linkState struct {
+	linkSerial uint64 // server-local registration order
 	serverAddr netip.AddrPort
 	sites      [maxPaths]string
 	siteIndex  int

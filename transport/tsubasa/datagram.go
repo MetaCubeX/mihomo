@@ -500,7 +500,7 @@ func (s *session) deliverDatagram(data []byte) {
 		if s.server != nil {
 			if old := s.server.streamOwner(s.identity, token); old != nil && old != s {
 				if old.mu.TryLock() {
-					if previous := old.muxes[token]; previous != nil && s.epoch.After(old.epoch) {
+					if previous := old.muxes[token]; previous != nil && s.linkSerial > old.linkSerial {
 						previous.datagram(id, v.b)
 					}
 					old.mu.Unlock()

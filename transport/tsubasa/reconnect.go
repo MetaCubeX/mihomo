@@ -238,7 +238,7 @@ func (s *session) continueStream(token uint32, p streamPacket, now time.Time) bo
 	if old.closed != nil || m == nil {
 		return false
 	}
-	if len(old.muxes) != 1 || !s.epoch.After(old.epoch) {
+	if len(old.muxes) != 1 || s.linkSerial <= old.linkSerial {
 		return true
 	}
 
