@@ -16,7 +16,7 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/transport/tuic/common"
-	"github.com/metacubex/mihomo/transport/webrtc"
+	webrtcobfs "github.com/metacubex/mihomo/transport/webrtc-obfs"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/quic-go"
@@ -160,7 +160,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			geckoMinPacketSize = option.ObfsMinPacketSize
 			geckoMaxPacketSize = option.ObfsMaxPacketSize
 		case "webrtc":
-			webrtcSecret = webrtc.DeriveSTUNSecret(option.ObfsPassword)
+			webrtcSecret = webrtcobfs.DeriveSTUNSecret(option.ObfsPassword)
 		default:
 			return nil, fmt.Errorf("unknown obfs type: %s", option.Obfs)
 		}
@@ -237,7 +237,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 					if lerr != nil {
 						return nil, lerr
 					}
-					return webrtc.WrapClientPacketConnWithConfig(pc, webrtc.ClientConfig{
+					return webrtcobfs.WrapClientPacketConnWithConfig(pc, webrtcobfs.ClientConfig{
 						STUNSecret: webrtcSecret,
 					}), nil
 				})

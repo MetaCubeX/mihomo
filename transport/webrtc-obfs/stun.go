@@ -1,4 +1,4 @@
-package webrtc
+package webrtcobfs
 
 import (
 	"crypto/hmac"
