@@ -118,6 +118,13 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 			break
 		}
 		proxy, err = outbound.NewShadowQuic(*shadowQuicOption)
+	case "tsubasa":
+		tsubasaOption := &outbound.TsubasaOption{BasicOption: basicOption, UDP: true}
+		err = decoder.Decode(mapping, tsubasaOption)
+		if err != nil {
+			break
+		}
+		proxy, err = outbound.NewTsubasa(*tsubasaOption)
 	case "gost-relay":
 		relayOption := &outbound.GostRelayOption{BasicOption: basicOption}
 		err = decoder.Decode(mapping, relayOption)

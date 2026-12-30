@@ -260,6 +260,10 @@ type ipStackWireguardDevice struct {
 	closeOnce sync.Once
 }
 
+func (d *ipStackWireguardDevice) BatchSize() int {
+	return 1 // make users who are concerned about memory usage happy
+}
+
 func (d *ipStackWireguardDevice) File() *os.File {
 	return nil
 }

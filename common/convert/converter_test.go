@@ -116,6 +116,34 @@ func TestConvertsV2Ray_hysteria2RealmScheme(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestConvertsV2RayTsubasa(t *testing.T) {
+	uris := "tsubasa://test%3Apass%40word@[2001:db8::1]:15300?look=quic&sni=example.org&hello=browser&also=192.0.2.1,192.0.2.2:15301#test\n" +
+		"tsubasa://pass@example.org:15300?obfs=tls#udp\n" +
+		"tsubasa://pass@example.org:15300?transport=faketcp-auto&obfs=tls#auto"
+	proxies, err := ConvertsV2Ray([]byte(uris))
+	require.NoError(t, err)
+	require.Len(t, proxies, 3)
+
+	p := proxies[0]
+	assert.Equal(t, "tsubasa", p["type"])
+	assert.Equal(t, "2001:db8::1", p["server"])
+	assert.Equal(t, "15300", p["port"])
+	assert.Equal(t, "test:pass@word", p["password"])
+	assert.Equal(t, "quic", p["look"])
+	assert.Equal(t, "example.org", p["look-name"])
+	assert.Equal(t, "browser", p["hello"])
+	assert.Equal(t, []string{"192.0.2.1", "192.0.2.2:15301"}, p["also"])
+
+	for _, p := range proxies[1:] {
+		assert.Equal(t, true, p["obfs"])
+		assert.NotContains(t, p, "obfs-prefix")
+	}
+	for _, p := range proxies {
+		_, err := adapter.ParseProxy(p)
+		assert.NoError(t, err)
+	}
+}
+
 func TestConvertsV2RayMieru(t *testing.T) {
 	mierusTest := "mierus://user:pass@1.2.3.4?handshake-mode=HANDSHAKE_NO_WAIT&mtu=1400&multiplexing=MULTIPLEXING_HIGH&port=6666&port=9998-9999&port=6489&port=4896&profile=default&protocol=TCP&protocol=TCP&protocol=UDP&protocol=UDP&traffic-pattern=CCoQARoECAEQCiIYCAMQASoIMDAwMTAyMDMqCDA0MDUwNjA3"
 
