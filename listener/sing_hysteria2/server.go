@@ -31,6 +31,7 @@ import (
 	"github.com/metacubex/sing-quic/hysteria2"
 	"github.com/metacubex/sing-quic/hysteria2/realm"
 	E "github.com/metacubex/sing/common/exceptions"
+	M "github.com/metacubex/sing/common/metadata"
 	"github.com/metacubex/tls"
 )
 
@@ -230,7 +231,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 		QUICConfig:            quicConfig,
 		IgnoreClientBandwidth: config.IgnoreClientBandwidth,
 		UDPTimeout:            sing.UDPTimeout,
-		Handler:               h,
+		Handler:               handshakeHandler{h},
 		MasqueradeHandler:     masqueradeHandler,
 		UdpMTU:                config.UdpMTU,
 		RealmOptions:          realmOptions,
@@ -309,4 +310,19 @@ func (l *Listener) AddrList() (addrList []net.Addr) {
 		addrList = append(addrList, lis.LocalAddr())
 	}
 	return
+}
+
+// handshakeHandler sends the Hysteria2 TCP response before waiting for client
+// data. Clients without Fast Open wait for this response before sending data.
+type handshakeHandler struct {
+	*sing.ListenerHandler
+}
+
+func (h handshakeHandler) NewConnection(ctx context.Context, conn net.Conn, metadata M.Metadata) error {
+	if handshake, ok := conn.(interface{ HandshakeSuccess() error }); ok {
+		if err := handshake.HandshakeSuccess(); err != nil {
+			return err
+		}
+	}
+	return h.ListenerHandler.NewConnection(ctx, conn, metadata)
 }
