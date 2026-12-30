@@ -1073,7 +1073,7 @@ proxies: # socks5
       # seq-placement: path # Available: path, query, cookie, header
       # seq-key: ""
       # uplink-data-placement: body # Available: body, cookie, header
-      # uplink-data-key: ""
+      # uplink-data-key: "" # empty: X-Data in headers, x_data in cookies
       # uplink-chunk-size: 0 # only applicable when uplink-data-placement is not body
       # sc-max-each-post-bytes: 1000000
       # sc-min-posts-interval-ms: 30
@@ -2548,7 +2548,7 @@ listeners:
     #   seq-placement: path # Available: path, query, cookie, header
     #   seq-key: ""
     #   uplink-data-placement: body # Available: body, cookie, header
-    #   uplink-data-key: ""
+    #   uplink-data-key: "" # empty: X-Data in headers, x_data in cookies
     #   uplink-chunk-size: 0 # only applicable when uplink-data-placement is not body
     #   sc-max-buffered-posts: 30
     #   sc-stream-up-server-secs: "20-80"

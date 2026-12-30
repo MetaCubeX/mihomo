@@ -332,10 +332,10 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && sessionId != "" && seqStr != "" && h.allowPacketUpUpload() {
 		scMaxEachPostBytes := h.scMaxEachPostBytes.Max
 		dataPlacement := h.config.GetNormalizedUplinkDataPlacement()
-		uplinkDataKey := h.config.UplinkDataKey
 		var headerPayload []byte
 		var err error
 		if dataPlacement == PlacementAuto || dataPlacement == PlacementHeader {
+			uplinkDataKey := h.config.GetNormalizedUplinkDataHeaderKey()
 			var headerPayloadChunks []string
 			for i := 0; true; i++ {
 				chunk := r.Header.Get(fmt.Sprintf("%s-%d", uplinkDataKey, i))
@@ -354,6 +354,7 @@ func (h *requestHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		var cookiePayload []byte
 		if dataPlacement == PlacementAuto || dataPlacement == PlacementCookie {
+			uplinkDataKey := h.config.GetNormalizedUplinkDataCookieKey()
 			var cookiePayloadChunks []string
 			for i := 0; true; i++ {
 				cookieName := fmt.Sprintf("%s_%d", uplinkDataKey, i)

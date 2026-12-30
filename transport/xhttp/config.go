@@ -117,7 +117,7 @@ func (c *Config) GetRequestHeader() http.Header {
 func (c *Config) GetRequestHeaderWithPayload(payload []byte, uplinkChunkSize Range) http.Header {
 	header := c.GetRequestHeader()
 
-	key := c.UplinkDataKey
+	key := c.GetNormalizedUplinkDataHeaderKey()
 	encodedData := base64.RawURLEncoding.EncodeToString(payload)
 
 	for i := 0; len(encodedData) > 0; i++ {
@@ -137,7 +137,7 @@ func (c *Config) GetRequestHeaderWithPayload(payload []byte, uplinkChunkSize Ran
 func (c *Config) GetRequestCookiesWithPayload(payload []byte, uplinkChunkSize Range) []*http.Cookie {
 	cookies := []*http.Cookie{}
 
-	key := c.UplinkDataKey
+	key := c.GetNormalizedUplinkDataCookieKey()
 	encodedData := base64.RawURLEncoding.EncodeToString(payload)
 
 	for i := 0; len(encodedData) > 0; i++ {
@@ -190,7 +190,7 @@ func (c *Config) GetNormalizedUplinkHTTPMethod() string {
 	if c.UplinkHTTPMethod == "" {
 		return "POST"
 	}
-	return c.UplinkHTTPMethod
+	return strings.ToUpper(c.UplinkHTTPMethod)
 }
 
 func (c *Config) GetNormalizedScStreamUpServerSecs() (Range, error) {
@@ -282,6 +282,23 @@ func (c *Config) GetNormalizedUplinkDataPlacement() string {
 		return PlacementBody
 	}
 	return c.UplinkDataPlacement
+}
+
+// The defaults of the data key are those of Xray-core for header and cookie
+// placement. A listener with auto placement looks for both.
+
+func (c *Config) GetNormalizedUplinkDataHeaderKey() string {
+	if c.UplinkDataKey == "" {
+		return "X-Data"
+	}
+	return c.UplinkDataKey
+}
+
+func (c *Config) GetNormalizedUplinkDataCookieKey() string {
+	if c.UplinkDataKey == "" {
+		return "x_data"
+	}
+	return c.UplinkDataKey
 }
 
 func (c *Config) GetNormalizedSessionKey() string {
