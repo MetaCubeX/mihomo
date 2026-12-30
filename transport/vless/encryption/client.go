@@ -123,7 +123,7 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 
 	if i.Seconds > 0 {
 		i.RWLock.RLock()
-		if time.Now().Before(i.Expire) {
+		if time.Now().Round(0).Before(i.Expire) {
 			c.Client = i
 			c.UnitedKey = append(i.PfsKey, nfsKey...) // different unitedKey for each connection
 			nfsAEAD.Seal(clientHello[:ivAndRealysLength], nil, EncodeLength(32), nil)
@@ -198,7 +198,10 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 
 	if i.Seconds > 0 && seconds > 0 {
 		i.RWLock.Lock()
-		i.Expire = time.Now().Add(time.Duration(seconds) * time.Second)
+		// Round(0) drops the monotonic reading. The server drops its tickets by the
+		// wall clock, and the monotonic clock stands still while the device sleeps
+		// (Android), so a monotonic expiry outlives the ticket and 0-RTT fails.
+		i.Expire = time.Now().Round(0).Add(time.Duration(seconds) * time.Second)
 		i.PfsKey = pfsKey
 		i.Ticket = encryptedTicket[:16]
 		i.RWLock.Unlock()
