@@ -197,57 +197,57 @@ func (f *groupFeedback) missing() (uint64, uint64) {
 	return sent - min(sent, got), sent
 }
 
-func (f *groupFeedback) adjust(s *session, k int, now time.Time) {
-	missing, sent := f.missing()
-	f.lastGot, f.lastTotal, f.since, f.watch = f.got, f.total, now, now
-	if s.config.FECMin == 0 {
-		f.calm.update(f.got, f.total, f.rebuilt, now, s.config.FECFlush)
-	}
-	if f.calm.level == fecRest {
-		f.asked, f.loss = 0, 0
-		s.askRepairs(1, 0, fecRest)
-		return
-	}
-	if f.expected == 0 {
-		s.askRepairs(1, 0, fecKeep|f.calm.level)
-		return
-	}
-	f.loss = 1 - float64(f.arrived)/float64(f.expected)
-	p := wilsonBound(f.loss, f.expected, 1.645)
-	if k <= 4 {
-		p = sparseLoss(missing, sent)
-	}
-	f.asked = s.groupRepairs(p, k)
-	s.askRepairs(f.asked, f.loss, f.calm.level)
-}
-
 // Add one observation of each outcome for a sparse group.
 func sparseLoss(missing, sent uint64) float64 {
 	return float64(missing+1) / float64(sent+2)
 }
 
-// Recheck after another interval of the same length. An early report
-// can increase protection, leaving reductions to the periodic review.
-func (f *groupFeedback) sooner(s *session, k int, now time.Time) {
-	f.watch = now.Add(now.Sub(f.since))
+// A gap in a sparse group can trigger a review before the timer expires.
+// Only a scheduled review consumes the interval or lowers the budget.
+func (f *groupFeedback) adjust(s *session, k int, now time.Time, early bool) {
 	missing, sent := f.missing()
-	if sent == 0 || f.asked >= s.config.FECMax {
-		return
-	}
-
-	loss := float64(missing) / float64(sent)
-	if f.asked > 0 {
-		// Require three losses and a one-sided Wilson lower bound above
-		// the loss rate used for the current request.
-		const z = 2.6
-		if missing < 3 || f.loss >= 1-wilsonBound(1-loss, int(sent), z) {
+	var loss, estimate float64
+	var flags byte
+	if early {
+		f.watch = now.Add(now.Sub(f.since))
+		if sent == 0 || f.asked >= s.config.FECMax {
 			return
 		}
+		loss = float64(missing) / float64(sent)
+		// A first request needs no comparison. Otherwise require at least
+		// three losses and a Wilson lower bound above the previous rate.
+		if f.asked > 0 && (missing < 3 || 1-wilsonBound(1-loss, int(sent), 2.6) <= f.loss) {
+			return
+		}
+		estimate = sparseLoss(missing, sent)
+	} else {
+		f.lastGot, f.lastTotal = f.got, f.total
+		f.since, f.watch = now, now
+		if s.config.FECMin == 0 {
+			f.calm.update(f.got, f.total, f.rebuilt, now, s.config.FECFlush)
+		}
+		flags = f.calm.level
+		switch {
+		case flags == fecRest:
+			f.asked, f.loss = 0, 0
+			s.askRepairs(1, 0, flags)
+			return
+		case f.expected == 0:
+			s.askRepairs(1, 0, fecKeep|flags)
+			return
+		}
+		loss = 1 - float64(f.arrived)/float64(f.expected)
+		if k <= 4 {
+			estimate = sparseLoss(missing, sent)
+		} else {
+			estimate = wilsonBound(loss, f.expected, 1.645)
+		}
 	}
-	if count := s.groupRepairs(sparseLoss(missing, sent), k); count > f.asked {
-		f.asked = count
-		f.loss = loss
-		s.askRepairs(count, loss, 0)
+
+	count := s.groupRepairs(estimate, k)
+	if !early || count > f.asked {
+		f.asked, f.loss = count, loss
+		s.askRepairs(count, loss, flags)
 	}
 }
 
@@ -304,10 +304,10 @@ func (f *groupFeedback) round(s *session, now, next time.Time) time.Time {
 			f.calm.update(f.got, f.total, f.rebuilt, now, s.config.FECFlush)
 		}
 		if previous != 0 && f.calm.level == 0 {
-			f.adjust(s, k, now)
+			f.adjust(s, k, now, false)
 		}
 	} else if missing && sparse {
-		f.sooner(s, k, now)
+		f.adjust(s, k, now, true)
 	}
 	if f.due.IsZero() {
 		if f.symbols != f.counted {
@@ -318,7 +318,7 @@ func (f *groupFeedback) round(s *session, now, next time.Time) time.Time {
 			}
 		}
 	} else if !now.Before(f.due) {
-		f.adjust(s, k, now)
+		f.adjust(s, k, now, false)
 		f.at, f.counted, f.due = now, f.symbols, time.Time{}
 	}
 	return earlier(earlier(next, f.due), f.calm.until)

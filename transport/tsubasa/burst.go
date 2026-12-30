@@ -2,6 +2,9 @@ package tsubasa
 
 import "time"
 
+// Compare rates one burst probe step apart.
+const burstGrowth = 1.25
+
 // A stream resuming after a pause often has a whole response ready. Learn
 // how quickly that first burst can go without building a queue or losing
 // more than slower bursts. Persistent transfers use the regular pacer.
@@ -37,7 +40,7 @@ func (b *burstRate) start(speed float64, n int, trip time.Duration, now time.Tim
 	case !b.limited:
 		b.pace, b.testing = max(speed, startupGain*b.rate), true
 	case b.good >= b.wait:
-		b.pace, b.testing = 1.25*b.rate, true
+		b.pace, b.testing = burstGrowth*b.rate, true
 	default:
 		b.pace = b.rate
 	}
@@ -90,26 +93,27 @@ func (b *burstRate) worst() float64 {
 	return loss
 }
 
+// Estimate background loss from slower bursts. If a faster burst sent
+// at least as much with comparable loss, do not penalize this rate.
 func (b *burstRate) background(speed, loss float64) float64 {
-	slower, faster := 1., 1.
+	base := 1.
 	for _, sample := range b.history {
-		if sample.speed <= 0 {
+		if sample.speed <= 0 || sample.loss >= 1 {
 			continue
 		}
-		if 1.25*sample.speed <= speed {
-			slower = min(slower, sample.loss)
+		switch {
+		case sample.speed*burstGrowth <= speed:
+			base = min(base, sample.loss)
+		case sample.speed >= burstGrowth*speed && sample.size >= b.bytes:
+			if loss >= (1/burstGrowth)*sample.loss {
+				return loss
+			}
 		}
-		if sample.speed >= speed*1.25 && sample.size >= b.bytes {
-			faster = min(faster, sample.loss)
-		}
 	}
-	if faster < 1 && loss >= .8*faster {
-		return loss
+	if base == 1 {
+		return 0
 	}
-	if slower < 1 {
-		return slower
-	}
-	return 0
+	return base
 }
 
 func (b *burstRate) review(q *pathQuality) {
@@ -184,7 +188,7 @@ func (m *mux) sendingRate(l *lane, now time.Time, size int, data, member bool, r
 		return b.rate
 	}
 	if b.limited && l.tx.limitedUntil > 0 && !l.tx.rate.filled {
-		speed = min(speed, 1.25*max(b.rate, l.tx.rate.bandwidth))
+		speed = min(speed, burstGrowth*max(b.rate, l.tx.rate.bandwidth))
 	}
 	return speed
 }

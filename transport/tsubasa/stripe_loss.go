@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	lossHint      = 64
+	lossHint      = 64 // one bit per outcome in the short history
 	lossWindow    = 512
 	repairLossCap = .8
 	bulkChance    = .5
@@ -15,15 +15,17 @@ const (
 	tailChance    = .999
 )
 
-// The repair budget follows all losses, including those caused by probes.
-// Estimate variation separately from just the packets sent without probing.
+// Use the full traffic history for the base rate. Only regular data can
+// tell us how much losses fluctuate without the effect of rate probes.
 type stripeLoss struct {
-	rate                   float64
-	samples, filled, reset int
-	recent                 uint64
-	variation              lossVariation
-	history                delivery
-	at                     time.Time
+	history   delivery
+	at        time.Time
+	variation lossVariation
+
+	recent        uint64
+	filled, reset int
+	rate          float64
+	samples       int
 }
 
 type lossVariation struct {
@@ -31,59 +33,89 @@ type lossVariation struct {
 	mean, variance         float64
 }
 
+// A report can straddle more than one block. Split its loss count in
+// proportion to the number of packets contributed to each block.
 func (v *lossVariation) add(n, lost float64) {
 	for n > 0 {
-		share := min(1., (lossHint-v.packets)/n)
-		v.packets += share * n
-		v.lost += share * lost
-		if share == 1 && v.packets < lossHint {
+		if v.packets+n < lossHint {
+			v.packets += n
+			v.lost += lost
 			return
 		}
-		n, lost = n*(1-share), lost*(1-share)
-		v.batches = min(64., v.batches+1)
-		d := v.lost/lossHint - v.mean
-		v.mean += d / v.batches
-		v.variance = (1 - 1/v.batches) * (v.variance + d*d/v.batches)
+		part := min(1., (lossHint-v.packets)/n)
+		v.sample((v.lost + lost*part) / lossHint)
 		v.packets, v.lost = 0, 0
+		n *= 1 - part
+		lost *= 1 - part
 	}
 }
 
+// Use the population variance of block rates, limiting the weight of
+// old observations once the running average spans 64 blocks.
+func (v *lossVariation) sample(rate float64) {
+	const blocks = 64
+	v.batches = min(v.batches+1, blocks)
+	delta := rate - v.mean
+	v.mean += delta / v.batches
+	v.variance = (v.variance + delta*delta/v.batches) * (1 - 1/v.batches)
+}
+
 func (s *stripeLoss) add(n, lost uint64, now time.Time) {
-	s.history.add(float64(n), float64(n-lost), math.Exp(-now.Sub(s.at).Seconds()/10))
+	const lifetime = 10 * time.Second
+	weight := math.Exp(-now.Sub(s.at).Seconds() / lifetime.Seconds())
+	s.history.add(float64(n), float64(n-lost), weight)
 	s.at = now
-	// Feedback is cumulative. Distribute the losses uniformly inside its
-	// interval instead of inventing a run of losses at either end.
-	var remainder uint64
-	for i := uint64(0); i < n; i++ {
-		s.recent <<= 1
-		remainder += lost
-		if remainder >= n {
-			s.recent |= 1
-			remainder -= n
-		}
-		s.samples = min(s.samples+1, lossWindow)
-		s.rate += (float64(s.recent&1) - s.rate) / float64(s.samples)
-		if s.filled < lossHint {
-			s.filled++
-			if s.filled < lossHint {
-				continue
-			}
-		}
-		k := bits.OnesCount64(s.recent)
-		if s.reset > 0 {
-			s.reset--
-			if s.reset != 0 {
-				continue
-			}
-		} else {
-			p := min(1-1./lossWindow, max(1./lossWindow, s.rate))
-			if s.samples <= lossHint || !unlikely(lossHint, k, p) && !unlikely(lossHint, lossHint-k, 1-p) {
-				continue
-			}
-			s.reset = lossHint
-		}
-		s.samples, s.rate = lossHint, float64(k)/lossHint
+
+	// A clean report on a clean path cannot trigger a change of rate.
+	// Advance the two sample counts without replaying identical outcomes.
+	if lost == 0 && s.rate == 0 && s.recent == 0 && s.reset == 0 {
+		count := int(min(n, lossWindow))
+		s.filled = min(lossHint, s.filled+count)
+		s.samples = min(lossWindow, s.samples+count)
+		return
 	}
+
+	// Loss j belongs to packet ceil(j*n/lost). Distribute the gaps
+	// between losses without multiplying packet counts.
+	var progress uint64
+	for left := n; left != 0; left-- {
+		progress += lost
+		if progress < n {
+			s.observe(0)
+		} else {
+			progress -= n
+			s.observe(1)
+		}
+	}
+}
+
+func (s *stripeLoss) observe(missed uint64) {
+	s.recent = s.recent<<1 | missed
+	s.samples = min(lossWindow, s.samples+1)
+	s.rate += (float64(missed) - s.rate) / float64(s.samples)
+	s.filled = min(lossHint, s.filled+1)
+	if s.filled < lossHint || s.samples <= lossHint {
+		return
+	}
+
+	// A significant change discards older history. Rebase once more
+	// after the first completely independent block on the new path.
+	losses := bits.OnesCount64(s.recent)
+	if s.reset == 0 {
+		const edge = 1. / lossWindow
+		p := min(1-edge, max(edge, s.rate))
+		if !unlikely(lossHint, losses, p) && !unlikely(lossHint, lossHint-losses, 1-p) {
+			return
+		}
+		s.reset = lossHint
+	} else {
+		s.reset--
+		if s.reset != 0 {
+			return
+		}
+	}
+	s.samples = lossHint
+	s.rate = float64(losses) / lossHint
 }
 
 func (s *stripeLoss) estimate(margin, variable bool) float64 {
@@ -91,97 +123,108 @@ func (s *stripeLoss) estimate(margin, variable bool) float64 {
 	if margin && s.samples > 0 && p > 0 && p < 1 {
 		p += math.Sqrt(p * (1 - p) / float64(s.samples))
 	}
-	if v := &s.variation; variable && v.batches >= 4 {
-		p += 2 * math.Sqrt(max(0., v.variance-v.mean*(1-v.mean)/lossHint))
+	// Independent packet losses already explain part of the variance.
+	// Only budget for the excess when protecting a tail.
+	v := &s.variation
+	if variable && v.batches >= 4 {
+		random := v.mean * (1 - v.mean) / lossHint
+		if v.variance > random {
+			p += 2 * math.Sqrt(v.variance-random)
+		}
 	}
 	return min(repairLossCap, p)
 }
 
 func (m *mux) lossFor(l *lane, margin, variable bool) float64 {
-	if l != nil && l.losses.samples != 0 {
-		return l.losses.estimate(margin, variable)
-	}
-	if m.rx.total == 0 {
-		return 0
-	}
-	// Until the sender gets feedback, the reverse direction is its only
-	// indication of how much protection a first response may need.
-	back := stripeLoss{rate: float64(m.rx.lost) / float64(m.rx.total), samples: int(min(m.rx.total, lossWindow))}
-	return back.estimate(margin, variable)
-}
-
-func atLeast(n, need int, probability float64) float64 {
 	switch {
-	case need <= 0:
-		return 1
-	case need > n || probability <= 0:
+	case l != nil && l.losses.samples > 0:
+		return l.losses.estimate(margin, variable)
+	case m.rx.total == 0:
 		return 0
-	case probability >= 1:
-		return 1
-	case float64(need) <= float64(n+1)*probability:
-		return 1 - binomialTail(n, n-need+1, 1-probability, 1)
 	default:
-		return binomialTail(n, need, probability, 1)
+		// Before the first report, estimate from the reverse direction.
+		var back stripeLoss
+		back.samples = int(min(lossWindow, m.rx.total))
+		back.rate = float64(m.rx.lost) / float64(m.rx.total)
+		return back.estimate(margin, false)
 	}
 }
 
-// With half-size symbols a lost source costs two successful repairs.
-// The two independent binomial distributions are reused between packets.
+func atLeast(n, need int, p float64) float64 {
+	if need <= 0 {
+		return 1
+	}
+	if p <= 0 || n < need {
+		return 0
+	}
+	if p >= 1 {
+		return 1
+	}
+	// Sum away from the mode. Below it, count failures instead.
+	if float64(need) > float64(n+1)*p {
+		return binomialTail(n, need, p, 1)
+	}
+	return 1 - binomialTail(n, n+1-need, 1-p, 1)
+}
+
+// The sender reuses both probability tables across stripes.
 type repairOdds struct {
 	loss, delivered []float64
 }
 
-func probabilities(row []float64, n int, p float64) []float64 {
-	if cap(row) <= n {
-		row = make([]float64, n+1)
+// Generate relative binomial weights from the mode, where the largest
+// weight is one. The normalizer includes even the outcomes we won't use.
+func binomialWeights(dst *[]float64, n int, p float64) float64 {
+	if cap(*dst) < n+1 {
+		*dst = make([]float64, n+1)
 	}
-	row = row[:n+1]
-	center := min(n, int(float64(n+1)*p))
-	// Start at the mode to avoid underflow, and normalize after expanding
-	// in both directions.
-	row[center] = 1
-	sum := 1.
-	ratio := p / (1 - p)
-	for k := center; k < n; k++ {
-		row[k+1] = row[k] * float64(n-k) / float64(k+1) * ratio
-		sum += row[k+1]
+	row := (*dst)[:n+1]
+	*dst = row
+	mode := min(int(p*float64(n+1)), n)
+	odds := p / (1 - p)
+	row[mode] = 1
+	total := 1.
+	for j := mode + 1; j <= n; j++ {
+		row[j] = row[j-1] * float64(n+1-j) / float64(j) * odds
+		total += row[j]
 	}
-	for k := center; k > 0; k-- {
-		row[k-1] = row[k] * float64(k) / float64(n-k+1) / ratio
-		sum += row[k-1]
+	for j := mode - 1; j >= 0; j-- {
+		row[j] = row[j+1] * float64(j+1) / float64(n-j) / odds
+		total += row[j]
 	}
-	for k := range row {
-		row[k] /= sum
-	}
-	return row
+	return total
 }
 
 func (o *repairOdds) covered(p float64, cost, need, sources, repairs int) float64 {
 	if cost == 1 {
+		// Originals and repairs are interchangeable.
 		return atLeast(sources+repairs, sources+need, 1-p)
 	}
-	if repairs < need {
+	if need > repairs {
 		return 0
 	}
-	if sources == 0 || p <= 0 || 1-p >= 1 {
+	if sources == 0 || 1-p >= 1 {
 		return atLeast(repairs, need, 1-p)
 	}
-	o.loss = probabilities(o.loss, sources, p)
-	o.delivered = probabilities(o.delivered, repairs, 1-p)
-	for k := repairs - 1; k >= 0; k-- {
-		o.delivered[k] += o.delivered[k+1]
+
+	// For half-size symbols, condition on the number of lost originals.
+	// Compute only the delivery tails that can enter that sum.
+	limit := min(sources, (repairs-need)/cost)
+	lossTotal := binomialWeights(&o.loss, sources, p)
+	deliveryTotal := binomialWeights(&o.delivered, repairs, 1-p)
+	tail := 0.
+	for j := repairs; j >= max(need, 1); j-- {
+		tail += o.delivered[j] / deliveryTotal
+		o.delivered[j] = tail
 	}
 	chance := 0.
-	for k, mass := range o.loss {
-		goal := need + cost*k
-		if goal > repairs {
-			break
+	for _, weight := range o.loss[:limit+1] {
+		mass := weight / lossTotal
+		if need > 0 {
+			mass *= o.delivered[need]
 		}
-		if goal <= 0 {
-			chance += mass
-		} else {
-			chance += mass * o.delivered[goal]
-		}
+		chance += mass
+		need += cost
 	}
 	return chance
 }

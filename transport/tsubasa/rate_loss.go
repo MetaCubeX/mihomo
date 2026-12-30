@@ -201,9 +201,19 @@ func (r *pathRate) excessLoss(d delivery) bool {
 	return unlikely(n, k, p)
 }
 
+// Use a two-sigma screen before evaluating the exact tail. This is also
+// called for the complementary event when a path's loss rate drops.
 func unlikely(n, k int, p float64) bool {
-	d := float64(k) - float64(n)*p
-	return d > 0 && d*d > 4*float64(n)*p*(1-p) && binomialTail(n, k, p, lossAlarm) < lossAlarm
+	mean := float64(n) * p
+	if float64(k) <= mean {
+		return false
+	}
+	excess := float64(k) - mean
+	variance := mean * (1 - p)
+	if excess*excess <= 4*variance {
+		return false
+	}
+	return binomialTail(n, k, p, lossAlarm) < lossAlarm
 }
 
 // Evaluate P(X >= k) on the decreasing side of the distribution.

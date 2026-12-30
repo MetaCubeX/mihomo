@@ -162,13 +162,6 @@ func (s *session) selectPaths() {
 	}
 }
 
-func (s *pathSet) loadPenalty() float64 {
-	if s.loadRate > 0 && s.rate < s.loadRate {
-		return s.load * s.rate / s.loadRate
-	}
-	return s.load
-}
-
 func (p *udpPath) delay() time.Duration {
 	if !p.tx.offered && p.tx.flight() > p.tx.rate.initial() {
 		return p.tx.minimum.value()
@@ -191,8 +184,16 @@ func (p *udpPath) less(other *udpPath) bool {
 	return p.id < other.id
 }
 
+// Compare two independent packet loss estimates. Account for sampling
+// error only when the absolute improvement exceeds one percentage point.
 func betterLoss(a, na, b, nb float64) bool {
-	return b-a > .01+2*math.Sqrt(a*(1-a)/na+b*(1-b)/nb)
+	const margin = .01
+	gain := b - a
+	if gain <= margin {
+		return false
+	}
+	variance := a*(1-a)/na + b*(1-b)/nb
+	return gain > margin+2*math.Sqrt(variance)
 }
 
 // Compare only samples collected while both sockets existed. The fastest
@@ -228,7 +229,7 @@ func (p *udpPath) joins(best *udpPath, margin float64, delay time.Duration) bool
 
 // The list is ordered by loss, outbound delay and finally path ID. There
 // are at most 16 entries and no allocation is needed on a report.
-func (s *session) choosePaths() uint16 {
+func (s *session) choosePaths(penalty float64) uint16 {
 	var sorted [maxPaths]*udpPath
 	n := 0
 	var live, held uint16
@@ -286,7 +287,6 @@ func (s *session) choosePaths() uint16 {
 			count++
 		}
 	}
-	penalty := s.loadPenalty()
 	for _, p := range sorted[:n] {
 		if s.activePaths&(1<<p.id) != 0 {
 			continue
@@ -320,7 +320,7 @@ func (s *session) choosePaths() uint16 {
 	return held
 }
 
-func (s *session) chooseSteady() byte {
+func (s *session) chooseSteady(penalty float64) byte {
 	current := s.paths[s.steady]
 	if s.activePaths&(1<<s.steady) == 0 {
 		current = nil
@@ -332,7 +332,7 @@ func (s *session) chooseSteady() byte {
 		if s.activePaths&(1<<i) == 0 || !p.known() {
 			continue
 		}
-		if current != nil && (p == current || !p.judged || !p.faster(current, moveDelay, 0) && !p.better(current, s.loadPenalty())) {
+		if current != nil && (p == current || !p.judged || !p.faster(current, moveDelay, 0) && !p.better(current, penalty)) {
 			continue
 		}
 		if best == nil || p.faster(best, moveDelay, 0) || !best.faster(p, moveDelay, 0) && p.less(best) {
@@ -362,8 +362,15 @@ func (s *session) evaluate(now time.Time) {
 			p.judged = p.tx.counted >= judgeSamples
 		}
 	}
+	// Both selections use the same estimate of the cost of adding load.
+	// Scale down at lower demand, and use a new measurement immediately
+	// if a trial finishes during this evaluation.
+	penalty := s.load
+	if s.rate < s.loadRate {
+		penalty = s.load * s.rate / s.loadRate
+	}
 	previous, steady := s.activePaths, s.steady
-	s.activePaths = s.choosePaths()
+	s.activePaths = s.choosePaths(penalty)
 	for i, p := range s.paths {
 		if p == nil {
 			continue
@@ -378,9 +385,10 @@ func (s *session) evaluate(now time.Time) {
 			loss := p.tx.since[i].loss()
 			s.load = max(0., 1-(1-loss)/max(1-p.promised, 1e-9))
 			s.loadRate, p.testing = s.rate, false
+			penalty = s.load
 		}
 	}
-	s.steady = s.chooseSteady()
+	s.steady = s.chooseSteady(penalty)
 	if previous != s.activePaths || s.steady != steady {
 		s.pathChanged()
 	}

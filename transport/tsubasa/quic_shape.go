@@ -84,45 +84,67 @@ func (l flightLayout) normalize(hello int) bool {
 	return true
 }
 
-// A resumed handshake finishes in a single small packet after the last
-// Initial, sharing the datagram when the observed layout has enough room.
+// A ticket adds a PSK extension to the last CRYPTO fragment. Layouts
+// are shared with other handshakes, so only copy the fragment list we edit.
+func (p packetShape) withTicket() (packetShape, bool) {
+	i := len(p.parts) - 1
+	if i < 0 || p.parts[i].offset+p.parts[i].size != serverHelloSize {
+		return p, false
+	}
+	p.parts = append([]cryptoPart(nil), p.parts...)
+	p.parts[i].size += ticketExtension
+	p.size += ticketExtension
+	return p, true
+}
+
+// Retain the Initial packets through the ServerHello. Replace the rest of
+// the flight with one Handshake and one short packet, coalesced if possible.
 func (l flightLayout) resumed() flightLayout {
-	const finish = 235
-	var out flightLayout
+	const handshakeSize = 235
+	// Reserve one backing array for all the Initials and the two packets
+	// completing the handshake. Cap the slices at datagram boundaries.
+	var count int
 	for _, d := range l {
-		var initial []packetShape
-		room := 0
-		last := false
+		for i := range d {
+			if d[i].kind == initialPacket {
+				count++
+			}
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	out := make(flightLayout, 0, min(count, len(l))+1)
+	packets := make([]packetShape, 0, count+2)
+	for _, d := range l {
+		var space int
+		var complete bool
 		for _, p := range d {
-			if p.kind != initialPacket {
-				room += p.size
+			space += p.size
+			if p.kind == initialPacket {
+				packet, last := p.withTicket()
+				complete = complete || last
+				packets = append(packets, packet)
+				space -= packet.size
+			}
+		}
+		n := len(packets)
+		if n == 0 {
+			continue
+		}
+		short := space - handshakeSize
+		if !complete || short <= wireHeaderSize+aes.BlockSize {
+			out = append(out, packets[:n:n])
+			packets = packets[n:]
+			if !complete {
 				continue
 			}
-			if n := len(p.parts); n > 0 {
-				end := p.parts[n-1]
-				if end.offset+end.size == serverHelloSize {
-					last = true
-					p.parts = append([]cryptoPart(nil), p.parts...)
-					p.parts[n-1].size += ticketExtension
-					p.size += ticketExtension
-					room -= ticketExtension
-				}
-			}
-			initial = append(initial, p)
+			short = 60 + randv2.IntN(320)
 		}
-		if len(initial) > 0 {
-			out = append(out, initial)
-		}
-		if last {
-			if room > finish+wireHeaderSize+aes.BlockSize {
-				out[len(out)-1] = append(initial,
-					packetShape{kind: handshakeLong, size: finish},
-					packetShape{kind: quicFixedBit, size: room - finish})
-			} else {
-				out = append(out, []packetShape{{kind: handshakeLong, size: finish}, {kind: quicFixedBit, size: 60 + randv2.IntN(320)}})
-			}
-			break
-		}
+		packets = append(packets, packetShape{kind: handshakeLong, size: handshakeSize},
+			packetShape{kind: quicFixedBit, size: short})
+		out = append(out, packets)
+		break
 	}
 	return out
 }

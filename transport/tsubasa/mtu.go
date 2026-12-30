@@ -125,10 +125,11 @@ func (s *session) checkMTU(p *udpPath, number uint64, bitmap []byte, now time.Ti
 	if r.queued {
 		return
 	}
-	longer := r.received(number, bitmap)
+	passed, longer := r.received(number, bitmap)
 	switch {
 	case longer && !r.waiting, r.waiting && number >= r.probes[len(r.probes)-1].number:
-		if r.decide(now, s.maxWireSize(), s.wire.prefixSize(), q) {
+		q.delivered(passed - s.wire.prefixSize())
+		if r.decide(now, passed, s.maxWireSize()) {
 			s.checkLengths()
 		}
 	case r.waiting || !r.due.IsZero() && !now.Before(r.due):
@@ -152,55 +153,77 @@ func (r *pathMTU) sent(number uint64, size int) {
 	}
 }
 
-func (r *pathMTU) received(number uint64, bitmap []byte) bool {
-	if len(bitmap) < reportBitmapSize || r.sentCount == 0 {
-		return false
+// A round can span several reports. Keep the largest acknowledged size
+// even after its bit leaves the receipt bitmap. A late success can reopen
+// a search that already settled on a smaller limit.
+func (r *pathMTU) received(number uint64, bitmap []byte) (passed int, longer bool) {
+	var received [2]uint64
+	if len(bitmap) >= reportBitmapSize {
+		received = [2]uint64{be.Uint64(bitmap), be.Uint64(bitmap[8:])}
 	}
-	bits := [2]uint64{be.Uint64(bitmap), be.Uint64(bitmap[8:])}
-	longer := false
 	for i := range r.probes[:r.sentCount] {
 		p := &r.probes[i]
-		if d := number - p.number; !p.arrived && d < reportBitmapBits && bits[d/64]&(1<<(d%64)) != 0 {
+		if !p.arrived {
+			age := number - p.number
+			if age >= reportBitmapBits || received[age/64]&(1<<(age%64)) == 0 {
+				continue
+			}
 			p.arrived = true
 			longer = longer || r.limit > 0 && p.size > r.limit
 		}
+		passed = max(passed, p.size)
 	}
-	return longer
+	return
 }
 
-func (r *pathMTU) decide(now time.Time, maxSize, prefix int, q *pathQuality) bool {
-	largest, miss := 0, 0
+// Losses below the largest success do not constrain the next search.
+func (r *pathMTU) nextSize(passed int) (next int) {
 	for _, p := range r.probes {
-		if p.arrived {
-			largest = max(largest, p.size)
+		if p.size > passed && (next == 0 || p.size < next) {
+			next = p.size
 		}
 	}
-	for _, p := range r.probes {
-		if p.size > largest && (miss == 0 || p.size < miss) {
-			miss = p.size
-		}
+	return
+}
+
+func (r *pathMTU) decide(now time.Time, passed, maxSize int) bool {
+	const (
+		resolution = 8 // bytes
+		recheck    = 30 * time.Second
+		maxRest    = 10 * time.Minute
+	)
+	backoff := min(maxRest, 2*r.rest)
+	if passed >= maxSize {
+		*r = pathMTU{answered: now, rest: max(time.Second, backoff)}
+		return false
 	}
-	q.delivered(largest - prefix)
+
 	r.waiting, r.due = false, now
-	switch {
-	case largest >= maxSize:
-		*r = pathMTU{answered: now, rest: min(10*time.Minute, max(2*r.rest, time.Second))}
-	case largest == 0 && r.confirmed > 0:
-		r.confirmed = 0 // retry at the last known size before treating an outage as a smaller MTU
-	case largest == 0 && r.low > mtuFloor:
-		r.low, r.high, r.final = max(mtuFloor, r.low/2), miss, false
-		r.limit = r.low
-	case largest <= r.low && r.final:
-		fresh := r.rest < 30*time.Second
-		r.rest = min(10*time.Minute, max(2*r.rest, 30*time.Second))
-		r.answered, r.due = now, now.Add(r.rest)
-		return fresh
-	default:
-		r.confirmed = max(largest, mtuFloor)
-		r.limit, r.low, r.high, r.final = r.confirmed, r.confirmed, miss, false
-		if miss-r.low <= 8 {
-			r.high, r.final = maxSize, true
+	if passed == 0 {
+		// Distinguish a transient outage from a change to the safe size.
+		if r.confirmed != 0 {
+			r.confirmed = 0
+			return false
 		}
+		if r.low > mtuFloor {
+			r.limit = max(mtuFloor, r.low/2)
+			r.low, r.high, r.final = r.limit, r.nextSize(0), false
+			return false
+		}
+	}
+	if r.final && passed <= r.low {
+		// Only the first confirmation requests a survey in the other direction.
+		first := r.rest < recheck
+		r.rest = max(recheck, backoff)
+		r.answered, r.due = now, now.Add(r.rest)
+		return first
+	}
+
+	r.limit = max(mtuFloor, passed)
+	r.low, r.high, r.confirmed = r.limit, r.nextSize(passed), r.limit
+	r.final = r.high-r.low <= resolution
+	if r.final {
+		r.high = maxSize
 	}
 	return false
 }

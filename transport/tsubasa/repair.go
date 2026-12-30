@@ -3,6 +3,8 @@ package tsubasa
 import (
 	"sort"
 	"time"
+
+	"golang.org/x/exp/slices"
 )
 
 func (g *outputStripe) giveUp() {
@@ -24,40 +26,33 @@ func (t *sender) supply(g *outputStripe, target float64) {
 	t.queueRepair(g)
 }
 
-// Keep the send order separate from the packet-number order used for ACKs.
-// An unselected stripe must retain its target until its turn comes.
-func (t *sender) queueRepair(g *outputStripe) {
-	if g.queued {
-		return
+// A datagram repair goes before a latency-sensitive stream, then bulk
+// repairs follow. The first packet number orders stripes within a class.
+func (g *outputStripe) repairClass() int {
+	switch {
+	case g.brief:
+		return 0
+	case g.urgent():
+		return 1
+	default:
+		return 2
 	}
-	g.queued = true
-	q := t.repairQueue
-	i := sort.Search(len(q), func(i int) bool {
-		if q[i].brief != g.brief {
-			return g.brief
-		}
-		if q[i].urgent() != g.urgent() {
-			return g.urgent()
-		}
-		return q[i].first > g.first
-	})
-	q = append(q, nil)
-	copy(q[i+1:], q[i:])
-	q[i] = g
-	t.repairQueue = q
+}
+
+func (t *sender) queueRepair(g *outputStripe) {
+	if !g.queued {
+		q, class := t.repairQueue, g.repairClass()
+		i := sort.Search(len(q), func(i int) bool {
+			c := q[i].repairClass()
+			return c > class || c == class && q[i].first > g.first
+		})
+		t.repairQueue = slices.Insert(q, i, g)
+		g.queued = true
+	}
 }
 
 func (t *sender) pruneRepairs() {
-	q := t.repairQueue[:0]
-	for _, g := range t.repairQueue {
-		if !g.done {
-			q = append(q, g)
-		}
-	}
-	for i := len(q); i < len(t.repairQueue); i++ {
-		t.repairQueue[i] = nil
-	}
-	t.repairQueue = q
+	t.repairQueue = slices.DeleteFunc(t.repairQueue, func(g *outputStripe) bool { return g.done })
 }
 
 func (m *mux) canSendWhole(l *lane) bool {
@@ -160,28 +155,31 @@ func (m *mux) wantsRepair(g *outputStripe) bool {
 	return false
 }
 
+// Only inspect the prefix up to the first usable repair. Keep other
+// lanes' work in order and close holes in the queue with one suffix move.
 func (m *mux) repairFor(l *lane) *outputStripe {
 	t := &m.tx
-	for i := 0; i < len(t.repairQueue); {
-		g := t.repairQueue[i]
-		if l != nil && g.on != l && m.lanes[g.on.id] == g.on {
-			i++
+	q := t.repairQueue
+	keep, end := 0, len(q)
+	var selected *outputStripe
+	for i, g := range q {
+		if l != nil && l != g.on && g.on == m.lanes[g.on.id] {
+			q[keep] = g
+			keep++
 			continue
 		}
 		if m.wantsRepair(g) {
-			return g
+			end, selected = i, g
+			break
 		}
 		g.queued = false
 		t.behindTail = t.behindTail || g.tail
-		q := t.repairQueue
-		copy(q[i:], q[i+1:])
-		q[len(q)-1] = nil
-		t.repairQueue = q[:len(q)-1]
 		if g.settled() {
 			m.reschedule()
 		}
 	}
-	return nil
+	t.repairQueue = slices.Delete(q, keep, end)
+	return selected
 }
 
 func (m *mux) probeRepair(now time.Time) *outputStripe {

@@ -94,13 +94,19 @@ func quicParameters() []byte {
 	return b
 }
 
-func returnLengths(name string) (int, int) {
-	for _, suffix := range []string{"google.com", "googleapis.com", "gstatic.com", "youtube.com", "ytimg.com"} {
-		if name == suffix || strings.HasSuffix(name, "."+suffix) {
-			return 416 + len(name), 70
-		}
+// Only the registrable label under .com selects the long ticket profile.
+// Both the ticket and the Initial token must use the same profile.
+func returnLengths(name string) (ticket, token int) {
+	const defaultTicket = 192
+	host, ok := strings.CutSuffix(name, ".com")
+	if !ok {
+		return defaultTicket, 0
 	}
-	return 192, 0
+	switch host[strings.LastIndexByte(host, '.')+1:] {
+	case "google", "googleapis", "gstatic", "youtube", "ytimg":
+		return 416 + len(name), 70
+	}
+	return defaultTicket, 0
 }
 
 func ticketOffer(size int) []byte {

@@ -2,21 +2,119 @@ package tsubasa
 
 import (
 	"math"
+	"math/bits"
 	"time"
 )
 
-const pauseHistoryBits = 1 << 15
+const (
+	pauseHistoryBits = 1 << 15
+	datagramSlack    = 3 * time.Millisecond
+	queueReports     = 4
+)
 
-// SOURCE and REPAIR elicit a bitmap for the last 128 datagrams. Count
-// losses after a short reordering allowance, separately for packets that
-// followed a gap. An idle path can reveal the loss without our own queue.
+// The peer counts backwards from the packet named in its report. Store
+// idle starts in the same bit order so both bitmaps can be compared directly.
+type pauseHistory [pauseHistoryBits / 64]uint64
+
+func (h *pauseHistory) endingAt(number uint64) uint64 {
+	index := number / 64 % uint64(len(h))
+	shift := 63 - number%64
+	previous := (index + uint64(len(h)) - 1) % uint64(len(h))
+	return h[index]>>shift | h[previous]<<(64-shift)
+}
+
+// Count the bits in [skip, end) of the report. A run starts at a missing
+// bit whose neighbour toward the newest packet was present. Carry that
+// bit across the word boundary, including when the first word was skipped.
+func (h *pauseHistory) count(number uint64, bitmap [2]uint64, skip, end uint64) (lost, runs, idle, idleLost int) {
+	var carry uint64
+	for _, received := range bitmap {
+		mask := (^uint64(0) << skip) & (^uint64(0) >> (64 - min(end, 64)))
+		paused := h.endingAt(number) & mask
+		missing := mask &^ received
+		idle += bits.OnesCount64(paused)
+		idleLost += bits.OnesCount64(paused & missing)
+		lost += bits.OnesCount64(missing)
+		runs += bits.OnesCount64(missing &^ (missing<<1 | carry))
+		if end <= 64 {
+			break
+		}
+		carry = missing >> 63
+		number, skip, end = number-64, 0, end-64
+	}
+	return
+}
+
 type datagramLoss struct {
-	lastSend, lastReport time.Time
+	paused               *pauseHistory
 	sent, through        uint64
+	lastSend, lastReport time.Time
 	gap, clean           float64
-	paused               *[pauseHistoryBits / 64]uint64
+	queued               int
 	all, rested          lossCounts
-	queue                [4]time.Duration
+}
+
+func (d *datagramLoss) send(number uint64, now time.Time) {
+	const maxGap = 20 * time.Millisecond
+	if d.paused == nil {
+		d.paused = new(pauseHistory)
+	}
+	elapsed := now.Sub(d.lastSend).Seconds()
+	d.lastSend = now
+	d.sent = max(number, d.sent)
+	word := &d.paused[number/64%uint64(len(d.paused))]
+	mask := uint64(1) << (63 - number%64)
+	*word &^= mask
+	if elapsed > d.gap {
+		*word |= mask
+	}
+	d.gap += (min(elapsed, maxGap.Seconds()) - d.gap) / 32
+}
+
+func (d *datagramLoss) report(number uint64, bitmap [2]uint64, queue time.Duration, now time.Time) {
+	d.queued = min(queueReports, d.queued+1)
+	if queue <= datagramSlack {
+		d.queued = 0
+	}
+	// Intersect the report with the uncounted packets still in the send
+	// history. Leave the newest half (at most one reorder interval) open.
+	if bitmap == [2]uint64{} || number <= d.through || number > d.sent || d.sent-number >= pauseHistoryBits {
+		return
+	}
+	span := number - d.through
+	end := min(span, min(reportBitmapBits, pauseHistoryBits-(d.sent-number)))
+	skip := min(span/2, min(reportBitmapBits/2, uint64(datagramSlack.Seconds()/max(d.gap, 1e-6))))
+	if end <= skip {
+		return
+	}
+	missed, runs, idle, idleLost := d.paused.count(number, bitmap, skip, end)
+	d.through = number - skip
+	n := float64(end - skip)
+	weight := d.retention(now, n, runs)
+	d.lastReport = now
+	d.all.update(n, float64(missed), weight)
+	d.rested.update(float64(idle), float64(idleLost), weight)
+	if missed == 0 {
+		d.clean = min(1e5, d.clean+n)
+	} else {
+		d.clean = 0
+	}
+}
+
+// Decay observations over two seconds. Several independent gaps can
+// signal a change of path. A single long gap preserves the history.
+func (d *datagramLoss) retention(now time.Time, n float64, runs int) float64 {
+	weight := 1.
+	if !d.lastReport.IsZero() {
+		weight = math.Exp(-float64(now.Sub(d.lastReport)) / float64(2*time.Second))
+	}
+	if runs > 1 {
+		expected := max(1., d.all.losses*weight) / max(1., d.all.samples*weight) * n
+		if float64(runs) > expected+4*math.Sqrt(expected)+1 {
+			return 0
+		}
+	}
+	return weight
 }
 
 type lossCounts struct {
@@ -29,133 +127,72 @@ type lossModel struct {
 }
 
 func (c *lossCounts) update(n, lost, weight float64) {
-	c.samples = c.samples*weight + n
-	c.losses = c.losses*weight + lost
-	c.variance *= weight
-	if n > 0 {
-		d := lost - c.losses/c.samples*n
-		c.variance += d * d
+	samples := c.samples*weight + n
+	failures := c.losses*weight + lost
+	residual := 0.
+	if n != 0 {
+		residual = lost - failures/samples*n
 	}
+	c.samples, c.losses = samples, failures
+	c.variance = c.variance*weight + residual*residual
 }
 
 func (c lossCounts) model() lossModel {
-	if c.losses < .01 {
-		return lossModel{dispersion: 1}
-	}
-	if c.losses >= c.samples {
-		return lossModel{rate: 1, dispersion: 1}
-	}
-	p := c.losses / c.samples
-	return lossModel{rate: p, dispersion: max(1., c.variance/(c.samples*p*(1-p)))}
-}
-
-func (d *datagramLoss) send(number uint64, now time.Time) {
-	if d.paused == nil {
-		d.paused = new([pauseHistoryBits / 64]uint64)
-	}
-	word, bit := &d.paused[number/64%uint64(len(d.paused))], uint64(1)<<(number%64)
-	interval := now.Sub(d.lastSend).Seconds()
-	if interval > d.gap {
-		*word |= bit
-	} else {
-		*word &^= bit
-	}
-	d.gap += (min(interval, .02) - d.gap) / 32
-	d.lastSend, d.sent = now, max(d.sent, number)
-}
-
-func (d *datagramLoss) report(number uint64, bitmap [2]uint64, queue time.Duration, now time.Time) {
-	copy(d.queue[:], d.queue[1:])
-	d.queue[len(d.queue)-1] = queue
-	if bitmap == [2]uint64{} || number > d.sent || number <= d.through {
-		return
-	}
-	hold := min(uint64(.003/max(d.gap, 1e-6)), min((number-d.through)/2, 64))
-	first := max(d.through+1, number-min(number, reportBitmapBits-1))
-	first = max(first, d.sent-min(d.sent, pauseHistoryBits-1))
-	last := number - hold
-	if first > last {
-		return
-	}
-	var missing, runs, idle, idleLost float64
-	previous := true
-	for i := first; i <= last; i++ {
-		back := number - i
-		got := bitmap[back/64]&(1<<(back%64)) != 0
-		if d.paused[i/64%uint64(len(d.paused))]&(1<<(i%64)) != 0 {
-			idle++
-			if !got {
-				idleLost++
-			}
+	m := lossModel{dispersion: 1}
+	if c.losses >= .01 {
+		m.rate = min(1., c.losses/c.samples)
+		// Compare observed variance with independent packet loss.
+		expected := c.samples * m.rate * (1 - m.rate)
+		if expected > 0 {
+			m.dispersion = max(1., c.variance/expected)
 		}
-		if !got {
-			missing++
-			if previous {
-				runs++
-			}
-		}
-		previous = got
 	}
-	d.through = last
-	weight := 1.
-	if !d.lastReport.IsZero() {
-		weight = math.Exp(-float64(now.Sub(d.lastReport)) / float64(2*time.Second))
-	}
-	d.lastReport = now
-	n := float64(last - first + 1)
-	expected := max(1., d.all.losses*weight) / max(1., d.all.samples*weight) * n
-	if runs > expected+4*math.Sqrt(expected)+1 {
-		weight = 0 // abrupt change, stop averaging with the old link
-	}
-	d.all.update(n, missing, weight)
-	d.rested.update(idle, idleLost, weight)
-	d.clean = min(1e5, d.clean+n)
-	if missing > 0 {
-		d.clean = 0
-	}
+	return m
 }
 
+// A materially better result after an idle interval isolates background
+// loss from queue pressure. Keep the full sample weight for path mixing.
 func (d *datagramLoss) estimate() (lossModel, float64) {
-	all, idle := d.all.model(), d.rested.model()
-	all.congested = true
-	for _, q := range d.queue {
-		if q <= 3*time.Millisecond {
-			all.congested = false
-			break
+	m := d.all.model()
+	m.congested = d.queued == queueReports
+	weight := d.all.samples
+	switch {
+	case m.rate == 0:
+		weight = max(weight, d.clean)
+	case d.rested.samples > 0:
+		rested := d.rested.model()
+		variance := m.rate * (1 - m.rate) * rested.dispersion / d.rested.samples
+		if rested.rate+2*math.Sqrt(variance) < m.rate {
+			rested.congested = true
+			return rested, weight
 		}
 	}
-	if all.rate == 0 {
-		return all, max(d.clean, d.all.samples)
-	}
-	if d.rested.samples > 0 && idle.rate+2*math.Sqrt(all.rate*(1-all.rate)*idle.dispersion/d.rested.samples) < all.rate {
-		idle.congested = true
-		return idle, d.all.samples
-	}
-	return all, d.all.samples
+	return m, weight
 }
 
 func (s *session) datagramModel() lossModel {
-	model := lossModel{dispersion: 1}
-	var count float64
-	for i, d := range s.along.paths {
-		if d == nil || s.activePaths&(1<<i) == 0 {
+	m := lossModel{dispersion: 1}
+	var samples float64
+	for paths := s.activePaths; paths != 0; paths &= paths - 1 {
+		d := s.along.paths[bits.TrailingZeros16(paths)]
+		if d == nil {
 			continue
 		}
 		path, n := d.estimate()
-		if n == 0 {
-			continue
+		if n > 0 {
+			samples += n
+			m.rate += (path.rate - m.rate) * n / samples
+			m.dispersion = max(m.dispersion, path.dispersion)
+			m.congested = m.congested || path.congested
 		}
-		count += n
-		model.rate += (path.rate - model.rate) * n / count
-		model.dispersion = max(model.dispersion, path.dispersion)
-		model.congested = model.congested || path.congested
 	}
-	// One-sided 95% Wilson upper bound with a conservative startup cap.
+	// Limit the one-sided 95% estimate on lightly sampled paths.
 	const z = 1.645
-	n, p := max(.001, count), model.rate
+	n, p := max(.001, samples), m.rate
+	limit := min(.6, max(.1, 1.5*p))
 	upper := (p + z*z/(2*n) + z*math.Sqrt(p*(1-p)/n+z*z/(4*n*n))) / (1 + z*z/n)
-	model.rate = min(upper, min(.6, max(.1, 1.5*p)))
-	return model
+	m.rate = min(upper, limit)
+	return m
 }
 
 // Find the smallest repair budget whose negative binomial tail is at

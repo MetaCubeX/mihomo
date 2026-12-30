@@ -283,36 +283,45 @@ type sizeSearch struct {
 	control  int
 }
 
-// A missing test packet only counts when a known good length made it
-// through in the same round. Bound the probability of ordinary loss
-// explaining all the missing samples by one in a million.
+// A round without a control reply says nothing about the candidate size.
+// Estimate ordinary loss from the usable rounds and stop once that rate
+// gives less than a one-in-a-million chance of missing every candidate.
 func (q *sizeSearch) test(n int) (passed, answered bool) {
-	sizes := []int{n}
-	if n != q.control {
-		sizes = append(sizes, q.control)
+	const (
+		maxSilent  = 8
+		maxRounds  = 24
+		maxRepeat  = 16
+		falseAlarm = 1e-6
+	)
+	sizes := []int{n, q.control}
+	if n == q.control {
+		sizes = sizes[:1]
 	}
-	repeat, sent, received, empty := q.settings.Repeat, 0, 0, 0
-	for i := 0; i < 24 && empty < 8; i++ {
-		counts := q.ask(sizes, repeat)
-		if counts == nil {
-			break
-		}
-		if counts[n] > 0 {
+	batch := q.settings.Repeat
+	var trials, lost, silent int
+	for rounds := maxRounds; rounds > 0; rounds-- {
+		replies := q.ask(sizes, batch)
+		switch {
+		case replies == nil:
+			return false, false
+		case replies[n] > 0:
 			return true, true
+		case replies[q.control] == 0:
+			silent++
+			if silent == maxSilent {
+				return false, false
+			}
+		default:
+			silent = 0
+			trials += batch
+			lost += max(0, batch-replies[q.control])
+			p := sparseLoss(uint64(lost), uint64(trials))
+			remaining := attemptsForLoss(p, falseAlarm) - trials
+			if remaining <= 0 {
+				return false, true
+			}
+			batch = min(maxRepeat, max(remaining, q.settings.Repeat))
 		}
-		if counts[q.control] == 0 {
-			empty++
-			continue
-		}
-		empty = 0
-		sent += repeat
-		received += min(repeat, counts[q.control])
-		miss := float64(sent-received+1) / float64(sent+2)
-		need := int(math.Ceil(math.Log(1e-6) / math.Log(miss)))
-		if sent >= need {
-			return false, true
-		}
-		repeat = min(16, max(q.settings.Repeat, need-sent))
 	}
 	return false, false
 }

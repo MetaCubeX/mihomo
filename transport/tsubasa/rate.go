@@ -80,13 +80,16 @@ func (b *backgroundLoad) send(now time.Time) {
 }
 
 func (b *backgroundLoad) observe(now time.Time, queue, rtt time.Duration) {
-	b.base = min(queue, b.base+now.Sub(b.heard)/8)
-	if queue-b.base <= rtt/50+2*time.Millisecond {
+	// A slowly rising floor follows propagation delay. Count only samples
+	// above the noise floor, retaining the count during a partial drain.
+	floor := min(b.base+now.Sub(b.heard)/8, queue)
+	switch {
+	case queue-floor <= rtt/50+2*time.Millisecond:
 		b.growing = 0
-	} else if queue >= b.queue {
+	case b.queue <= queue:
 		b.growing++
 	}
-	b.heard, b.queue = now, queue
+	b.base, b.queue, b.heard = floor, queue, now
 }
 
 // pathRate is the delivery-rate controller for a single address pair.
@@ -157,27 +160,39 @@ func (r *pathRate) reverseFlight() int {
 	return int(r.bandwidth * r.reverse.Seconds() * r.compensation())
 }
 
+// The window covers the forward flight and bytes still waiting for a
+// report on the reverse path. Only the forward flight has a packet floor.
 func (r *pathRate) window() int {
-	extra := r.reverseFlight()
-	minWindow := 4 * r.mss
+	const (
+		minPackets   = 4
+		burstPackets = 3
+	)
 	factor := r.compensation()
-	if r.mode == probeRTT {
-		return extra + max(minWindow, int(r.bandwidth*r.shortest.Seconds()*r.windowGain*factor))
+	reverse := int(r.bandwidth * r.reverse.Seconds() * factor)
+	floor := minPackets * r.mss
+	switch {
+	case r.mode == probeRTT:
+		probe := r.bandwidth * r.shortest.Seconds() * r.windowGain
+		return reverse + max(floor, int(probe*factor))
+	case r.bandwidth <= 0:
+		return reverse + r.initial()
+	case !r.sampled:
+		floor = r.initial()
 	}
-	if r.bandwidth <= 0 {
-		return extra + r.initial()
+
+	var forward int
+	switch {
+	case r.mode == probeBandwidth && r.allowance > 0 && r.allowance < r.minimum:
+		forward = int(r.bandwidth * (r.minimum + r.allowance).Seconds() * factor)
+	default:
+		// Round the target flight to bytes before compensating for loss.
+		forward = int(float64(r.bdpAt(r.windowGain)) * factor)
+		if r.mode == startup && r.minimum > 0 && r.trip > r.minimum {
+			extra := (r.trip - r.minimum).Seconds() / r.minimum.Seconds()
+			forward += r.bdpAt(extra)
+		}
 	}
-	w := int(float64(r.bdpAt(r.windowGain))*factor) + 3*r.mss
-	if r.mode == probeBandwidth && r.allowance > 0 && r.allowance < r.minimum {
-		w = int(r.bandwidth*(r.minimum+r.allowance).Seconds()*factor) + 3*r.mss
-	}
-	if r.mode == startup && r.trip > r.minimum && r.minimum > 0 {
-		w += r.bdpAt((r.trip - r.minimum).Seconds() / r.minimum.Seconds())
-	}
-	if !r.sampled {
-		minWindow = r.initial()
-	}
-	return extra + max(minWindow, w)
+	return reverse + max(floor, forward+burstPackets*r.mss)
 }
 
 func (r *pathRate) pace(srtt time.Duration) float64 {
@@ -209,41 +224,59 @@ func (r *pathRate) pacingGap(gap time.Duration) {
 	r.clockGap += (gap - r.clockGap) / 8
 }
 
+// Track the minimum queue in each third of the previous round. A sample
+// sent outside normal pacing disqualifies the round from trend detection.
+func (r *pathRate) recordQueue(elapsed, queue time.Duration) {
+	if elapsed < 0 || elapsed >= r.period {
+		return
+	}
+	slot := time.Duration(len(r.thirds)) * elapsed / r.period
+	bit := byte(1 << slot)
+	if r.seen&bit == 0 || r.thirds[slot] > queue {
+		r.thirds[slot] = queue
+		r.seen |= bit
+	}
+}
+
 func (r *pathRate) observe(now time.Time, s rateSample) {
 	if s.out <= 0 {
 		return
 	}
-	r.background.observe(now, s.queue, r.minimum)
-	if r.roundDelay == 0 || s.out < r.roundDelay {
-		r.roundDelay = s.out
+	// One-way clock offsets can make the measured forward delay exceed
+	// the whole RTT. Only split the RTT for the flight calculation.
+	forward := min(s.out, s.trip)
+	back := s.trip - forward
+	if r.tripMin != 0 {
+		forward = min(r.tripMin, forward)
+		back = min(r.reverseMin, back)
 	}
-	if !r.haveQueue || s.queue < r.roundQueue {
-		r.roundQueue, r.haveQueue = s.queue, true
+	r.tripMin, r.reverseMin = forward, back
+	if r.roundDelay == 0 {
+		r.roundDelay = s.out
+	} else {
+		r.roundDelay = min(r.roundDelay, s.out)
+	}
+
+	queue := s.queue
+	if r.haveQueue {
+		queue = min(queue, r.roundQueue)
+	}
+	r.roundQueue, r.haveQueue = queue, true
+	r.background.observe(now, s.queue, r.minimum)
+	if r.period > 0 {
+		if s.cruising {
+			r.recordQueue(s.sent.Sub(r.watch), s.queue)
+		} else {
+			r.seen |= 1 << len(r.thirds)
+		}
 	}
 	if r.mode == probeBandwidth && r.step < 2 {
-		r.probeQueue = max(r.probeQueue, s.queue)
-	}
-	reverse := max(s.trip-s.out, 0)
-	if r.tripMin == 0 {
-		r.tripMin, r.reverseMin = s.trip-reverse, reverse
-	}
-	r.tripMin = min(r.tripMin, s.trip-reverse)
-	r.reverseMin = min(r.reverseMin, reverse)
-	if r.period > 0 {
-		if !s.cruising {
-			r.seen |= 8
-		} else if elapsed := s.sent.Sub(r.watch); elapsed >= 0 && elapsed < r.period {
-			i := 3 * elapsed / r.period
-			if r.seen&(1<<i) == 0 || s.queue < r.thirds[i] {
-				r.seen |= 1 << i
-				r.thirds[i] = s.queue
-			}
-		}
+		r.probeQueue = max(s.queue, r.probeQueue)
 	}
 }
 
 func (r *pathRate) queueTrend(now time.Time) {
-	if r.mode != probeBandwidth || r.seen != 7 || r.watch.Before(r.reduced) {
+	if r.mode != probeBandwidth || r.seen != 1<<len(r.thirds)-1 || r.watch.Before(r.reduced) {
 		return
 	}
 	a, b, c := r.thirds[0], r.thirds[1], r.thirds[2]

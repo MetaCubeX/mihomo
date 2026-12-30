@@ -44,116 +44,119 @@ type scheduler struct {
 	trial                 *laneTrial
 }
 
+// Retire the old identity before reusing a path number. Outstanding
+// stripes keep referring to the old lane.
+func (m *mux) retireLane(l *lane, now time.Time) {
+	if l == m.main || l.helper || m.trying(l) {
+		m.finishTrial()
+	}
+	if m.quick == l {
+		m.quick = nil
+	}
+	if m.main == l {
+		m.main = nil
+	}
+	m.lostLane(l, now)
+	saved := l.learned()
+	saved.udpPath, saved.helper = nil, false
+	saved.retry, saved.backoff = time.Time{}, 0
+	m.previous.lanes[l.id], m.lanes[l.id] = saved, nil
+}
+
+// The path counters include probes. Measure variation using just the
+// traffic outside of probes, but feed all deliveries to the burst pacer.
+func (l *lane) feedback(now time.Time) {
+	q := &l.tx
+	if l.counted < q.counted {
+		n, lost := q.counted-l.counted, q.missing-l.missing
+		l.counted, l.missing = q.counted, q.missing
+		l.burst.feedback(n, lost, q)
+		l.losses.add(n, lost, now)
+
+		old, current := l.observed, q.unforced
+		l.observed = current
+		change := (current.sent - current.received) - (old.sent - old.received)
+		l.losses.variation.add(current.sent-old.sent, change)
+	}
+	l.burst.expire(now, q)
+}
+
 func (m *mux) refresh(now time.Time) bool {
 	mask, doubt, spread := m.streamPaths(now)
 	if mask == 0 {
 		return false
 	}
-	a := &m.scheduler
-	a.mask, a.spread, a.widest, a.worth = mask, spread, 0, 0
-	for i, p := range m.paths {
-		l := a.lanes[i]
-		if l != nil && (l.udpPath != p || mask&(1<<i) == 0) {
-			if a.trial != nil && (a.trial.candidate == l || l.helper || a.main == l) {
-				a.finishTrial()
-			}
-			if l == a.main {
-				a.main = nil
-			}
-			if l == a.quick {
-				a.quick = nil
-			}
-			m.lostLane(l, now)
-			old := l.learned()
-			old.helper, old.retry, old.backoff = false, time.Time{}, 0
-			old.udpPath = nil
-			m.previous.lanes[i] = old
+	paths := mask | m.mask
+	m.mask, m.spread = mask, spread
+	m.widest, m.worth = 0, 0
+	for ; paths != 0; paths &= paths - 1 {
+		id := bits.TrailingZeros16(paths)
+		p, l := m.paths[id], m.lanes[id]
+		if l != nil && (mask&(1<<id) == 0 || l.udpPath != p) {
+			m.retireLane(l, now)
 			l = nil
-			a.lanes[i] = nil
 		}
-		if mask&(1<<i) == 0 {
-			continue
+		if mask&(1<<id) != 0 {
+			if l == nil {
+				l = m.newLane(p)
+				m.lanes[id] = l
+			}
+			l.doubtful = doubt&(1<<id) != 0
+			m.widest = max(m.widest, p.tx.rate.window())
+			m.worth = max(m.worth, p.tx.rate.bdp())
+			l.feedback(now)
 		}
-		if l == nil {
-			l = m.newLane(p)
-			a.lanes[i] = l
-		}
-		l.doubtful = doubt&(1<<i) != 0
-		a.widest = max(a.widest, p.tx.rate.window())
-		a.worth = max(a.worth, p.tx.rate.bdp())
-		if p.tx.counted > l.counted {
-			n, lost := p.tx.counted-l.counted, p.tx.missing-l.missing
-			l.burst.feedback(n, lost, &p.tx)
-			l.losses.add(n, lost, now)
-			d := p.tx.unforced
-			l.losses.variation.add(d.sent-l.observed.sent, (d.sent-d.received)-(l.observed.sent-l.observed.received))
-			l.observed = d
-			l.counted, l.missing = p.tx.counted, p.tx.missing
-		}
-		l.burst.expire(now, &p.tx)
 	}
-	a.compareQueues()
+	m.compareQueues()
 	return true
 }
 
 func (l *lane) trip() time.Duration {
-	if l.tx.rtt <= 0 {
-		return initialRTT
+	if l.tx.rtt > 0 {
+		return l.tx.rtt
 	}
-	return l.tx.rtt
-}
-
-func (l *lane) speed() float64 {
-	r := &l.tx.rate
-	return max(r.bandwidth, float64(min(r.initial(), r.window()))/l.trip().Seconds())
+	return initialRTT
 }
 
 func transferTime(bytes int, rate float64) time.Duration {
-	if bytes <= 0 {
+	switch {
+	case bytes <= 0:
 		return 0
-	}
-	if rate <= 0 {
+	case rate <= 0:
 		return time.Hour
+	default:
+		return time.Duration(float64(bytes) / rate * float64(time.Second))
 	}
-	return time.Duration(float64(bytes) / rate * float64(time.Second))
 }
 
 func (l *lane) takes(bytes int) time.Duration {
-	return transferTime(bytes, l.speed())
+	r := &l.tx.rate
+	floor := float64(min(r.window(), r.initial())) / l.trip().Seconds()
+	return transferTime(bytes, max(floor, r.bandwidth))
 }
 
-// While finding the delivery rate, allow the incumbent to keep increasing
-// its pace each round. A challenger has to win at its measured speed.
+// Give the current bulk path credit for growth during startup. Account
+// for full rounds at increasing rates, then for the partial last round.
 func (l *lane) finish(bytes int) time.Duration {
-	if l.tx.rate.filled || l.tx.rtt == 0 {
+	q := &l.tx
+	if q.rate.filled || q.rtt == 0 {
 		return l.takes(bytes)
 	}
-	speed := l.tx.rate.pace(l.tx.rtt)
-	left := float64(bytes)
-	var elapsed time.Duration
-	for speed > 0 && left > speed*l.tx.rtt.Seconds() {
-		left -= speed * l.tx.rtt.Seconds()
-		elapsed += l.tx.rtt
+	remaining := float64(bytes)
+	speed := q.rate.pace(q.rtt)
+	for elapsed := time.Duration(0); speed > 0; elapsed += q.rtt {
+		budget := speed * q.rtt.Seconds()
+		if remaining <= budget {
+			return elapsed + time.Duration(remaining/speed*float64(time.Second))
+		}
+		remaining -= budget
 		speed *= startupGain
 	}
-	if speed <= 0 {
-		return time.Hour
-	}
-	return elapsed + time.Duration(left/speed*float64(time.Second))
+	return time.Hour
 }
 
-func (l *lane) reportWait(now time.Time) (wait, late time.Duration) {
-	at := l.tx.sinceSent(l.epoch)
-	if at.IsZero() {
-		return
-	}
-	due := at.Add(l.tx.rtt).Sub(now)
-	jitter := max(4*l.tx.deviation, l.tx.rtt/4)
-	return max(due, 0), max(min(-due, now.Sub(l.tx.heard))-jitter, 0)
-}
-
-func (l *lane) rested(now time.Time) bool {
-	return now.Sub(l.started) < l.tx.rtt || now.Sub(l.last) > l.tx.rtt && l.tx.flight() < l.tx.rate.initial()/8
+func (l *lane) idle(now time.Time) bool {
+	return now.Sub(l.last) > l.tx.rtt && l.tx.flight() < l.tx.rate.initial()/8
 }
 
 func (l *lane) loss() float64 {
@@ -161,256 +164,301 @@ func (l *lane) loss() float64 {
 	return (d.sent - d.received + 1) / (d.sent + 2)
 }
 
-// Arrival times include the common difference between the endpoints'
-// clocks. Subtract it before comparing relative completion times.
-func (l *lane) arrival(size, windows int, now time.Time, ignoreLate bool) time.Duration {
-	if l.doubtful {
-		return time.Hour
+// A pending ACK can either release a full window in the future or be so
+// overdue that we should penalize the path. A fresh report bounds that
+// penalty even if it did not acknowledge the oldest packet.
+func (l *lane) reportWait(now time.Time) (wait, late time.Duration) {
+	sent := l.tx.sinceSent(l.epoch)
+	if sent.IsZero() {
+		return 0, 0
 	}
-	wait, late := l.reportWait(now)
-	if ignoreLate {
-		late = 0
+	due := sent.Add(l.tx.rtt)
+	if due.After(now) {
+		return due.Sub(now), 0
 	}
-	delay := l.tx.low.value()
-	start := max(max(l.next.Sub(now), l.tx.out-delay), late)
-	if l.outstanding()+size > windows*l.tx.rate.window() {
-		start = max(start, wait)
-	}
-	return start + l.takes(size) + delay + time.Duration(l.loss()*float64(l.tx.rtt))
+	overdue := min(now.Sub(due), now.Sub(l.tx.heard))
+	slack := max(l.tx.rtt/4, 4*l.tx.deviation)
+	return 0, max(0, overdue-slack)
 }
 
-func (l *lane) conservative(size, windows int, now time.Time) time.Duration {
-	t := l.arrival(size, windows, now, false)
-	if !l.tx.rate.filled {
-		if at := l.tx.sinceSent(l.epoch); !at.IsZero() {
-			t += max(l.takes(l.tx.flight())-now.Sub(at), 0)
-		}
-	}
-	return t
-}
-
-func (a *scheduler) chooseMain(backlog, size int, now time.Time) {
-	best := a.main
-	if best != nil && !best.doubtful && backlog <= best.tx.rate.initial() {
-		return
-	}
-	for _, l := range a.lanes {
-		if l == nil || l == best {
-			continue
-		}
-		if best == nil {
-			best = l
-			continue
-		}
-		base := min(l.tx.low.value(), best.tx.low.value())
-		alternative := l.conservative(size, 1, now) - base + l.takes(backlog)
-		incumbent := best.arrival(size, 1, now, best == a.main && best.rested(now)) - base + best.finish(backlog)
-		if alternative < incumbent*3/4 {
-			best.helper, l.helper = l.helper, false
-			best = l
-		}
-	}
-	if best != a.main {
-		a.finishTrial()
-		a.main = best
-	}
-}
-
-// Treat the previous winner as the first candidate. The next lane has
-// to save more time than the mean jitter of the two paths.
-func (a *scheduler) fastest(size, windows int, now time.Time) *lane {
-	paths := a.mask
-	id := bits.TrailingZeros16(paths)
-	if a.quick != nil {
-		id = int(a.quick.id)
-	}
-	var winner *lane
-	var eta time.Duration
-	for ; paths != 0; id = bits.TrailingZeros16(paths) {
-		paths &^= 1 << id
-		l := a.lanes[id]
-		if l.full() {
-			continue
-		}
-		if paths == 0 && winner == nil {
-			winner = l
-			break
-		}
-		at := l.arrival(size, windows, now, false)
-		if winner != nil && at+(winner.tx.deviation+l.tx.deviation)/2 >= eta {
-			continue
-		}
-		winner, eta = l, at
-	}
-	a.quick = winner
-	return winner
-}
-
-// A small response may leave the main queue if it fits entirely in the
-// other window and still arrives sooner after allowing for RTT variance.
-func (a *scheduler) forStream(left, size, windows int, now time.Time) *lane {
-	if a.main.full() {
-		return a.fastest(size, windows, now)
-	}
-	if left > a.widest || a.mask&(a.mask-1) == 0 {
-		return a.main
-	}
-	best := a.main
-	earliest := best.arrival(size, windows, now, false) + best.finish(left)
-	for _, l := range a.lanes {
-		if l == nil || l == a.main || l.doubtful || l.full() || l.outstanding()+left+size > windows*l.tx.rate.window() {
-			continue
-		}
-		eta := l.conservative(size, windows, now) + l.takes(left) + (l.tx.deviation+a.main.tx.deviation)/2
-		if eta < earliest {
-			best, earliest = l, eta
-		}
-	}
-	return best
-}
-
-func (a *scheduler) assists(l, first *lane, size, backlog int, now time.Time) bool {
-	if l == nil || l == first || l.doubtful || backlog == 0 {
-		return false
-	}
-	if l == a.main {
-		return true
-	}
-	_, late := a.main.reportWait(now)
-	if !l.helper && !a.trying(l) && late == 0 {
-		return false
-	}
-	return l.conservative(size, 1, now) < a.main.arrival(size, 1, now, false)+a.main.finish(backlog)
-}
-
-func (l *lane) outstanding() int {
-	return l.tx.flight() + l.writes.bytes
-}
+func (l *lane) outstanding() int { return l.tx.flight() + l.writes.bytes }
 
 func (l *lane) fits(size, windows int) bool {
 	if l.tx.rate.mode == probeRTT {
 		windows = 1
 	}
-	return l.outstanding()+size <= windows*l.tx.rate.window()
+	return size+l.outstanding() <= l.tx.rate.window()*windows
 }
 
-func (l *lane) ready(size, windows int, now time.Time, next *time.Time) bool {
-	return l.fits(size, windows) && l.paceReady(now, next)
-}
-
-func (l *lane) paceReady(now time.Time, next *time.Time) bool {
-	if l.next.Sub(now) <= 2*paceQuantum {
-		return true
+// The delay estimates share the same unknown clock offset. Account for
+// both the sender's pacing clock and the queue already on the path.
+func (l *lane) arrival(size, windows int, now time.Time, ignoreLate bool) time.Duration {
+	if l.doubtful {
+		return time.Hour
 	}
-	if l.heldAt.IsZero() {
-		l.heldAt = now
+	q := &l.tx
+	delay := q.low.value()
+	wait, penalty := l.reportWait(now)
+	if ignoreLate {
+		penalty = 0
 	}
-	*next = earlier(*next, l.next.Add(-paceQuantum))
-	return false
+	ready := max(l.next.Sub(now), q.out-delay)
+	if size+l.outstanding() > q.rate.window()*windows {
+		ready = max(ready, wait)
+	}
+	retry := time.Duration(float64(q.rtt) * l.loss())
+	return max(ready, penalty) + l.takes(size) + delay + retry
 }
 
-// Tell each path how much of the queue it could actually send. A path we
-// leave idle despite an open window must not lower its delivery estimate.
-func (m *mux) offer(first *lane, waiting, backlog, size int, now time.Time) {
-	first.tx.rate.checkResume(now, waiting)
-	first.tx.offer(waiting)
-	for _, l := range m.lanes {
-		if l != nil && m.tx.backlog == 0 && m.tx.inFlight > 0 {
-			m.pause(l, now, false)
-		}
-		if l == nil || l == first {
+// A challenger has to clear any unmeasured startup flight at its current
+// speed before its estimate can displace the incumbent.
+func (l *lane) conservative(size, windows int, now time.Time) time.Duration {
+	at := l.arrival(size, windows, now, false)
+	if l.tx.rate.filled {
+		return at
+	}
+	sent := l.tx.sinceSent(l.epoch)
+	if sent.IsZero() {
+		return at
+	}
+	return at + max(0, l.takes(l.tx.flight())-now.Sub(sent))
+}
+
+func (a *scheduler) chooseMain(backlog, size int, now time.Time) {
+	current := a.main
+	if current != nil && !current.doubtful && current.tx.rate.initial() >= backlog {
+		return
+	}
+	// Reuse the projection across challengers until one wins. Only the
+	// common clock offset depends on the pair being compared.
+	var incumbent laneChoice
+	for paths := a.mask; paths != 0; paths &= paths - 1 {
+		l := a.lanes[bits.TrailingZeros16(paths)]
+		if current == nil {
+			current = l
 			continue
 		}
-		assist := m.assists(l, first, size, backlog, now)
-		if assist {
-			l.tx.rate.checkResume(now, backlog)
-			l.tx.offer(backlog)
-			if m.share(l) < 1 {
-				l.tx.rate.freeze = now.Add(2 * l.tx.rtt)
+		if current == l {
+			continue
+		}
+		if incumbent.lane != current {
+			rested := current == a.main && (now.Sub(current.started) < current.tx.rtt || current.idle(now))
+			incumbent.lane = current
+			incumbent.at = current.arrival(size, 1, now, rested) + current.finish(backlog)
+		}
+		origin := min(current.tx.low.value(), l.tx.low.value())
+		finish := l.conservative(size, 1, now) + l.takes(backlog)
+		if finish-origin < (incumbent.at-origin)*3/4 {
+			current.helper, l.helper = l.helper, false
+			current = l
+		}
+	}
+	if current != a.main {
+		a.finishTrial()
+		a.main = current
+	}
+}
+
+// A tie keeps the first candidate. For a short packet the last winner
+// also gets a margin of half the combined RTT deviations.
+type laneChoice struct {
+	lane *lane
+	at   time.Duration
+}
+
+func (c *laneChoice) consider(l *lane, at time.Duration) {
+	if c.lane == nil || at < c.at {
+		c.lane, c.at = l, at
+	}
+}
+
+func (a *scheduler) fastest(size, windows int, now time.Time) *lane {
+	var pick laneChoice
+	paths := a.mask
+	if l := a.quick; l != nil {
+		paths &^= 1 << l.id
+		if !l.full() {
+			if paths == 0 {
+				return l
 			}
-		} else if l.tx.flight() > 0 {
-			l.tx.rate.checkResume(now, 0)
-			l.tx.offer(0)
-		}
-		if l.tx.flight() == 0 {
-			continue
-		}
-		if !l.fits(size, 1) {
-			m.pause(l, now, true)
-		} else if !assist {
-			l.tx.dry()
-			m.pause(l, now, false)
+			pick = laneChoice{l, l.arrival(size, windows, now, false)}
 		}
 	}
+	for paths != 0 {
+		l := a.lanes[bits.TrailingZeros16(paths)]
+		paths &= paths - 1
+		if l.full() {
+			continue
+		}
+		if pick.lane == nil && paths == 0 {
+			pick.lane = l
+			break
+		}
+		at := l.arrival(size, windows, now, false)
+		if pick.lane == nil || at+(l.tx.deviation+pick.lane.tx.deviation)/2 < pick.at {
+			pick = laneChoice{l, at}
+		}
+	}
+	a.quick = pick.lane
+	return pick.lane
+}
+
+// Divert a response only when the other path can take all of it now.
+func (a *scheduler) forStream(left, size, windows int, now time.Time) *lane {
+	main := a.main
+	if main.full() {
+		return a.fastest(size, windows, now)
+	}
+	paths := a.mask &^ (1 << main.id)
+	if paths == 0 || left > a.widest {
+		return main
+	}
+	pick := laneChoice{main, main.arrival(size, windows, now, false) + main.finish(left)}
+	for ; paths != 0; paths &= paths - 1 {
+		l := a.lanes[bits.TrailingZeros16(paths)]
+		if l.full() || l.doubtful {
+			continue
+		}
+		if left+size+l.outstanding() <= windows*l.tx.rate.window() {
+			jitter := (main.tx.deviation + l.tx.deviation) / 2
+			pick.consider(l, l.conservative(size, windows, now)+l.takes(left)+jitter)
+		}
+	}
+	return pick.lane
+}
+
+func (a *scheduler) spare(exclude uint16, size int, now time.Time) (*lane, time.Duration) {
+	var pick laneChoice
+	for paths := a.mask &^ exclude; paths != 0; paths &= paths - 1 {
+		l := a.lanes[bits.TrailingZeros16(paths)]
+		if !l.full() && !l.doubtful {
+			pick.consider(l, l.arrival(size, 2, now, false))
+		}
+	}
+	return pick.lane, pick.at
+}
+
+func (a *scheduler) assists(l *lane, size, backlog int, now time.Time) bool {
+	switch {
+	case backlog == 0 || l.doubtful:
+		return false
+	case l == a.main:
+		return true
+	case !l.helper && !a.trying(l):
+		if _, late := a.main.reportWait(now); late == 0 {
+			return false
+		}
+	}
+	end := a.main.arrival(size, 1, now, false) + a.main.finish(backlog)
+	return l.conservative(size, 1, now) < end
 }
 
 func (a *scheduler) helperFor(first *lane, size, backlog int, now time.Time, next *time.Time) *lane {
-	var best *lane
-	var earliest time.Duration
-	for _, l := range a.lanes {
-		if !a.assists(l, first, size, backlog, now) || l.full() || !l.ready(size, 1, now, next) {
+	var pick laneChoice
+	for paths := a.mask &^ (1 << first.id); paths != 0; paths &= paths - 1 {
+		l := a.lanes[bits.TrailingZeros16(paths)]
+		if l.full() || !a.assists(l, size, backlog, now) {
 			continue
 		}
-		eta := l.arrival(size, 1, now, false)
-		if best == nil || eta < earliest {
-			best, earliest = l, eta
+		if l.fits(size, 1) && l.paceReady(now, next) {
+			pick.consider(l, l.arrival(size, 1, now, false))
 		}
 	}
-	return best
+	return pick.lane
+}
+
+func (l *lane) demand(n int, now time.Time) {
+	l.tx.rate.checkResume(now, n)
+	l.tx.offer(n)
+}
+
+// An idle lane with room for more data is application limited. Only offer
+// it the whole backlog if it can help finish that backlog sooner.
+func (m *mux) offer(first *lane, waiting, backlog, size int, now time.Time) {
+	first.demand(waiting, now)
+	empty := m.tx.backlog == 0 && m.tx.inFlight > 0
+	for paths := m.mask; paths != 0; paths &= paths - 1 {
+		l := m.lanes[bits.TrailingZeros16(paths)]
+		if empty {
+			m.pause(l, now, false)
+		}
+		if l == first {
+			continue
+		}
+		flight := l.tx.flight()
+		help := m.assists(l, size, backlog, now)
+		if help {
+			l.demand(backlog, now)
+			if m.share(l) < 1 {
+				l.tx.rate.freeze = now.Add(2 * l.tx.rtt)
+			}
+		} else if flight != 0 {
+			l.demand(0, now)
+		}
+		if flight > 0 {
+			if !l.fits(size, 1) {
+				m.pause(l, now, true)
+			} else if !help {
+				l.tx.dry()
+				m.pause(l, now, false)
+			}
+		}
+	}
+}
+
+func (l *lane) paceReady(now time.Time, next *time.Time) bool {
+	if l.next.Sub(now) > 2*paceQuantum {
+		*next = earlier(*next, l.next.Add(-paceQuantum))
+		if l.heldAt.IsZero() {
+			l.heldAt = now
+		}
+		return false
+	}
+	return true
 }
 
 func (l *lane) pace(bytes int, rate float64, now time.Time) {
-	if rate <= 0 {
-		return
+	if rate > 0 {
+		start := now.Add(-2 * paceQuantum)
+		if l.next.After(start) {
+			start = l.next
+		}
+		l.next = start.Add(transferTime(bytes, rate))
 	}
-	if floor := now.Add(-2 * paceQuantum); l.next.Before(floor) {
-		l.next = floor
-	}
-	l.next = l.next.Add(transferTime(bytes, rate))
 }
 
 func (m *mux) charge(l *lane, n int, speed float64, now time.Time) {
-	a := &m.scheduler
+	if l.idle(now) {
+		l.started = now
+	}
+	l.last = now
 	if !l.heldAt.IsZero() {
 		l.tx.rate.pacingGap(now.Sub(l.heldAt))
 		l.heldAt = time.Time{}
 	}
-	if now.Sub(l.last) > l.tx.rtt && l.tx.flight() < l.tx.rate.initial()/8 {
-		l.started = now
-	}
-	l.last = now
-	l.pace(n+min(l.reportBytes, n), speed, now)
+	// Charge at most one packet of accumulated feedback to this send.
+	l.pace(n+min(n, l.reportBytes), speed, now)
 	l.reportBytes = 0
-	if m.config.MaxRate > 0 {
+	if limit := m.config.MaxRate; limit > 0 {
 		line := &m.line
 		if m.server != nil {
 			line = &m.server.line
 		}
-		if at := line.reserve(now, n+m.wire.prefixSize(), m.config.MaxRate); at.After(l.next) {
+		at := line.reserve(now, n+m.wire.prefixSize(), limit)
+		if at.After(l.next) {
 			l.next = at
 		}
 	}
-	if l != a.main && !l.helper && a.main.tx.rate.filled {
-		if a.trying(l) && a.trial.extra {
-			a.trial.borrowed += n
-		} else {
-			a.main.pace(n, a.main.tx.rate.pace(a.main.tx.rtt), now)
-		}
-	}
-}
 
-func (a *scheduler) spare(exclude uint16, size int, now time.Time) (*lane, time.Duration) {
-	var best *lane
-	var earliest time.Duration
-	for mask := a.mask &^ exclude; mask != 0; mask &= mask - 1 {
-		l := a.lanes[bits.TrailingZeros16(mask)]
-		if l.doubtful || l.full() {
-			continue
-		}
-		t := l.arrival(size, 2, now, false)
-		if best == nil || t < earliest {
-			best, earliest = l, t
-		}
+	// A temporary path borrows the main path's budget. During a trial
+	// the extra phase defers the charge until the verdict is known.
+	main := m.main
+	switch {
+	case l == main || l.helper || !main.tx.rate.filled:
+		return
+	case m.trying(l) && m.trial.extra:
+		m.trial.borrowed += n
+	default:
+		main.pace(n, main.tx.rate.pace(main.tx.rtt), now)
 	}
-	return best, earliest
 }

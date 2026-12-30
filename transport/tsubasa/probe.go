@@ -15,16 +15,19 @@ type pathProbe struct {
 	wait                                  time.Duration
 }
 
+func (a *pathProbe) deadline() time.Time { return a.askedAt.Add(a.wait) }
+
+// Wait for the last probe in the train. Once the path is marked dead,
+// only a peer report can revive it.
 func (p *udpPath) checkDead(now time.Time) bool {
 	a := &p.probing
-	if a.asked > 0 && a.asked >= a.need && now.Sub(a.askedAt) >= a.wait {
-		p.dead = true
+	if !p.dead && a.asked >= max(1, a.need) {
+		p.dead = !now.Before(a.deadline())
 	}
 	return p.dead
 }
 
-// Smooth lightly sampled paths with two observations at the loss rate of
-// their siblings. Without any siblings the prior is one loss in two.
+// Model the two directions separately. A path can be reliable in only one.
 type direction struct {
 	samples, lost     float64
 	others, otherLoss float64
@@ -43,13 +46,23 @@ func (d *direction) add(own bool, v delivery) {
 }
 
 func (d direction) probability() float64 {
-	other := (1 + d.otherLoss) / (2 + d.others)
-	return max((d.lost+2*other)/(2+d.samples), 1/(d.samples+d.others+2))
+	// Start with one failure and one success. Treat the estimate from
+	// sibling paths as two more observations on this path. Never infer
+	// less than one loss across the combined sample.
+	const prior = 2
+	weight := d.samples + prior
+	losses := d.lost + prior*(d.otherLoss+1)/(d.others+prior)
+	return max(losses/weight, 1/(d.samples+d.others+prior))
+}
+
+// Number of independent misses needed to drive p^n down to the threshold.
+func attemptsForLoss(p, threshold float64) int {
+	return max(1, int(math.Ceil(math.Log(threshold)/math.Log(p))))
 }
 
 func questions(out, in direction, threshold float64) int {
 	miss := 1 - (1-out.probability())*(1-in.probability())
-	return max(1, int(math.Ceil(math.Log(threshold)/math.Log(min(miss, .75)))))
+	return attemptsForLoss(min(miss, .75), threshold)
 }
 
 func (s *session) answerWait(p *udpPath) time.Duration {
@@ -133,16 +146,30 @@ func (s *session) traffic(now time.Time) {
 // After idle only one NAT binding may still be open. The responder avoids
 // the others until a fresh packet reaches it on each one.
 func (s *session) checkBindings(now time.Time) {
-	var newest time.Time
-	for i, p := range s.paths {
-		if p != nil && p.rx.highestAt.After(newest) {
-			newest, s.held = p.rx.highestAt, byte(i)
+	const bindingIdle = 20 * time.Second
+	var latest time.Time
+	var idle uint16
+	for id, p := range s.paths {
+		if p == nil || p.rx.highestAt.IsZero() {
+			continue
+		}
+		at := p.rx.highestAt
+		if at.After(latest) {
+			latest, s.held = at, byte(id)
+		}
+		if now.Sub(at) > bindingIdle {
+			idle |= 1 << id
 		}
 	}
-	s.doubt = 0
-	for i, p := range s.paths {
-		if p != nil && !p.rx.highestAt.IsZero() && now.Sub(p.rx.highestAt) > 20*time.Second && newest.Sub(p.rx.highestAt) > busyFor {
-			s.doubt |= 1 << i
+
+	// Bindings last seen in the same burst as the newest one stay usable,
+	// even when the whole session was idle.
+	s.doubt = idle
+	for idle != 0 {
+		id := bits.TrailingZeros16(idle)
+		idle &= idle - 1
+		if latest.Sub(s.paths[id].rx.highestAt) <= busyFor {
+			s.doubt &^= 1 << id
 		}
 	}
 }
@@ -166,7 +193,7 @@ func (s *session) unanswered(now time.Time, early bool) time.Time {
 		if early {
 			need = min(need, a.doubt)
 		}
-		if now.Sub(a.askedAt) < a.wait {
+		if now.Before(a.deadline()) {
 			n--
 		}
 		if n >= max(2, need) && a.waiting.After(s.arrived) && now.Sub(a.waiting) >= 300*time.Millisecond {
@@ -226,7 +253,7 @@ func (s *session) questionAt(p *udpPath, busy, rest bool) time.Time {
 		}
 		return a.askedAt.Add((time.Second << backoff) - 3*time.Millisecond)
 	case a.asked > 0:
-		return a.askedAt.Add(a.wait)
+		return a.deadline()
 	case !a.dueFrom.IsZero():
 		return a.dueFrom.Add(s.wantReports + s.answerWait(p))
 	default:

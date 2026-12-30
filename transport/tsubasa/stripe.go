@@ -197,15 +197,18 @@ func (m *mux) closeStripe(g *outputStripe, now time.Time, ahead bool) {
 	}
 }
 
+// The first pause fixes the deadline. A pause counts as window pressure
+// only if the application has had data queued for the entire interval.
 func (m *mux) pause(l *lane, now time.Time, held bool) {
-	if l.quietDone || len(m.tx.pending) == 0 {
+	switch {
+	case l.quietDone || len(m.tx.pending) == 0:
 		return
-	}
-	if l.quietAt.IsZero() {
-		l.quietAt, l.quietHeld = now.Add(stripePause), held
+	case !l.quietAt.IsZero():
+		l.quietHeld = l.quietHeld && held
+	default:
+		l.quietHeld = held
+		l.quietAt = now.Add(stripePause)
 		m.reschedule()
-	} else if !held {
-		l.quietHeld = false
 	}
 }
 
