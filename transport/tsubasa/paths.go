@@ -20,6 +20,7 @@ const (
 type udpPath struct {
 	kept    bool
 	greeted bool
+	warmup  uint8 // large packets remaining at the initial QUIC size
 	flow    [quicCIDSize]byte
 	flowAt  time.Time
 	site    string
@@ -52,15 +53,17 @@ func newPath(id byte, remote net.Addr, mtu int, now time.Time) *udpPath {
 	return p
 }
 
-// A closed socket must not keep its send history alive. Its last rate
-// and length measurements can still help with a subsequent handshake.
+// Keep cumulative report counters when reusing a path number on this
+// link. Only the rate and MTU hints survive a new handshake.
 type pathHint struct {
 	rate rateHint
 	mtu  int
+	rx   pathCounters
+	last deliverySample
 }
 
 func (p *udpPath) hint() pathHint {
-	return pathHint{rate: p.tx.retained(), mtu: p.mtu.limit}
+	return pathHint{rate: p.tx.retained(), mtu: p.mtu.limit, rx: p.rx.pathCounters, last: p.tx.last}
 }
 
 func (s *session) installPath(p *udpPath, now time.Time) {
@@ -71,11 +74,7 @@ func (s *session) replacePath(p, old *udpPath, now time.Time, moved bool) {
 	bit := uint16(1) << p.id
 	if old != nil {
 		old.stopWriter()
-		// A rebinding changes the route but not the cumulative wire counters.
-		p.rx.counter, p.rx.packets, p.rx.bytes = old.rx.counter, old.rx.packets, old.rx.bytes
-		p.rx.reportedBytes, p.rx.highestAt = old.rx.bytes, old.rx.highestAt
-		p.rx.recent = old.rx.recent
-		p.tx.last.bytes = old.tx.last.bytes
+		p.rx.pathCounters, p.tx.last = old.rx.pathCounters, old.tx.last
 		if moved {
 			if hint := old.tx.retained(); hint.bandwidth > 0 && hint.trip > 0 {
 				p.tx.rate.resume = &rateResume{hint: hint}
@@ -86,9 +85,11 @@ func (s *session) replacePath(p, old *udpPath, now time.Time, moved bool) {
 			p.mtu.requeue(now)
 		}
 	} else if h := s.savedPaths[p.id]; h != nil {
+		p.rx.pathCounters, p.tx.last = h.rx, h.last
 		s.restoreMTU(p, h.mtu)
 	}
 	s.savedPaths[p.id] = nil
+	p.rx.reportedBytes = p.rx.bytes
 	p.rx.epoch = s.epoch
 	p.tx.rtt, p.tx.deviation = s.handshakeRTT, s.handshakeRTT/2
 	p.probing.reportedAt = now

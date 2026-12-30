@@ -30,6 +30,8 @@ type pathPlan struct {
 	cancel                     context.CancelFunc
 	dial                       DialFunc
 	server, primary, preferred netip.AddrPort
+	thirds                     nativeRoute
+	checkThirds                byte
 	ports, spare               []uint16
 	places                     []netip.AddrPort
 	dead                       map[netip.AddrPort]bool
@@ -40,6 +42,27 @@ type pathPlan struct {
 	trip                       time.Duration
 	trial                      byte
 	began, judged              time.Time
+}
+
+const (
+	thirdsReceived = 1 << iota
+	thirdsDelivered
+)
+
+// Observations can come from different ports of the same pair of IPs.
+// Stop looking as soon as a large packet has passed in each direction.
+func (s *session) noteLargePacket(p *udpPath, direction byte) {
+	plan := s.plan
+	if plan == nil || plan.checkThirds&direction == 0 {
+		return
+	}
+	if addrPort(p.remote).Addr() != plan.thirds.server || addrPort(p.conn.LocalAddr()).Addr() != plan.thirds.local {
+		return
+	}
+	plan.checkThirds &^= direction
+	if plan.checkThirds == 0 {
+		plan.peer.owner.lookCache.setThirds(plan.thirds, true)
+	}
 }
 
 func (p *pathPlan) endpoints(config Config) []netip.AddrPort {
@@ -132,6 +155,12 @@ func (s *session) startPaths(c *Client) {
 		siteIndex: s.siteIndex, trip: s.handshakeRTT,
 		initial: now.Add(time.Duration(randv2.IntN(int(100 * time.Millisecond)))),
 		next:    now.Add(5 * time.Second),
+	}
+	if s.wire.mode != quic && s.wire.caps&capThirds != 0 {
+		s.plan.thirds = nativeRoute{server: s.plan.primary.Addr(), local: addrPort(s.paths[0].conn.LocalAddr()).Addr()}
+		if s.plan.thirds.valid() {
+			s.plan.checkThirds = thirdsReceived | thirdsDelivered
+		}
 	}
 	// The authenticated hello can be the last packet to get through on
 	// this port. These alternatives are only for a replacement handshake.

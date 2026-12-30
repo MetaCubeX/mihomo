@@ -17,10 +17,14 @@ import (
 // A client keeps a stable order of names for the same server. Distinct
 // paths can use distinct names once the server announces CapElsewhere.
 var lookNames = [...]string{
-	"developer.mozilla.org", "getbootstrap.com", "www.canva.com", "www.decathlon.com",
-	"www.deepl.com", "www.dell.com", "www.evernote.com", "www.fastly.com",
-	"www.hubspot.com", "www.jsdelivr.com", "www.kayak.com", "www.mozilla.org",
-	"www.shopify.com", "www.w3.org", "www.wireshark.org", "www.wix.com",
+	"www.balenciaga.com", "www.beneteau.com", "www.bottegaveneta.com", "www.choicehotels.com",
+	"www.concur.com", "www.dell.com", "www.etam.com", "www.frenchbee.com",
+	"www.fullertonhotels.com", "www.hansgrohe.com", "www.hitachi-hightech.com", "www.intervalworld.com",
+	"www.keurigdrpepper.com", "www.lacoste.com", "www.loewe.com", "www.maersk.com",
+	"www.maxongroup.com", "www.moet.com", "www.parkhotelgroup.com", "www.repsol.com",
+	"www.scalemates.com", "www.sephora.fr", "www.siriusxm.com", "www.statsperform.com",
+	"www.swarovski.com", "www.trivago.com", "www.trivago.hk", "www.trivago.jp",
+	"www.weatherford.com",
 }
 
 const siteBan = 24 * time.Hour

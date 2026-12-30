@@ -33,9 +33,11 @@ const (
 	capDatagramPacket uint64 = 1 << 19
 	capProbed         uint64 = 1 << 21
 	capElsewhere      uint64 = 1 << 22
+	capThirds         uint64 = 1 << 24
+	capShortReport    uint64 = 1 << 25
 
 	capabilities = capPQ | capStream | capDatagram | capWideTally | capBrief | capShort |
-		capTwoKeys | capWaits | capDatagramPacket | capProbed | capElsewhere
+		capTwoKeys | capWaits | capDatagramPacket | capProbed | capElsewhere | capThirds | capShortReport
 
 	sessionIDSize    = 4
 	packetNumberBits = 56

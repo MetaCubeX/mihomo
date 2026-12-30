@@ -2,6 +2,7 @@ package tsubasa
 
 import (
 	"bytes"
+	"math/bits"
 	"sort"
 	"time"
 )
@@ -9,16 +10,18 @@ import (
 // A stripe may be interleaved with other stripes and with packets carrying
 // only parity. Its symbol index is independent of its packet number.
 type inputStripe struct {
-	path       byte
-	brief      bool
-	sources    [][]byte
-	repairs    []repair
-	buffers    []*packetBuffer
-	count      int
-	span       uint64
-	whole      bool // true when the code uses one symbol per packet
-	held, next int
-	size       int
+	first, last, end uint64 // first number, highest original member, next stripe on this lane
+	path             byte
+	brief            bool
+	sources          [][]byte
+	repairs          []repair
+	buffers          []*packetBuffer
+	count            int
+	span             uint64
+	whole            bool // true when the code uses one symbol per packet
+	released         bool // all members arrived before the first repair
+	held, next       int
+	size             int
 }
 
 func (g *inputStripe) complete() bool {
@@ -33,7 +36,7 @@ func (g *inputStripe) release() {
 }
 
 func (g *inputStripe) add(index int, data []byte, buf *packetBuffer) {
-	if g.complete() || g.count != 0 && index >= g.count {
+	if g.released || g.complete() || g.count != 0 && index >= g.count {
 		return
 	}
 	for len(g.sources) <= index {
@@ -50,6 +53,12 @@ func (g *inputStripe) add(index int, data []byte, buf *packetBuffer) {
 }
 
 func (g *inputStripe) addRepair(p *streamParity) {
+	if g.released {
+		if p.count == g.held {
+			g.count = p.count
+		}
+		return
+	}
 	// A sender can switch to smaller repair packets when a full symbol
 	// no longer fits. The source packets are the same, the equations are not.
 	if g.whole && !p.whole && !p.brief && g.count == p.count && g.span == p.span {
@@ -90,7 +99,7 @@ func halves(packets [][]byte) [][]byte {
 	return out
 }
 
-func (g *inputStripe) rebuild(first uint64) []streamPacket {
+func (g *inputStripe) rebuild() []streamPacket {
 	missing := g.count - g.held
 	if missing <= 0 || len(g.repairs) < missing || !g.whole && len(g.repairs) < 2*missing {
 		return nil
@@ -113,7 +122,7 @@ func (g *inputStripe) rebuild(first uint64) []streamPacket {
 			body = append(src[2*i], src[2*i+1]...)
 		}
 		p, ok := parseStreamPacket(body)
-		if !ok || len(body) != len(p.body) || p.first != first || p.index != i || p.number > first+g.span {
+		if !ok || len(body) != len(p.body) || p.first != g.first || p.index != i || p.number > g.first+g.span {
 			return nil
 		}
 		rebuilt = append(rebuilt, p)
@@ -137,8 +146,8 @@ type receiver struct {
 	window uint64
 	arrivals
 	base, next      uint64
-	seen            map[uint64]bool
-	stripes         map[uint64]*inputStripe
+	seen            map[uint64]uint64 // 64 packet numbers per word, only above a gap
+	stripes         []*inputStripe    // ordered by first packet, as in a tally
 	used, pending   int
 	trip            time.Duration
 	ackAt, lastWide time.Time
@@ -153,46 +162,69 @@ func (r *receiver) advance(base uint64) {
 	}
 	r.base = base
 	if r.next < base {
-		if base-r.next > uint64(len(r.seen)) {
-			for n := range r.seen {
-				if n < base {
-					delete(r.seen, n)
-				}
+		from, to := r.next/64, base/64
+		if to-from < uint64(len(r.seen)) {
+			for word := from; word < to; word++ {
+				delete(r.seen, word)
 			}
 		} else {
-			for n := r.next; n < base; n++ {
-				delete(r.seen, n)
+			for word := range r.seen {
+				if word < to {
+					delete(r.seen, word)
+				}
 			}
 		}
 		r.next = base
 		r.skipSeen()
 	}
-	for k, g := range r.stripes {
-		if k < base {
-			r.used -= g.size
-			g.release()
-			delete(r.stripes, k)
-		}
+	n := 0
+	for n < len(r.stripes) && r.stripes[n].first < base {
+		g := r.stripes[n]
+		r.used -= g.size
+		g.release()
+		r.stripes[n] = nil
+		n++
+	}
+	if n == len(r.stripes) {
+		r.stripes = r.stripes[:0]
+	} else {
+		r.stripes = r.stripes[n:]
 	}
 }
 
 func (r *receiver) mark(n uint64) bool {
-	if n < r.next || r.seen[n] || n-r.base >= receiveSpan {
+	if n < r.next || n-r.base >= receiveSpan {
 		return false
 	}
 	if n == r.next {
 		r.next++
 		r.skipSeen()
-	} else {
-		r.seen[n] = true
+		return true
 	}
+	word, bit := n/64, uint64(1)<<(n%64)
+	if r.seen[word]&bit != 0 {
+		return false
+	}
+	if r.seen == nil {
+		r.seen = make(map[uint64]uint64)
+	}
+	r.seen[word] |= bit
 	return true
 }
 
 func (r *receiver) skipSeen() {
-	for r.seen[r.next] {
-		delete(r.seen, r.next)
-		r.next++
+	for len(r.seen) > 0 {
+		word := r.next / 64
+		remaining := r.seen[word] >> (r.next % 64)
+		run := bits.TrailingZeros64(^remaining)
+		r.next += uint64(run)
+		if remaining>>run != 0 {
+			return
+		}
+		delete(r.seen, word)
+		if run == 0 || r.next%64 != 0 {
+			return
+		}
 	}
 }
 
@@ -200,26 +232,73 @@ func (r *receiver) fits(first, last uint64) bool {
 	if last >= r.base+receiveSpan {
 		return false
 	}
-	if len(r.stripes) < maxStripes || r.stripes[first] != nil {
+	// Even a full table needs to accept the first repair of a missing
+	// oldest stripe, which can release the entire window.
+	if len(r.stripes) < maxStripes || first < r.stripes[0].first {
 		return true
 	}
-	// The oldest stripe may be missing altogether. Its first repair
-	// must be able to advance the watermark even when the table is full.
-	for id := range r.stripes {
-		if id < first {
-			return false
-		}
-	}
-	return true
+	_, g := r.stripe(first, false)
+	return g != nil
 }
 
-func (r *receiver) stripe(first uint64) *inputStripe {
-	g := r.stripes[first]
-	if g == nil {
-		g = new(inputStripe)
-		r.stripes[first] = g
+func (r *receiver) stripe(first uint64, create bool) (int, *inputStripe) {
+	i := len(r.stripes)
+	if i > 0 && first == r.stripes[i-1].first {
+		return i - 1, r.stripes[i-1]
 	}
-	return g
+	if i > 0 && first < r.stripes[i-1].first {
+		i = sort.Search(i, func(j int) bool { return r.stripes[j].first >= first })
+		if r.stripes[i].first == first {
+			return i, r.stripes[i]
+		}
+	}
+	if !create {
+		return i, nil
+	}
+	g := &inputStripe{first: first}
+	r.stripes = append(r.stripes, nil)
+	copy(r.stripes[i+1:], r.stripes[i:])
+	r.stripes[i] = g
+	return i, g
+}
+
+// A new stripe closes the previous one of the same kind on this path.
+// Copies sent on a second path cannot establish either boundary.
+func (r *receiver) beginStripe(i int) {
+	g := r.stripes[i]
+	for j := i - 1; j >= 0; j-- {
+		older := r.stripes[j]
+		if older.next != 0 && older.path == g.path && older.brief == g.brief {
+			older.end = g.first
+			r.releaseCovered(older)
+			break
+		}
+	}
+	for _, newer := range r.stripes[i+1:] {
+		if newer.next != 0 && newer.path == g.path && newer.brief == g.brief {
+			g.end = newer.first
+			break
+		}
+	}
+}
+
+// An earlier gap can hold back the watermark long after this stripe
+// arrived. Keep its tally, but release the symbols once every index and
+// every intervening packet up to the next stripe is accounted for.
+func (r *receiver) releaseCovered(g *inputStripe) {
+	if g.last >= g.end || g.released || g.count != 0 || g.held != g.next || len(g.sources) != g.next {
+		return
+	}
+	for n := max(g.last+1, r.next); n < g.end; {
+		word := r.seen[n/64] >> (n % 64)
+		if word&1 == 0 {
+			return
+		}
+		n += uint64(bits.TrailingZeros64(^word))
+	}
+	r.used -= g.size
+	g.release()
+	g.released = true
 }
 
 // accept returns newly deliverable frames. Retained slices refer to an
@@ -227,10 +306,6 @@ func (r *receiver) stripe(first uint64) *inputStripe {
 func (r *receiver) accept(p streamPacket, now time.Time) []streamFrame {
 	if p.base > p.number {
 		return nil
-	}
-	if r.seen == nil {
-		r.seen = make(map[uint64]bool)
-		r.stripes = make(map[uint64]*inputStripe)
 	}
 	r.advance(p.base)
 	// A standalone repair covers older numbers. When its own number
@@ -262,11 +337,27 @@ func (r *receiver) accept(p streamPacket, now time.Time) []streamFrame {
 	}
 	fresh := outside || r.mark(p.number)
 	gap := false
-	if !p.copied && p.first >= r.base && p.first != 0 && (fresh || r.stripes[p.first] != nil) {
-		g := r.stripe(p.first)
-		g.path = p.path
-		gap = p.index > g.next
-		g.next = max(g.next, p.index+1)
+	var member *inputStripe
+	if p.first >= r.base && p.first != 0 {
+		var i int
+		i, member = r.stripe(p.first, fresh)
+		if fresh {
+			member.brief = p.brief
+		}
+		if member != nil && !p.copied {
+			if member.next == 0 {
+				member.path = p.path
+				r.beginStripe(i)
+			}
+			gap = p.index > member.next
+			if p.index >= member.next {
+				member.next, member.last = p.index+1, p.number
+				if !fresh {
+					// The copy arrived first, without the original path.
+					r.releaseCovered(member)
+				}
+			}
+		}
 	}
 	if r.arrivals.add(p.path, p.number, now, fresh, gap, r.trip) {
 		r.immediate = true
@@ -275,37 +366,35 @@ func (r *receiver) accept(p streamPacket, now time.Time) []streamFrame {
 		return nil
 	}
 	frames := p.frames
-	if p.first >= r.base && p.first != 0 {
-		g := r.stripe(p.first)
-		g.brief = p.brief
-		old := g.size
-		g.add(p.index, p.body, p.buffer)
-		frames = r.rebuild(frames, p.first, g)
-		r.used += g.size - old
+	if member != nil {
+		old := member.size
+		member.add(p.index, p.body, p.buffer)
+		frames = r.rebuild(frames, member)
+		r.used += member.size - old
+		r.releaseCovered(member)
 	}
 	if repair {
 		// A late repair can arrive after a newer stripe on the same lane
 		// retired this one. Repeat its completion without opening it again.
-		g := r.stripes[v.first]
-		if g == nil && v.first < r.next || g != nil && g.complete() {
+		_, g := r.stripe(v.first, v.first >= r.next)
+		if g == nil || g.complete() {
 			if !v.brief {
 				r.immediate, r.whole = true, reportRepeats
 			}
 			return frames
 		}
-		g = r.stripe(v.first)
 		g.brief = v.brief
 		old := g.size
 		g.addRepair(v)
-		frames = r.rebuild(frames, v.first, g)
+		frames = r.rebuild(frames, g)
 		r.used += g.size - old
 	}
 	return frames
 }
 
-func (r *receiver) rebuild(frames []streamFrame, first uint64, g *inputStripe) []streamFrame {
+func (r *receiver) rebuild(frames []streamFrame, g *inputStripe) []streamFrame {
 	before := g.held
-	for _, p := range g.rebuild(first) {
+	for _, p := range g.rebuild() {
 		if r.mark(p.number) {
 			g.add(p.index, p.body, nil)
 			frames = append(frames, p.frames...)
@@ -329,43 +418,30 @@ func (r *receiver) reportBody(now time.Time, caps uint64, size int) []byte {
 	top := r.largest + 1
 	b := appendInts([]byte{streamTally}, r.largest, top-r.settled, top-min(top, r.next))
 	extended := caps&(capWideTally|capShort) != 0
-	ids := make([]uint64, 0, len(r.stripes))
-	for first := range r.stripes {
-		ids = append(ids, first)
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	// Seeing a newer stripe on the same lane bounds the earlier one.
-	// Once the whole prefix is present, next alone acknowledges it.
-	var later [2]uint16
-	start := len(ids)
-	for i := len(ids) - 1; i >= 0; i-- {
-		id := ids[i]
-		g := r.stripes[id]
-		if id <= r.next && g.next != 0 {
-			k := 0
-			if g.brief {
-				k = 1
-			}
-			if later[k]&(1<<g.path) != 0 {
-				r.used -= g.size
-				g.release()
-				delete(r.stripes, id)
-				continue
-			}
-			later[k] |= 1 << g.path
+	// Once the whole prefix through a stripe is present, next alone
+	// acknowledges it. Leave the suffix above the gap untouched.
+	start := sort.Search(len(r.stripes), func(i int) bool { return r.stripes[i].first >= r.next })
+	for i := start - 1; i >= 0; i-- {
+		g := r.stripes[i]
+		if g.end != 0 && g.end <= r.next {
+			r.used -= g.size
+			g.release()
+			continue
 		}
 		start--
-		ids[start] = id
+		r.stripes[start] = g
 	}
-	ids = ids[start:]
-	r.wide = extended && len(ids) > shortTally && now.Sub(r.lastWide) >= r.trip/8
+	for i := range r.stripes[:start] {
+		r.stripes[i] = nil
+	}
+	r.stripes = r.stripes[start:]
+	r.wide = extended && len(r.stripes) > shortTally && now.Sub(r.lastWide) >= r.trip/8
 	// Budget the wide report before encoding, leaving room for the
 	// packet header, loss estimate and per-path watermarks.
 	room := size - tallyReserve
 	entries := make([]byte, 0, 64)
 	n := 0
-	for i, first := range ids {
-		g := r.stripes[first]
+	for i, g := range r.stripes {
 		if g.complete() {
 			room -= wholeTallyRoom
 		} else {
@@ -374,9 +450,9 @@ func (r *receiver) reportBody(now time.Time, caps uint64, size int) []byte {
 		if n >= maxReportStripes || n >= shortTally && (!r.wide || room < 0) {
 			break
 		}
-		delta := r.largest - first
+		delta := r.largest - g.first
 		if i > 0 {
-			delta = first - ids[i-1]
+			delta = g.first - r.stripes[i-1].first
 		}
 		if g.complete() {
 			entries = appendInts(entries, delta, 0)
@@ -386,7 +462,7 @@ func (r *receiver) reportBody(now time.Time, caps uint64, size int) []byte {
 		n++
 	}
 	count := uint64(n) << 1
-	if n < len(ids) {
+	if n < len(r.stripes) {
 		count++
 	}
 	b = append(appendInts(b, count), entries...)

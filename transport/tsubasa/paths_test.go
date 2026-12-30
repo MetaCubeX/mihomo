@@ -643,8 +643,9 @@ func TestPathQuality(t *testing.T) {
 		p := s.paths[id]
 		p.tx.sent(n, 1000, now.Sub(s.epoch), now, false, false)
 		at := now.Add(out + time.Hour)
-		rx := pathStats{counter: uint64(id)<<packetNumberBits | n, packets: packets, bytes: packets * 1000, highestAt: at, epoch: s.epoch}
-		s.feedback(rx.appendReport(nil, id, at, DefaultMTU)[fieldHeaderSize:], now.Add(out+back))
+		rx := pathStats{epoch: s.epoch}
+		rx.counter, rx.packets, rx.bytes, rx.highestAt = uint64(id)<<packetNumberBits|n, packets, packets*1000, at
+		s.fields(rx.appendReport(nil, id, at, DefaultMTU, s.wire.caps), now.Add(out+back))
 	}
 	s.lastTraffic = now
 	report(0, 100, 101, 10*time.Millisecond, 50*time.Millisecond)
@@ -805,7 +806,7 @@ func TestPathRebinding(t *testing.T) {
 }
 
 func TestStreamReports(t *testing.T) {
-	s := newSession(&wire{caps: capabilities}, Config{MTU: DefaultMTU}, nil, nil)
+	s := newSession(&wire{caps: capabilities, keys: &keyPair{}}, Config{MTU: DefaultMTU}, nil, nil)
 	m := s.newMux(1)
 	now := s.epoch
 	s.installPath(newPath(1, nil, s.config.MTU, now), now)
@@ -823,7 +824,7 @@ func TestStreamReports(t *testing.T) {
 		}
 		b := s.attachFields(frame.data, frame.path, frame.reports, now)
 		_, fields, ok := splitFrame(b)
-		if !ok || len(fields) != 2*pathReportSize || fields[fieldHeaderSize] != frame.path.id {
+		if !ok || len(fields) != 2*shortReportSize || fields[0] != fieldShortReport || fields[fieldHeaderSize] != frame.path.id {
 			t.Fatal("missing reports or wrong path priority", fields)
 		}
 		now = m.rx.ackAt
@@ -831,15 +832,57 @@ func TestStreamReports(t *testing.T) {
 
 	p := s.paths[0]
 	p.rx.probed = true
-	room := s.payloadLimit() - fieldsLengthSize - pathReportSize
+	room := s.payloadLimit() - fieldsLengthSize - shortReportSize
 	b := s.attachFields(make([]byte, room), p, 1, s.epoch)
 	if len(b) != s.payloadLimit() || !p.rx.probed {
 		t.Fatal("discarded a bitmap that did not fit")
 	}
 	b = s.attachFields([]byte{frameNone}, p, 1, s.epoch)
 	_, fields, ok := splitFrame(b)
-	if !ok || len(fields) != pathReportSize+reportBitmapSize || p.rx.probed {
+	if !ok || len(fields) != shortReportSize+reportBitmapSize || p.rx.probed {
 		t.Fatal("missing deferred bitmap")
+	}
+
+	// Reusing a path number must preserve the reference for both counters.
+	p.tx.last = deliverySample{number: 1<<24 - 1, packets: 1<<24 - 1, bytes: 1<<32 - 512}
+	s.removePath(p)
+	now = s.epoch.Add(16 * time.Second)
+	p = newPath(0, nil, DefaultMTU, now)
+	s.installPath(p, now)
+	p.tx.sent(1<<24, 1024, now.Sub(s.epoch), now, true, false)
+	rx := pathStats{epoch: s.epoch}
+	rx.packets, rx.bytes = 1<<24-1, 1<<32-512
+	rx.add(1<<24, 1024, now.Add(7*time.Second))
+	s.fields(rx.appendReport(nil, 0, rx.highestAt, DefaultMTU, s.wire.caps), now)
+	if a := p.tx.last; !p.tx.reported || a.number != 1<<24 || a.packets != 1<<24 || a.bytes != 1<<32+512 || a.arrived != 23*time.Second {
+		t.Fatal("short report lost high bits", a)
+	}
+
+	// A different path shares the peer clock but has independent totals.
+	q := &s.paths[1].tx
+	q.sent(0, 512, now.Sub(s.epoch), now, true, false)
+	rx = pathStats{epoch: s.epoch}
+	rx.add(1<<packetNumberBits, 512, now.Add(9*time.Second))
+	s.fields(rx.appendReport(nil, 1, rx.highestAt.Add(time.Millisecond), DefaultMTU, s.wire.caps), now)
+	if !q.reported || q.last.arrived != 25*time.Second || q.last.hold != time.Millisecond {
+		t.Fatal("wrong peer clock", q.last)
+	}
+	offset := s.peerOffset
+	s.fields(rx.appendReport(nil, 1, rx.highestAt.Add(time.Minute), DefaultMTU, s.wire.caps), now.Add(time.Minute))
+	if q.last.hold != maxReportHold || s.peerOffset != offset {
+		t.Fatal("saturated delay changed the clock")
+	}
+
+	s.wire.caps &^= capShortReport
+	last := q.last
+	s.fields(rx.appendReport(nil, 1, rx.highestAt, DefaultMTU, capShortReport), now)
+	if q.last != last {
+		t.Fatal("accepted an unnegotiated short report")
+	}
+	b = s.attachFields([]byte{frameNone}, p, 1, now)
+	_, fields, ok = splitFrame(b)
+	if !ok || len(fields) != pathReportSize || fields[0] != fieldReport {
+		t.Fatal("missing legacy report")
 	}
 }
 
@@ -1015,8 +1058,8 @@ func TestPathMTU(t *testing.T) {
 				rx.probed = true
 			}
 		}
-		report := rx.appendReport(nil, 0, now, DefaultMTU)
-		if len(report) != 55 {
+		report := rx.appendReport(nil, 0, now, DefaultMTU, 0)
+		if len(report) != pathReportSize+reportBitmapSize {
 			t.Fatal("missing receipt bitmap")
 		}
 		s.checkMTU(p, number, report[pathReportSize:], now)
@@ -1039,6 +1082,35 @@ func TestPathMTU(t *testing.T) {
 	s.checkMTU(p, number, nil, now)
 	if s.wireSize() != mtuFallback || !p.mtu.due.IsZero() {
 		t.Fatal("expected conservative size without probe support")
+	}
+
+	// QUIC limits outgoing packets without changing the MTU advertised
+	// to the other end. Each new server flow has its own warmup.
+	client := newSession(&wire{mode: quic, client: true}, s.config, nil, nil)
+	if client.wireSize() != initialSize || client.negotiatedMTU() != DefaultMTU {
+		t.Fatal("incorrect QUIC client limit")
+	}
+	k := testCredentials()
+	s = newSession(&wire{credentials: k, mode: quic, keys: trafficKeys(k.psk, nil, true, false)}, s.config, nil, nil)
+	for _, id := range []byte{0, 1} {
+		if id != 0 {
+			s.acceptPath(id, nil, nil, now)
+			s.activePaths |= 1 << id
+			s.updateMTU()
+		}
+		p := s.paths[id]
+		if p.warmup < quicGrowAfter || p.warmup >= 2*quicGrowAfter || s.wireSize() != initialSize {
+			t.Fatal("incorrect QUIC server limit", id)
+		}
+		p.warmup = 1
+		s.prepare(nil, p, outboundFrame{data: []byte{frameKeepalive}})
+		if s.wireSize() != initialSize {
+			t.Fatal("small packet ended the warmup")
+		}
+		s.prepare(nil, p, outboundFrame{data: s.probeFrame(1, initialSize)})
+		if s.wireSize() != DefaultMTU {
+			t.Fatal("QUIC path did not grow to the measured MTU")
+		}
 	}
 }
 
@@ -1087,7 +1159,7 @@ func TestProbeClock(t *testing.T) {
 	p.tx.sent(0, 1200, time.Second, now, true, false)
 	rx := pathStats{epoch: s.epoch}
 	rx.add(0, 1200, now)
-	s.feedback(rx.appendReport(nil, 0, now, DefaultMTU)[fieldHeaderSize:], now)
+	s.fields(rx.appendReport(nil, 0, now, DefaultMTU, s.wire.caps), now)
 	// The next packet went on the same clock tick as the previous ACK.
 	s.noteSend(p, now, 1200, false)
 	p.probing.asked, p.probing.need, p.probing.doubt = 2, 4, 2

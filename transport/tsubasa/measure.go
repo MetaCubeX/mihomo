@@ -31,6 +31,10 @@ const (
 	joinSamples  = 60
 	judgeSamples = 800
 	initialRTT   = 300 * time.Millisecond
+
+	// No span of the send history holds this many bytes. Bound the peer's
+	// reported delta before converting it to a signed packet-size sample.
+	maxReportDelta = 1 << 30
 )
 
 // Counts are fractional after aging. Keep the unaged packet count separately
@@ -351,7 +355,7 @@ func (q *pathQuality) account(a deliverySample, now time.Time, outage bool) {
 		if bytes > 0 {
 			q.rate.count(phase, cycle, float64(bytes), ratio)
 		}
-		q.checkSizes(&sizes, total, got, owed, int(a.bytes-q.last.bytes))
+		q.checkSizes(&sizes, total, got, owed, int(min(a.bytes-q.last.bytes, maxReportDelta)))
 	}
 	q.counted += n
 	q.missing += n - arrived
@@ -364,38 +368,20 @@ func (q *pathQuality) account(a deliverySample, now time.Time, outage bool) {
 	}
 }
 
-func (s *session) feedback(v []byte, now time.Time) {
-	if len(v) < pathReportBodySize || v[0] >= maxPaths {
-		return
-	}
-	r := cursor{b: v}
-	id := r.u8()
-	p := s.paths[id]
-	counter := r.u64()
-	if p == nil || counter>>packetNumberBits != s.wire.keys.phase>>packetNumberBits|uint64(id) {
-		return
-	}
+func (s *session) feedback(p *udpPath, a deliverySample, receipt []byte, now time.Time) {
+	id := p.id
 	q := &p.tx
-	a := deliverySample{
-		number:  counter & (numberLimit - 1),
-		packets: r.u64(),
-		bytes:   r.u64(),
-		arrived: time.Duration(r.u64()) * time.Microsecond,
-		hold:    time.Duration(r.u32()) * time.Microsecond,
-	}
-	if a.number < q.first || a.number >= q.next || a.packets == 0 || a.packets > a.number+1 ||
-		a.bytes > (a.number+1)*maxPacketSize || a.bytes < q.last.bytes ||
-		q.reported && (a.number < q.last.number || a.packets < q.last.packets) {
-		return
-	}
 	outage := p.checkDead(now)
 	if outage && q.rate.resuming() {
 		q.rate.retreat(q.rate.bandwidth / 2)
 	}
 	var sample rateSample
 	advanced := !q.reported || a.number > q.last.number
-	if advanced && a.hold < math.MaxUint32*time.Microsecond {
-		record := q.record(a.number)
+	record := q.record(a.number)
+	if record != nil && record.size >= thirdsSize {
+		s.noteLargePacket(p, thirdsDelivered)
+	}
+	if advanced && a.hold < maxReportHold {
 		sample = q.timeSample(now, s.epoch, a, record)
 		if record != nil {
 			q.ackedBytes = record.total
@@ -425,10 +411,11 @@ func (s *session) feedback(v []byte, now time.Time) {
 		s.identity.memory.forget(r)
 		r.key = netip.Prefix{}
 	}
-	s.checkMTU(p, a.number, r.b, now)
+	s.checkMTU(p, a.number, receipt, now)
 	if s.along != nil && s.along.paths[id] != nil {
 		var bitmap [2]uint64
-		if len(r.b) >= reportBitmapSize {
+		if len(receipt) >= reportBitmapSize {
+			r := cursor{b: receipt}
 			bitmap = [2]uint64{r.u64(), r.u64()}
 		}
 		s.along.paths[id].report(a.number, bitmap, sample.queue, now)

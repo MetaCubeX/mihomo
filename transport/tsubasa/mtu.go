@@ -11,7 +11,19 @@ const (
 	mtuFloor    = 508
 	mtuFallback = 1220
 	mtuSteps    = 8
+
+	quicGrowAfter   = 90
+	quicLargePacket = 1000
 )
+
+// A QUIC server starts each flow at the client's packet size, including
+// returning flows that retain the previous path's MTU estimate.
+func (w *wire) initialShortPackets() uint8 {
+	if w.mode != quic || w.client {
+		return 0
+	}
+	return uint8(quicGrowAfter + randv2.IntN(quicGrowAfter))
+}
 
 // The outer prefix is not included in the peer's byte counters. Keep the
 // search in wire bytes, converting only at the boundary with pathQuality.
@@ -56,17 +68,30 @@ func (s *session) mtuPaths() uint16 {
 func (s *session) updateMTU() {
 	active := s.mtuPaths()
 	s.pathMTU = 0
+	short := false
 	for i, p := range s.paths {
 		if p == nil {
 			continue
 		}
 		n := p.mtu.limit
 		p.tx.limit = max(0, n-s.wire.prefixSize())
-		if n > 0 && active&(1<<i) != 0 && (s.pathMTU == 0 || n < s.pathMTU) {
+		if active&(1<<i) == 0 {
+			continue
+		}
+		short = short || p.warmup > 0
+		if n > 0 && (s.pathMTU == 0 || n < s.pathMTU) {
 			s.pathMTU = n
 		}
 	}
-	size := s.wireSize()
+	// The congestion window tracks what the path can carry even while
+	// the QUIC look limits the size of packets being sent.
+	size := s.negotiatedMTU()
+	if s.pathMTU > 0 {
+		size = min(size, s.pathMTU)
+	}
+	if short {
+		s.pathMTU = min(size, initialSize)
+	}
 	for _, p := range s.paths {
 		if p != nil && size > 0 {
 			p.tx.rate.mss = size
@@ -241,5 +266,5 @@ func (s *session) applySizes(low, high, limit int) bool {
 func (s *session) announceSizes() {
 	b := be.AppendUint16(nil, uint16(s.avoidLow))
 	b = be.AppendUint16(b, uint16(s.avoidHigh))
-	s.declare(fieldSizes, be.AppendUint16(b, uint16(s.maxWireSize())))
+	s.declare(fieldSizes, be.AppendUint16(b, uint16(s.negotiatedMTU())))
 }

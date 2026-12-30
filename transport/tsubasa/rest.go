@@ -178,6 +178,7 @@ func (s *session) greetingSize(p *udpPath) int {
 func (s *session) acceptPath(id byte, remote net.Addr, listener net.PacketConn, now time.Time) *udpPath {
 	old := s.paths[id]
 	p := newPath(id, remote, s.baseMTU, now)
+	p.warmup = s.wire.initialShortPackets()
 	p.conn = listener
 	to := addrPort(remote)
 	back := to.IsValid() && s.returning[id] == to

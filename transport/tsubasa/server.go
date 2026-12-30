@@ -318,7 +318,7 @@ func (e *endpoint) handle(b []byte, addr net.Addr) {
 		}
 		key, _ := e.tryKeys(addr, time.Time{}, func(keys *credentials) bool {
 			return e.handleMasked(keys, b, addr) ||
-				len(b) >= minHello && len(b) <= maxHello+longPrefixSize && e.handleNative(keys, b, addr)
+				len(b) >= minHello && len(b) <= thirdsSize && e.handleNative(keys, b, addr)
 		})
 		if key != nil {
 			return

@@ -95,6 +95,9 @@ func TestRepairAtWindowLimit(t *testing.T) {
 	if rx.next != 1 || len(rx.stripes) != maxStripes {
 		t.Fatal("expected a gap before a full stripe table")
 	}
+	if rx.used != 1 {
+		t.Fatal("only the open stripe should still hold a packet", rx.used)
+	}
 	// The first stripe was lost in full. Its repair comes after every
 	// number in the window, but only the original slot is needed.
 	b := append([]byte{1, 0}, dataFrame(1, 0, []byte("hello"), false)...)
@@ -105,11 +108,16 @@ func TestRepairAtWindowLimit(t *testing.T) {
 		repair: repair{seed: seed, data: encodeRepair([][]byte{b}, seed, false)},
 	}}
 	got := rx.accept(p, now)
-	if len(got) != 1 || string(got[0].data) != "hello" || rx.next != maxStripes+2 || rx.seen[p.number] {
+	if len(got) != 1 || string(got[0].data) != "hello" || rx.next != maxStripes+2 || len(rx.seen) != 0 {
 		t.Fatal("repair failed to release the receive window")
 	}
 	if len(rx.accept(p, now)) != 0 {
 		t.Fatal("duplicate repair delivered data twice")
+	}
+	// A late repair confirms the member count of a released stripe.
+	p.parity.first = 2
+	if len(rx.accept(p, now)) != 0 || !rx.stripes[1].complete() || rx.used != 1 {
+		t.Fatal("late repair reopened a released stripe")
 	}
 }
 

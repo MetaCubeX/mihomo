@@ -95,6 +95,7 @@ type linkState struct {
 	streamWaiting       bool
 	lastRead, lastSweep time.Time
 	reportInterval      time.Duration
+	peerOffset          time.Duration // peer's report clock relative to epoch, shared by all paths
 	lastReports         uint16
 	seen, owed          uint16
 	tellAt              time.Time
@@ -123,6 +124,7 @@ func newSession(w *wire, c Config, local, remote net.Addr) *session {
 		}
 	}
 	first := newPath(0, remote, mtu, now)
+	first.warmup = w.initialShortPackets()
 	first.rx.epoch = now
 	every := reportEvery
 	if c.Autotune > 0 || c.CC {
@@ -147,7 +149,7 @@ func newSession(w *wire, c Config, local, remote net.Addr) *session {
 			udp.group.history = &repairHistory{tokens: maxRepairTokens}
 		}
 	}
-	return &session{
+	s := &session{
 		config:   c,
 		buffers:  packetBuffers{limit: c.limits().conn / 8},
 		identity: w.credentials,
@@ -171,12 +173,24 @@ func newSession(w *wire, c Config, local, remote net.Addr) *session {
 			declared:       make(map[byte]uint16),
 		},
 	}
+	if first.warmup != 0 {
+		s.updateMTU()
+	}
+	return s
 }
 
-func (s *session) maxWireSize() int {
+func (s *session) negotiatedMTU() int {
 	mtu := s.baseMTU
 	if s.peerMTU > 0 && s.peerMTU < mtu {
 		mtu = s.peerMTU
+	}
+	return mtu
+}
+
+func (s *session) maxWireSize() int {
+	mtu := s.negotiatedMTU()
+	if s.wire.mode == quic && s.wire.client {
+		mtu = min(mtu, initialSize)
 	}
 	return mtu
 }
@@ -416,6 +430,12 @@ func (s *session) prepare(dst []byte, p *udpPath, frame outboundFrame) []byte {
 		p.mtu.sent(n, len(b))
 	}
 	size := len(b) - w.prefixSize()
+	if p.warmup != 0 && size >= quicLargePacket {
+		p.warmup--
+		if p.warmup == 0 {
+			s.updateMTU()
+		}
+	}
 	stream := kind == frameStream || kind == frameShortStream
 	p.tx.sent(n, size, now.Sub(s.epoch), now, stream, frame.filler)
 	if s.along != nil && !s.along.encoder.last.IsZero() {
@@ -612,7 +632,11 @@ func (s *session) receivePacket(packet receivedPacket, listener net.PacketConn) 
 		previous := stats.counter & (numberLimit - 1)
 		ahead = n - min(n, previous)
 	}
-	stats.add(s.wire.keys.phase|uint64(path)<<packetNumberBits|n, len(plain)+s.wire.sealedOverhead(), now)
+	size := len(plain) + s.wire.sealedOverhead()
+	stats.add(s.wire.keys.phase|uint64(path)<<packetNumberBits|n, size, now)
+	if size >= thirdsSize {
+		s.noteLargePacket(p, thirdsReceived)
+	}
 	kind := plain[0] & frameTypeMask
 	if kind == frameProbe && s.wire.caps&capProbed != 0 || kind == frameSource || kind == frameRepair {
 		stats.probed = true

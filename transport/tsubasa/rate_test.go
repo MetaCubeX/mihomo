@@ -19,8 +19,8 @@ func TestDeliveryRate(t *testing.T) {
 	}
 	report := func(at time.Duration) []byte {
 		now := s.epoch.Add(at)
-		ack := rx.appendReport(nil, 0, now.Add(-10*time.Millisecond), DefaultMTU)[fieldHeaderSize:]
-		s.feedback(ack, now)
+		ack := rx.appendReport(nil, 0, now.Add(-10*time.Millisecond), DefaultMTU, s.wire.caps)
+		s.fields(ack, now)
 		return ack
 	}
 	send(0, 0)
@@ -33,7 +33,7 @@ func TestDeliveryRate(t *testing.T) {
 	if q.rtt != 20*time.Millisecond || q.queue != 0 || q.rate.bandwidth != 1320000 || q.flight() != 0 {
 		t.Fatal("incorrect burst measurement", q.rtt, q.queue, q.rate.bandwidth, q.flight())
 	}
-	s.feedback(ack, s.epoch.Add(2*time.Second))
+	s.fields(ack, s.epoch.Add(2*time.Second))
 	if q.rtt != 20*time.Millisecond || q.rate.bandwidth != 1320000 {
 		t.Fatal("duplicate report produced another sample")
 	}

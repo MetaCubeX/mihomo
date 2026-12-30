@@ -8,11 +8,35 @@ import (
 	"golang.org/x/exp/slices"
 )
 
-// A client keeps its QUIC handshake preferences across link and config changes.
+const maxCachedServers = 256
+
+// A client keeps its handshake preferences across link and config changes.
 type lookCache struct {
 	mu      sync.Mutex
 	servers map[netip.AddrPort]lookServer
 	cut     map[string]time.Time
+	thirds  map[netip.Addr]netip.Addr // server IP to the local IP that worked
+}
+
+func (c *lookCache) useThirds(route nativeRoute) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return route.local.IsValid() && c.thirds[route.server] == route.local
+}
+
+func (c *lookCache) setThirds(route nativeRoute, passed bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !passed {
+		if c.thirds[route.server] == route.local {
+			delete(c.thirds, route.server)
+		}
+		return
+	}
+	if c.thirds == nil || len(c.thirds) >= maxCachedServers && !c.thirds[route.server].IsValid() {
+		c.thirds = make(map[netip.Addr]netip.Addr)
+	}
+	c.thirds[route.server] = route.local
 }
 
 type lookServer struct {
@@ -42,7 +66,7 @@ func (c *lookCache) known(server netip.AddrPort, browser bool) (lookServer, map[
 
 func (c *lookCache) store(server netip.AddrPort, k lookServer) {
 	_, ok := c.servers[server]
-	if c.servers == nil || !ok && len(c.servers) >= 256 {
+	if c.servers == nil || !ok && len(c.servers) >= maxCachedServers {
 		c.servers = make(map[netip.AddrPort]lookServer)
 	}
 	c.servers[server] = k

@@ -1,5 +1,8 @@
-// Package tsubasa provides an independent implementation of the Streams
-// client and server based on [Tsubasa v313.34].
+// Package tsubasa provides an independent implementation of the Tsubasa
+// Streams client and server.
+//
+// The wire format and transport behavior follow [Tsubasa v313.34],
+// with selected updates through [Tsubasa v313.71].
 //
 // A session multiplexes TCP streams and UDP flows over one or more UDP paths.
 // The outer packets use native framing, obfuscation with an optional TLS
@@ -51,6 +54,7 @@
 // PolyForm Noncommercial License 1.0.0 used by upstream [Tsubasa v313.34].
 //
 // [Tsubasa v313.34]: https://github.com/AFK-in-RL/tsubasa/tree/v313.34
-// [wire v2 specification]: https://github.com/AFK-in-RL/tsubasa/blob/v313.34/PROTOCOL.md
-// [upstream wire.go]: https://github.com/AFK-in-RL/tsubasa/blob/v313.34/internal/stream/wire.go#L12
+// [Tsubasa v313.71]: https://github.com/AFK-in-RL/tsubasa/tree/v313.71
+// [wire v2 specification]: https://github.com/AFK-in-RL/tsubasa/blob/v313.71/PROTOCOL.md
+// [upstream wire.go]: https://github.com/AFK-in-RL/tsubasa/blob/v313.71/internal/stream/wire.go#L12
 package tsubasa

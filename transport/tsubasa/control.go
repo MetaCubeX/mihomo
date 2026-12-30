@@ -11,6 +11,7 @@ import (
 const (
 	fieldReport         = 1
 	fieldSeen           = 2
+	fieldShortReport    = 5
 	fieldFEC            = 0x10
 	fieldSizes          = 0x11
 	fieldCarry          = 0x12
@@ -29,6 +30,10 @@ const (
 	seenEntrySize          = 1 + declarationVersionSize
 	pathReportBodySize     = 1 + 4*8 + 4 // path, four counters, ACK delay
 	pathReportSize         = fieldHeaderSize + pathReportBodySize
+	shortReportBodySize    = 1 + 4*3 + 4 // path, four 24-bit values, byte count
+	shortReportSize        = fieldHeaderSize + shortReportBodySize
+	shortReportMask        = 1<<24 - 1
+	maxReportHold          = math.MaxUint32 * time.Microsecond
 	reportBitmapSize       = 2 * 8 // two uint64s
 	reportBitmapBits       = 8 * reportBitmapSize
 )
@@ -51,14 +56,19 @@ func splitFrame(p []byte) (body, fields []byte, ok bool) {
 	return p[1:start], p[start:end], true
 }
 
-type pathStats struct {
+type pathCounters struct {
 	counter, packets, bytes uint64
-	highestAt, lastReport   time.Time
-	reportedBytes           uint64
-	probed                  bool
+	highestAt               time.Time
 	recent                  [2]uint64
-	loss                    inputLoss
-	epoch                   time.Time
+}
+
+type pathStats struct {
+	pathCounters
+	lastReport    time.Time
+	reportedBytes uint64
+	probed        bool
+	loss          inputLoss
+	epoch         time.Time
 }
 
 func (p *pathStats) add(counter uint64, n int, now time.Time) {
@@ -80,21 +90,97 @@ func (p *pathStats) add(counter uint64, n int, now time.Time) {
 	p.bytes += uint64(n)
 }
 
-func (p *pathStats) appendReport(b []byte, path byte, now time.Time, limit int) []byte {
+func (s *session) pathReportSize() int {
+	if s.wire.caps&capShortReport != 0 {
+		return shortReportSize
+	}
+	return pathReportSize
+}
+
+func (p *pathStats) appendReport(b []byte, path byte, now time.Time, limit int, caps uint64) []byte {
 	start := len(b)
-	b = append(b, fieldReport, pathReportBodySize, path)
-	b = be.AppendUint64(b, p.counter)
-	b = be.AppendUint64(b, p.packets)
-	b = be.AppendUint64(b, p.bytes)
-	b = be.AppendUint64(b, uint64(p.highestAt.Sub(p.epoch).Microseconds()))
+	at := p.highestAt.Sub(p.epoch).Microseconds()
+	held := max(now.Sub(p.highestAt).Microseconds(), 0)
+	if caps&capShortReport != 0 {
+		b = append(b, fieldShortReport, shortReportBodySize, path)
+		b = append24(b, uint32(p.counter))
+		b = append24(b, uint32(p.packets))
+		b = be.AppendUint32(b, uint32(p.bytes))
+		b = append24(b, uint32(at))
+		b = append24(b, uint32(min(held, shortReportMask)))
+	} else {
+		b = append(b, fieldReport, pathReportBodySize, path)
+		b = be.AppendUint64(b, p.counter)
+		b = be.AppendUint64(b, p.packets)
+		b = be.AppendUint64(b, p.bytes)
+		b = be.AppendUint64(b, uint64(at))
+		b = be.AppendUint32(b, uint32(min(held, math.MaxUint32)))
+	}
 	p.lastReport, p.reportedBytes = now, p.bytes
-	b = be.AppendUint32(b, uint32(min(now.Sub(p.highestAt).Microseconds(), math.MaxUint32)))
 	if p.probed && len(b)+reportBitmapSize <= limit {
 		b[start+1] += reportBitmapSize
 		b = be.AppendUint64(be.AppendUint64(b, p.recent[0]), p.recent[1])
 		p.probed = false
 	}
 	return b
+}
+
+// A short report carries the low bits of a cumulative value. Sign-extend
+// the difference to pick the closest value, rounding ties down.
+func expandReport(low, reference uint64, width uint) uint64 {
+	shift := 64 - width
+	return reference + uint64(int64((low-reference)<<shift)>>shift)
+}
+
+func (s *session) readReport(tag byte, v []byte, now time.Time) {
+	r := cursor{b: v}
+	id := r.u8()
+	if id >= maxPaths || s.paths[id] == nil {
+		return
+	}
+	p := s.paths[id]
+	q := &p.tx
+	var a deliverySample
+	if tag == fieldShortReport {
+		if s.wire.caps&capShortReport == 0 || len(v) < shortReportBodySize || q.next == 0 {
+			return
+		}
+		// Only a counter already sent on this path can be acknowledged.
+		last := q.next - 1
+		a.number = last - ((last - uint64(r.u24())) & shortReportMask)
+		a.packets = expandReport(uint64(r.u24()), a.number-q.last.number+q.last.packets, 24)
+		a.bytes = expandReport(uint64(r.u32()), q.last.bytes, 32)
+		at, held := r.u24(), r.u24()
+		expected := now.Sub(s.epoch) + s.peerOffset
+		if held == shortReportMask {
+			a.hold = maxReportHold
+		} else {
+			a.hold = time.Duration(held) * time.Microsecond
+			expected -= a.hold
+		}
+		a.arrived = time.Duration(expandReport(uint64(at), uint64(expected.Microseconds()), 24)) * time.Microsecond
+	} else {
+		if len(v) < pathReportBodySize {
+			return
+		}
+		counter := r.u64()
+		if counter>>packetNumberBits != s.wire.keys.phase>>packetNumberBits|uint64(id) {
+			return
+		}
+		a.number = counter & (numberLimit - 1)
+		a.packets, a.bytes = r.u64(), r.u64()
+		a.arrived = time.Duration(r.u64()) * time.Microsecond
+		a.hold = time.Duration(r.u32()) * time.Microsecond
+	}
+	if a.number < q.first || a.number >= q.next || a.packets == 0 || a.packets > a.number+1 ||
+		a.bytes > (a.number+1)*maxPacketSize || a.bytes < q.last.bytes ||
+		a.number < q.last.number || a.packets < q.last.packets {
+		return
+	}
+	if tag == fieldShortReport && a.hold < maxReportHold {
+		s.peerOffset = a.arrived + a.hold - now.Sub(s.epoch)
+	}
+	s.feedback(p, a, r.b, now)
 }
 
 // Declarations are versioned independently. A lost acknowledgement must
@@ -172,7 +258,7 @@ func (s *session) attachFields(b []byte, path *udpPath, reports uint16, now time
 		}
 	}
 	s.owed |= reports
-	for s.owed != 0 && len(b)+pathReportSize <= limit {
+	for size := s.pathReportSize(); s.owed != 0 && len(b)+size <= limit; {
 		id := path.id
 		if s.owed&(1<<id) == 0 {
 			id = byte(bits.TrailingZeros16(s.owed))
@@ -182,7 +268,7 @@ func (s *session) attachFields(b []byte, path *udpPath, reports uint16, now time
 		if p == nil || p.rx.packets == 0 {
 			continue
 		}
-		b = p.rx.appendReport(b, id, now, limit)
+		b = p.rx.appendReport(b, id, now, limit, s.wire.caps)
 	}
 	if s.owed != 0 {
 		s.tellAt = now
@@ -325,8 +411,8 @@ func (s *session) fields(fields []byte, now time.Time) (fresh, repeated bool) {
 		tag := r.u8()
 		v := r.vector8()
 		switch tag {
-		case fieldReport:
-			s.feedback(v, now)
+		case fieldReport, fieldShortReport:
+			s.readReport(tag, v, now)
 		case fieldSeen:
 			for ; len(v) >= seenEntrySize; v = v[seenEntrySize:] {
 				if v[0] > lastDeclaration {
@@ -431,7 +517,7 @@ func (s *session) reportSize(mask uint16) int {
 	if mask == 0 {
 		return 0
 	}
-	n := pathReportSize
+	n := s.pathReportSize()
 	for i, p := range s.paths {
 		if mask&(1<<i) != 0 && (s.along != nil || p != nil && p.rx.probed) {
 			n += reportBitmapSize

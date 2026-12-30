@@ -11,15 +11,29 @@ import (
 
 func TestNativeHandshake(t *testing.T) {
 	keys := testCredentials()
-	for _, mode := range []wireMode{raw, obfuscated, tlsPrefix} {
-		x, err := keys.initiate(mode, capabilities)
+	for _, tc := range []struct {
+		mode   wireMode
+		thirds bool
+	}{
+		{raw, false}, {obfuscated, false}, {tlsPrefix, false},
+		{raw, true}, {obfuscated, true}, {tlsPrefix, true},
+	} {
+		mode, thirds := tc.mode, tc.thirds
+		x, err := keys.initiateNative(mode, capabilities, thirds)
 		if err != nil {
 			t.Fatal(err)
+		}
+		flight := x.flight()
+		if thirds && (len(flight) < 9 || len(flight) > 11) {
+			t.Fatal("unexpected thirds flight", len(flight))
 		}
 		var input pieces
 		var offer hello
 		var clientPub []byte
-		for i, b := range x.flight() {
+		for i, b := range flight {
+			if (len(b) > maxHello+longPrefixSize) != thirds || len(b) >= thirdsSize {
+				t.Fatal("unexpected handshake size", len(b))
+			}
 			if i == 0 || i == 3 {
 				continue
 			}
@@ -29,6 +43,12 @@ func TestNativeHandshake(t *testing.T) {
 			}
 			if input.collect(h.piece, mlkem.EncapsulationKeySize768) {
 				t.Fatal("duplicate accepted")
+			}
+			if thirds && i == 1 {
+				plain := h.payload(0)
+				if _, err := parseHello(plain[:len(plain)-1], false); err == nil {
+					t.Fatal("accepted a truncated long piece")
+				}
 			}
 			offer, clientPub = h, pub
 		}
@@ -41,8 +61,8 @@ func TestNativeHandshake(t *testing.T) {
 			t.Fatal(err)
 		}
 		var client *wire
-		parts := splitSymbols(resp.ct, 10)
-		for i := 14; i >= 0; i-- {
+		parts := splitSymbols(resp.ct, len(input.data))
+		for i := len(parts) + 4; i >= 0; i-- {
 			if i == 7 || i == 4 {
 				continue
 			}
@@ -319,7 +339,7 @@ func TestTwoPhaseKEM(t *testing.T) {
 func TestHandshakeReplay(t *testing.T) {
 	keys := testCredentials()
 	srv := &Server{keys: keys, used: make(map[[x25519KeySize]byte]time.Time)}
-	x, err := keys.initiate(tlsPrefix, capabilities)
+	x, err := keys.initiateNative(tlsPrefix, capabilities, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"math"
 	"time"
 
 	"github.com/metacubex/mlkem"
@@ -17,6 +18,9 @@ import (
 const (
 	minHello            = 128
 	maxHello            = 280
+	thirdsSize          = 600 // including the outer prefix
+	thirdsSpread        = 64
+	thirdsParts         = 3
 	clockSkew           = 120
 	minHelloPayload     = 8 + sessionIDSize // timestamp and session ID or first fields
 	minSealedHello      = gcmNonceSize + minHelloPayload + gcmTagSize
@@ -33,6 +37,7 @@ const (
 	helloHere         = 4
 	helloPiece        = 5
 	helloSpare        = 6
+	helloLongPiece    = 7
 )
 
 type hello struct {
@@ -60,7 +65,13 @@ func (h hello) payload(size int) []byte {
 	if h.here != nil {
 		b = appendField(b, helloHere, h.here)
 	}
-	if h.piece != nil {
+	var tail []byte
+	if len(h.piece) > math.MaxUint8 {
+		// Only the count and index fit in the field. Leave at least
+		// one zero between the last field and the piece at the end.
+		b = appendField(b, helloLongPiece, h.piece[:helloPartHeaderSize])
+		tail = h.piece[helloPartHeaderSize:]
+	} else if h.piece != nil {
 		b = appendField(b, helloPiece, h.piece)
 	}
 	if len(h.spare) > 0 {
@@ -69,10 +80,13 @@ func (h hello) payload(size int) []byte {
 			b = be.AppendUint16(b, port)
 		}
 	}
+	if tail != nil {
+		size = max(size-len(tail), len(b)+1)
+	}
 	if size > len(b) {
 		b = append(b, make([]byte, size-len(b))...)
 	}
-	return b
+	return append(b, tail...)
 }
 
 func parseHello(b []byte, reply bool) (hello, error) {
@@ -88,6 +102,7 @@ func parseHello(b []byte, reply bool) (hello, error) {
 	if reply {
 		h.id = r.u32()
 	}
+	var longPiece bool
 	for len(r.b) > 0 && r.b[0] != 0 {
 		tag := r.u8()
 		value := r.vector8()
@@ -105,8 +120,12 @@ func parseHello(b []byte, reply bool) (hello, error) {
 			h.path = value
 		case helloHere:
 			h.here = value
-		case helloPiece:
+		case helloPiece, helloLongPiece:
+			if h.piece != nil {
+				return h, errMalformed
+			}
 			h.piece = value
+			longPiece = tag == helloLongPiece
 		case helloSpare:
 			if reply && len(value)%2 == 0 {
 				for ; len(value) > 0 && len(h.spare) < maxPorts; value = value[2:] {
@@ -116,6 +135,18 @@ func parseHello(b []byte, reply bool) (hello, error) {
 				}
 			}
 		}
+	}
+	if longPiece {
+		size := mlkem.EncapsulationKeySize768
+		if reply {
+			size = mlkem.CiphertextSize768
+		}
+		width := helloPieceSize(h.piece, size)
+		// The unparsed bytes must include the zero ending the fields.
+		if len(h.piece) != helloPartHeaderSize || width == 0 || len(r.b) <= width {
+			return h, errMalformed
+		}
+		h.piece = append(h.piece, r.b[len(r.b)-width:]...)
 	}
 	if reply {
 		if h.id == 0 || len(h.versions) != 1 || h.versions[0] != wireVersion {
@@ -169,18 +200,24 @@ type pieces struct {
 	seen   [helloPartLimit]bool
 }
 
+func helloPieceSize(part []byte, size int) int {
+	if len(part) < helloPartHeaderSize || part[0] == 0 || part[0] > 2*maxHelloParts {
+		return 0
+	}
+	n := int(part[0])
+	width := (size + n - 1) / n
+	if part[1] >= part[0] {
+		width += symbolLengthSize
+	}
+	return width
+}
+
 func (p *pieces) collect(part []byte, size int) bool {
-	if len(part) < helloPartHeaderSize || part[0] < minHelloParts || part[0] > maxHelloParts || p.seen[part[1]] {
+	width := helloPieceSize(part, size)
+	if width == 0 || len(part) != width+helloPartHeaderSize || p.seen[part[1]] {
 		return false
 	}
 	n, i := int(part[0]), int(part[1])
-	width := (size + n - 1) / n
-	if i >= n {
-		width += symbolLengthSize
-	}
-	if len(part) != width+helloPartHeaderSize {
-		return false
-	}
 	if p.data == nil {
 		p.data = make([][]byte, n)
 	}
@@ -209,12 +246,15 @@ func (p *pieces) join(size int) []byte {
 }
 
 func handshakePacket(aead cipher.AEAD, pub []byte, fields hello, parts [][]byte, index int) []byte {
-	header := make([]byte, 0, maxHello)
-	if fields.id == 0 && !fields.refused {
-		header = be.AppendUint32(header, 0)
-	}
-	header = append(header, pub...)
+	// The init's zero session ID and the reply's sealed ID occupy the
+	// same space. Reserve room for a repair even when sending a source.
+	size := x25519KeySize + minSealedHello + 2*fieldHeaderSize + len(fields.versions) + helloCapsSize
 	if parts != nil {
+		piece := helloPartHeaderSize + len(parts[0]) + symbolLengthSize
+		size += fieldHeaderSize + piece
+		if piece > math.MaxUint8 {
+			size++ // end of fields before a long piece
+		}
 		var value []byte
 		if index < len(parts) {
 			value = parts[index]
@@ -223,7 +263,17 @@ func handshakePacket(aead cipher.AEAD, pub []byte, fields hello, parts [][]byte,
 		}
 		fields.piece = append([]byte{byte(len(parts)), byte(index)}, value...)
 	}
-	size := minHello + int(randomBytes(1)[0])%(maxHello-minHello+1)
+	if size > maxHello {
+		size += randv2.IntN(thirdsSpread)
+	} else {
+		size = max(minHello, size)
+		size += randv2.IntN(maxHello - size + 1)
+	}
+	header := make([]byte, 0, size)
+	if fields.id == 0 && !fields.refused {
+		header = be.AppendUint32(header, 0)
+	}
+	header = append(header, pub...)
 	return append(header, sealHello(aead, fields, pub, size-len(header))...)
 }
 
@@ -257,9 +307,19 @@ func (k *credentials) initiate(mode wireMode, caps uint64) (*clientExchange, err
 	}
 	x := &clientExchange{credentials: k, caps: caps, mode: mode, priv: key, kem: kem, ek: kem.EncapsulationKey().Bytes()}
 	x.request = k.handshakeKey(key.PublicKey().Bytes(), nil, mode == quic)
-	if mode != quic {
-		x.parts = splitSymbols(x.ek, minHelloParts+randv2.IntN(maxHelloParts-minHelloParts+1))
+	return x, nil
+}
+
+func (k *credentials) initiateNative(mode wireMode, caps uint64, thirds bool) (*clientExchange, error) {
+	x, err := k.initiate(mode, caps)
+	if err != nil {
+		return nil, err
 	}
+	n := thirdsParts
+	if !thirds || caps&capThirds == 0 {
+		n = minHelloParts + randv2.IntN(maxHelloParts-minHelloParts+1)
+	}
+	x.parts = splitSymbols(x.ek, n)
 	return x, nil
 }
 
@@ -268,6 +328,9 @@ func requestFields(caps uint64) hello {
 }
 
 func (x *clientExchange) flight() [][]byte {
+	if len(x.parts) == thirdsParts {
+		return x.packets(3*thirdsParts + randv2.IntN(3))
+	}
 	return x.packets(2*len(x.parts) + randv2.IntN(5))
 }
 
@@ -282,10 +345,13 @@ func (x *clientExchange) packets(count int) [][]byte {
 }
 
 func (x *clientExchange) readReply(b []byte) (*wire, error) {
+	if len(b) > thirdsSize {
+		return nil, nil
+	}
 	if x.mode != raw {
 		b = x.unwrapLong(b)
 	}
-	if len(b) < minHello || len(b) > maxHello {
+	if len(b) < minHello {
 		return nil, nil
 	}
 	pub := b[:x25519KeySize]
@@ -406,7 +472,7 @@ func (k *credentials) respond(mode wireMode, clientPub, ek []byte, offer hello, 
 // nativeRequest only allocates persistent state after authenticating the init.
 func (k *credentials) nativeRequest(b []byte) (wireMode, []byte, hello, error) {
 	mode := raw
-	if len(b) < minHello || len(b) > maxHello+longPrefixSize {
+	if len(b) < minHello || len(b) > thirdsSize {
 		return 0, nil, hello{}, errMalformed
 	}
 	if be.Uint32(b) != 0 {
@@ -416,7 +482,7 @@ func (k *credentials) nativeRequest(b []byte) (wireMode, []byte, hello, error) {
 		}
 		b = k.unwrapLong(b)
 	}
-	if len(b) < minHello || len(b) > maxHello || be.Uint32(b) != 0 {
+	if len(b) < minHello || be.Uint32(b) != 0 {
 		return 0, nil, hello{}, errMalformed
 	}
 	b = b[sessionIDSize:] // zero session ID

@@ -79,12 +79,15 @@ type streamBuffer struct {
 func (b *streamBuffer) Len() int { return b.size }
 
 func (b *streamBuffer) write(p []byte) {
-	const blockSize = 32 << 10
+	const minBlock, maxBlock = 4 << 10, 32 << 10
 	b.size += len(p)
 	for len(p) != 0 {
 		last := len(b.blocks) - 1
 		if last < 0 || len(b.blocks[last]) == cap(b.blocks[last]) {
-			b.blocks = append(b.blocks, pool.Get(blockSize)[:0])
+			// The pool rounds capacity up to a power of two. Small
+			// requests can use a smaller block than a sustained transfer.
+			size := min(max(b.size, minBlock), maxBlock)
+			b.blocks = append(b.blocks, pool.Get(size)[:0])
 			last++
 		}
 		tail := b.blocks[last]
