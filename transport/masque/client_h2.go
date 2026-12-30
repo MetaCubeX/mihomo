@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/metacubex/mihomo/common/contextutils"
+	"github.com/metacubex/mihomo/common/httputils"
 	"github.com/metacubex/mihomo/log"
 
 	"github.com/metacubex/http"
@@ -82,7 +83,7 @@ func dialH2(ctx context.Context, rt http.RoundTripper, template *uritemplate.Tem
 
 	reqCtx, cancel := context.WithCancel(context.Background()) // reqCtx must disconnect from ctx, otherwise ctx would close the entire HTTP/2 connection.
 
-	pr, pw := io.Pipe()
+	pr, pw := httputils.NewUploadPipe()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodConnect, u.String(), pr)
 	if err != nil {
 		cancel()
@@ -268,7 +269,7 @@ func calculateIPv4Checksum(header [ipv4HeaderLen]byte) uint16 {
 }
 
 type h2DatagramStream struct {
-	requestBody  *io.PipeWriter
+	requestBody  io.WriteCloser
 	responseBody io.ReadCloser
 	cancel       context.CancelFunc
 

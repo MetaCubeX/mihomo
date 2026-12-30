@@ -630,11 +630,14 @@ func PatchInboundListeners(newListenerMap map[string]C.InboundListener, tunnel C
 
 	for name, newListener := range newListenerMap {
 		if oldListener, ok := inboundListeners[name]; ok {
-			if !oldListener.Config().Equal(newListener.Config()) {
-				_ = oldListener.Close()
-			} else {
+			config := newListener.Config()
+			if oldListener.Config().Equal(config) {
 				continue
 			}
+			if updater, ok := oldListener.(interface{ UpdateConfig(C.InboundConfig) bool }); ok && updater.UpdateConfig(config) {
+				continue
+			}
+			_ = oldListener.Close()
 		}
 		if err := newListener.Listen(tunnel); err != nil {
 			log.Errorln("Listener %s listen err: %s", name, err.Error())

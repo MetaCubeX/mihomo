@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/url"
 
+	"github.com/metacubex/mihomo/common/httputils"
 	N "github.com/metacubex/mihomo/common/net"
 
 	"github.com/metacubex/http"
@@ -16,7 +17,7 @@ import (
 type h2Conn struct {
 	net.Conn
 	*http.ClientConn
-	pwriter *io.PipeWriter
+	pwriter io.WriteCloser
 	res     *http.Response
 	cfg     *H2Config
 }
@@ -27,7 +28,7 @@ type H2Config struct {
 }
 
 func (hc *h2Conn) establishConn() error {
-	preader, pwriter := io.Pipe()
+	preader, pwriter := httputils.NewUploadPipe()
 
 	if len(hc.cfg.Hosts) == 0 {
 		return errors.New("hosts is empty")

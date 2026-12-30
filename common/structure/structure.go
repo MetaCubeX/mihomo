@@ -220,7 +220,7 @@ func (d *Decoder) decodeString(name string, data any, val reflect.Value) (err er
 	case isUint(kind) && d.option.WeaklyTypedInput:
 		val.SetString(strconv.FormatUint(dataVal.Uint(), 10))
 	case isFloat(kind) && d.option.WeaklyTypedInput:
-		val.SetString(strconv.FormatFloat(dataVal.Float(), 'E', -1, dataVal.Type().Bits()))
+		val.SetString(strconv.FormatFloat(dataVal.Float(), 'f', -1, dataVal.Type().Bits()))
 	default:
 		err = fmt.Errorf(
 			"'%s' expected type '%s', got unconvertible type '%s'",

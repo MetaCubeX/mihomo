@@ -1669,6 +1669,59 @@ proxies: # socks5
     password: password
     private-key: path
 
+  # 注意，Tsubasa 出站仅支持 Streams TCP 和 UDP（ wire v2，参考 v313.34 独立实现 ）
+  # 对接原版服务端时，请使用 tsubasa-tun -mode server 并开启 -streams（配置文件中设置 streams = true）
+  # 原版 tsubasa-server 仅支持固定目标的 UDP 转发，不支持 Streams，无法与此出站配合使用
+  - name: tsubasa
+    type: tsubasa
+    server: example.com
+    port: 15300
+    password: "<请替换为两端一致的随机长密码>"
+    udp: true
+    paths: 1 # 每个方向同时承载流量的路径上限，范围 1 到 16。握手和探测期间可能使用更多端口
+    # also: ["2001:db8::1", "192.0.2.10:15301"] # 同一服务器的其他地址。省略端口时，首连使用配置的端口，随后使用服务端通告的端口
+    # servers: ["backup.example.com:15300"] # 共享密码的独立备用服务器。切换服务器后，已有流需重新建立
+    # keepalive: 15s # 0 关闭定时保活。QUIC 外观下，配置值大于等于 15s 时使用 27s
+    # hop: 15m # 定期换连接并恢复流。QUIC 外观默认 15m，其他模式默认关闭，0 关闭
+    mtu: 1452 # 外层 UDP 负载上限，范围 508 到 65507，QUIC 外观至少 1250
+    # window: auto # 可指定需要避开的 IPv4 总包长范围，如 "340-560"，长度包含 IP 和 UDP 头
+    # policy: auto # auto 自动选择，padup 向上填充，split 对 UDP 数据报分片
+    # calibrate: true # 发现特定包长持续丢失时重新校准，可能更新手动设置的范围
+    # calibrate-sizes: [64, 128, 256, 512, 896, 1152, 1400] # 初始探测的 UDP 负载长度示例，单位为字节
+    # calibrate-min: 48 # 探测长度下限
+    # calibrate-max: 1452 # 探测长度上限，默认取 mtu，实际探测还受路径 MTU 限制
+    # calibrate-repeat: 3 # 每种长度的初始探测次数
+    # calibrate-timeout: 600ms # 每轮等待响应的时间
+    # calibrate-interval: 5m # 定期重新校准的基准间隔
+    # pmtu: true # 校准时同时探测可通过的最大包长
+    # conn-window: 32M # 总接收窗口，至少 256K。窗口和缓冲区使用 K、M、G（二进制）
+    # stream-window: 8M # 单流接收窗口。默认从总窗口的 1/4 起，最多增至 1/2，手动设置时以该值为上限
+    # stream-send-buffer: 8M # 每条流的发送缓冲区
+    # max-rate: 100M # 流发送总速率，计入 IP 和 UDP 头，单位为 bit/s，支持 k、M、G（十进制），默认不限速
+    # tail-repair: true # 关闭后仅在发现丢包时发送流修复包
+    # reorder: true # 接收端重排 UDP 数据报。客户端使用多路径时始终重排
+    # reorder-hold: 40ms # 等待缺失数据报的时间
+    # reorder-depth: 256 # 重排深度，向上取整到 2 的幂
+    # cc: true # 让 UDP 数据报走流内拥塞控制，建议两端同时设置
+    fec: false # UDP 纠错，需两端开启。支持时优先使用滑动窗口纠错
+    # 以下参数仅用于与旧版对端协商的分组纠错
+    # fec-gen: 16 # 每组源包数，范围 1 到 1024，短头模式至多 256
+    # fec-flush: 25ms # 未满一组时最多等待的时间
+    # fec-min: 0 # 请求对端每组至少发送的修复包数，0 自动调节
+    # fec-max: 16 # 请求对端每组发送的修复包数上限，默认与 fec-gen 相同
+    # fec-target: 0.001 # 期望本端收到的数据报经恢复后的丢失比例
+    # fec-adapt: 2s # 根据接收情况调整冗余请求的间隔
+    # harq: true # 双方均开启时，可请求额外修复包
+    # 默认使用原始 UDP。obfs 和 look 只能选择一种
+    # obfs: true
+    # obfs-prefix: none # none 或 tls，tls 只添加 TLS 记录头
+    # autotune: 5m # 开启 obfs 时，定期比较两种前缀的丢包情况
+    # look: quic
+    # look-name: www.cloudflare.com # QUIC 外观握手优先使用的域名，默认从候选站点选择
+    # hello: browser # 第一次就使用双密钥 ClientHello，之后根据服务端响应自动选择
+    # rests: true # QUIC 空闲且没有打开的流时暂停保活，按需恢复会话
+    # dialer-proxy: proxy # 上游代理需支持 UDP
+
   # mieru
   - name: mieru
     type: mieru
@@ -2627,6 +2680,37 @@ listeners:
     ### 注意，anytls listener, 如果 "allow-insecure" 不为 true, 至少需要填写 “certificate和private-key” 或 “shadow-tls” 或 “res-tls” 或 “jls-config” 的其中一项 ###
     # allow-insecure: false # 是否允许不开启tls加密（注意：仅用于有 nginx, caddy 前置的情况）
     # padding-scheme: "" # https://github.com/anytls/anytls-go/blob/main/docs/protocol.md#cmdupdatepaddingscheme
+
+  # 注意，Tsubasa 入站仅接收 Streams TCP 和 UDP，同一端口自动识别普通 UDP、obfs 和 QUIC 外观
+  # 原版 tsubasa-tun 客户端仅传输 IP 包，tsubasa-client 仅转发 UDP 负载，均不支持 Streams，无法使用此入站
+  # yamabiko 客户端需在 [streams] 下设置 tcp = true 和 udp = true
+  - name: tsubasa-in
+    type: tsubasa
+    listen: 0.0.0.0
+    port: 15300 # 多端口示例 "15300-15307"。各端口共享会话，可向客户端通告最多 64 个端口
+    password: "<请替换为两端一致的随机长密码>"
+    # users: # users 和 peers 合计最多 64 条凭据，可与共享 password 并用，密码不能重复
+    #   alice: "<请替换为 alice 的密码>"
+    #   bob: "<请替换为 bob 的密码>"
+    # peers: # 同名用户可以同时使用多个密码。轮换完成后，用条目内的 refuse 单独停用旧密码
+    #   - username: carol
+    #     password: "<请替换为 carol 的旧密码>"
+    #     refuse: "旧密码已停用"
+    #   - username: carol
+    #     password: "<请替换为 carol 的新密码>"
+    # refuse: # 按用户名拒绝 users 和 peers 中该用户的所有密码，原因不能为空
+    #   bob: "账号已停用"
+    mtu: 1452
+    # idle: 2m # 普通会话的空闲超时。可恢复的会话最多保留 24h
+    # 休眠会话共用 64 MiB 的估算内存预算。超出预算或会话数达到上限时，优先回收较久未活动的会话
+    # conn-window: 64M # 每个连接的总接收窗口，服务端默认 64 MiB
+    # max-rate: 100M # 本监听器所有客户端共享的流发送速率，默认不限速
+    # window、policy、stream-window、stream-send-buffer、tail-repair 和 reorder 相关选项同出站
+    fec: false # fec-gen、fec-flush、fec-min、fec-max、fec-target、fec-adapt、harq 同出站
+    # cc: true # 让 UDP 数据报走流内拥塞控制
+    # obfs-prefix: tls # 指定 obfs 回包前缀，默认 none
+    # look-site: auto # 默认使用已认证客户端的 SNI 和端口 443，也可指定 "example.com:443"
+    # 站点采样和普通 QUIC 回落均通过 INNER 转发，访问由路由规则控制。设为 none 可关闭两者
 
   - name: mieru-in-1
     type: mieru
