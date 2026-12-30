@@ -79,7 +79,8 @@ func TestDatagramQueue(t *testing.T) {
 	// assigning a sequence number, without spilling into the session queue.
 	c := m.newStream(5)
 	c.udp = true
-	s.paths[0].writes.queue = make(chan outboundFrame, pathQueueSize)
+	first := s.paths[0]
+	first.writes.queue = make(chan outboundFrame, pathQueueSize)
 	for i := 0; i < pathQueueSize; i++ {
 		if ok, err := c.sendDatagram([]byte{byte(i)}); !ok || err != nil {
 			t.Fatal(i, err)
@@ -94,6 +95,46 @@ func TestDatagramQueue(t *testing.T) {
 	s.activePaths |= 1 << second.id
 	if ok, err := c.sendDatagram(nil); !ok || err != nil || second.writes.pending != 1 {
 		t.Fatal("full writer blocked another path", ok, err)
+	}
+
+	// Hold the first write until the whole batch has left the queue.
+	keys := testCredentials()
+	s.wire.keys = trafficKeys(keys.psk, nil, true, true)
+	rx := &wire{caps: capabilities, keys: trafficKeys(keys.psk, nil, true, false)}
+	peer := newMemoryPacketConn(2)
+	peer.packets = make(chan message)
+	first.listener, first.remote = newMemoryPacketConn(1), peer
+	deadline := time.Now().Add(time.Second)
+	first.listener.SetWriteDeadline(deadline)
+	peer.SetReadDeadline(deadline)
+	ready := s.writable.wait()
+	s.writers.Add(1)
+	go s.writePath(first, first.writes.queue)
+	defer func() {
+		peer.Close()
+		s.mu.Lock()
+		first.stopWriter()
+		s.mu.Unlock()
+		s.writers.Wait()
+	}()
+	if err := waitFor(ready, deadline); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	if first.writes.pending != 0 || first.writes.bytes != 0 || len(first.writes.queue) != 0 {
+		t.Error("writer only took part of the queue")
+	}
+	s.mu.Unlock()
+	var buf [DefaultMTU]byte
+	for i := 0; i < pathQueueSize; i++ {
+		n, _, err := peer.ReadFrom(buf[:])
+		if err != nil {
+			t.Fatal(i, err)
+		}
+		plain, _, seq, _ := rx.open(buf[:n])
+		if len(plain) == 0 || seq != uint64(i) || plain[len(plain)-1] != byte(i) {
+			t.Fatal("missing or out-of-order datagram", i)
+		}
 	}
 }
 

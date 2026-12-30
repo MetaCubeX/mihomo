@@ -372,8 +372,8 @@ func (s *session) dispatch(link *session) {
 	}
 }
 
-// Seal and start delivery measurements only when the socket is ready.
-// Waiting in the local queue is not part of the network round trip.
+// Seal and start delivery measurements as the writer takes a batch.
+// This excludes time in the queue but includes earlier writes in the batch.
 func (s *session) prepare(dst []byte, p *udpPath, frame outboundFrame) []byte {
 	if frame.sealed {
 		return frame.data
