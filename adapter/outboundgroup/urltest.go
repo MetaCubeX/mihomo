@@ -61,16 +61,21 @@ func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Co
 		c.AppendToChains(u)
 	} else {
 		u.onDialFailed(proxy.Type(), err, u.healthCheck)
+		u.onNodeFailed(proxy, err, u.healthCheck)
 	}
 
 	if N.NeedHandshake(c) {
 		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
 			if err == nil {
 				u.onDialSuccess()
+				u.onNodeConnected(proxy)
 			} else {
 				u.onDialFailed(proxy.Type(), err, u.healthCheck)
+				u.onNodeFailed(proxy, err, u.healthCheck)
 			}
 		})
+	} else if err == nil {
+		u.onNodeConnected(proxy)
 	}
 
 	return c, err

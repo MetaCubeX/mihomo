@@ -36,16 +36,21 @@ func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Con
 		c.AppendToChains(f)
 	} else {
 		f.onDialFailed(proxy.Type(), err, f.healthCheck)
+		f.onNodeFailed(proxy, err, f.healthCheck)
 	}
 
 	if N.NeedHandshake(c) {
 		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
 			if err == nil {
 				f.onDialSuccess()
+				f.onNodeConnected(proxy)
 			} else {
 				f.onDialFailed(proxy.Type(), err, f.healthCheck)
+				f.onNodeFailed(proxy, err, f.healthCheck)
 			}
 		})
+	} else if err == nil {
+		f.onNodeConnected(proxy)
 	}
 
 	return c, err

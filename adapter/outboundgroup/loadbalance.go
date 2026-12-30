@@ -127,16 +127,21 @@ func (lb *LoadBalance) DialContext(ctx context.Context, metadata *C.Metadata) (c
 		c.AppendToChains(lb)
 	} else {
 		lb.onDialFailed(proxy.Type(), err, lb.healthCheck)
+		lb.onNodeFailed(proxy, err, lb.healthCheck)
 	}
 
 	if N.NeedHandshake(c) {
 		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
 			if err == nil {
 				lb.onDialSuccess()
+				lb.onNodeConnected(proxy)
 			} else {
 				lb.onDialFailed(proxy.Type(), err, lb.healthCheck)
+				lb.onNodeFailed(proxy, err, lb.healthCheck)
 			}
 		})
+	} else if err == nil {
+		lb.onNodeConnected(proxy)
 	}
 
 	return
