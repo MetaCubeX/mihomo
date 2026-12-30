@@ -10,6 +10,9 @@ import (
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	"github.com/metacubex/mihomo/common/structure"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/listener"
+
+	"golang.org/x/exp/slices"
 )
 
 // Check if ProxyGroups form DAG(Directed Acyclic Graph), and sort all ProxyGroups by dependency order.
@@ -189,18 +192,31 @@ func verifyIP6() bool {
 	if skip, _ := strconv.ParseBool(os.Getenv("SKIP_SYSTEM_IPV6_CHECK")); skip {
 		return true
 	}
-	if iAddrs, err := net.InterfaceAddrs(); err == nil {
-		for _, addr := range iAddrs {
-			if prefix, err := netip.ParsePrefix(addr.String()); err == nil {
-				if addr := prefix.Addr().Unmap(); addr.Is6() && addr.IsGlobalUnicast() {
-					return true
-				}
-			}
-		}
-	} else {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
 		// eg: Calling net.InterfaceAddrs() fails on Android SDK 30
 		// https://github.com/golang/go/issues/40569
 		return true // just ignore
+	}
+	return hasIPv6OutsideTun(addrs, listener.ActiveTunIPv6Addresses())
+}
+
+func hasIPv6OutsideTun(addrs []net.Addr, tunAddrs []netip.Prefix) bool {
+	for _, addr := range addrs {
+		prefix, err := netip.ParsePrefix(addr.String())
+		if err != nil {
+			continue
+		}
+		ip := prefix.Addr().Unmap()
+		if !ip.Is6() || !ip.IsGlobalUnicast() {
+			continue
+		}
+		// During reload our own TUN is still up. Its ULA also passes
+		// IsGlobalUnicast, but says nothing about the host's IPv6 uplink.
+		if slices.ContainsFunc(tunAddrs, func(p netip.Prefix) bool { return p.Addr() == ip }) {
+			continue
+		}
+		return true
 	}
 	return false
 }
