@@ -223,6 +223,11 @@ type Metadata struct {
 	RemoteDst    string     `json:"remoteDestination"`
 	DSCP         uint8      `json:"dscp"`
 
+	// Socket owner at lookup time. Zero values mean the information was unavailable.
+	PID              uint32 `json:"pid,omitempty"`
+	ParentPID        uint32 `json:"parentPid,omitempty"`
+	ProcessStartTime int64  `json:"processStartTime,omitempty"` // Unix milliseconds
+
 	RawSrcAddr net.Addr `json:"-"`
 	RawDstAddr net.Addr `json:"-"`
 	// Only domain rule

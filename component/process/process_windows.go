@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/metacubex/mihomo/log"
@@ -61,7 +62,7 @@ func initWin32API() error {
 	return nil
 }
 
-func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string, error) {
+func findProcessName(network string, ip netip.Addr, srcPort int, identity *processIdentity) (uint32, string, error) {
 	once.Do(func() {
 		err := initWin32API()
 		if err != nil {
@@ -99,7 +100,7 @@ func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string
 	if err != nil {
 		return 0, "", err
 	}
-	pp, err := getExecPathFromPID(pid)
+	pp, err := getExecPathFromPID(pid, identity)
 	return 0, pp, err
 }
 
@@ -197,7 +198,10 @@ func readNativeUint32(b []byte) uint32 {
 	return *(*uint32)(unsafe.Pointer(&b[0]))
 }
 
-func getExecPathFromPID(pid uint32) (string, error) {
+func getExecPathFromPID(pid uint32, identity *processIdentity) (string, error) {
+	if identity != nil {
+		identity.pid = pid
+	}
 	// kernel process starts with a colon in order to distinguish with normal processes
 	switch pid {
 	case 0:
@@ -212,6 +216,18 @@ func getExecPathFromPID(pid uint32) (string, error) {
 		return "", err
 	}
 	defer windows.CloseHandle(h)
+
+	// Reuse the path query handle so a recycled PID cannot mix process details.
+	if identity != nil {
+		var basic windows.PROCESS_BASIC_INFORMATION
+		if windows.NtQueryInformationProcess(h, windows.ProcessBasicInformation, unsafe.Pointer(&basic), uint32(unsafe.Sizeof(basic)), nil) == nil {
+			identity.parentPID = uint32(basic.InheritedFromUniqueProcessId)
+		}
+		var created, exited, kernel, user windows.Filetime
+		if windows.GetProcessTimes(h, &created, &exited, &kernel, &user) == nil {
+			identity.startTime = created.Nanoseconds() / int64(time.Millisecond)
+		}
+	}
 
 	buf := make([]uint16, syscall.MAX_LONG_PATH)
 	size := uint32(len(buf))

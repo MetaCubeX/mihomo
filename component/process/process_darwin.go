@@ -3,9 +3,11 @@ package process
 import (
 	"encoding/binary"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -33,7 +35,7 @@ var structSize = func() int {
 	}
 }()
 
-func findProcessName(network string, ip netip.Addr, port int) (uint32, string, error) {
+func findProcessName(network string, ip netip.Addr, port int, identity *processIdentity) (uint32, string, error) {
 	var spath string
 	switch network {
 	case TCP:
@@ -58,7 +60,7 @@ func findProcessName(network string, ip netip.Addr, port int) (uint32, string, e
 		itemSize += 208
 	}
 
-	var fallbackUDPProcess string
+	var fallbackUDPPID uint32
 	// skip the first xinpgen(24 bytes) block
 	for i := 24; i+itemSize <= len(buf); i += itemSize {
 		// offset of xinpcb_n and xsocket_n
@@ -92,24 +94,39 @@ func findProcessName(network string, ip netip.Addr, port int) (uint32, string, e
 		if ip == srcIP {
 			// xsocket_n.so_last_pid
 			pid := readNativeUint32(buf[so+68 : so+72])
-			pp, err := getExecPathFromPID(pid)
+			pp, err := getExecPathFromPID(pid, identity)
 			return 0, pp, err
 		}
 
 		// udp packet connection may be not equal with srcIP
 		if network == UDP && srcIP.IsUnspecified() && isIPv4 == srcIsIPv4 {
-			fallbackUDPProcess, _ = getExecPathFromPID(readNativeUint32(buf[so+68 : so+72]))
+			fallbackUDPPID = readNativeUint32(buf[so+68 : so+72])
 		}
 	}
 
-	if network == UDP && fallbackUDPProcess != "" {
-		return 0, fallbackUDPProcess, nil
+	if fallbackUDPPID != 0 {
+		if path, err := getExecPathFromPID(fallbackUDPPID, identity); err == nil && path != "" {
+			return 0, path, nil
+		}
 	}
 
 	return 0, "", ErrNotFound
 }
 
-func getExecPathFromPID(pid uint32) (string, error) {
+func getExecPathFromPID(pid uint32, identity *processIdentity) (string, error) {
+	// Query only the selected socket, including the wildcard UDP fallback.
+	if identity != nil && runtime.GOOS == "darwin" && pid != 0 {
+		identity.pid = pid
+		if info, err := unix.SysctlKinfoProc("kern.proc.pid", int(pid)); err == nil && info.Proc.P_pid == int32(pid) {
+			if info.Eproc.Ppid > 0 {
+				identity.parentPID = uint32(info.Eproc.Ppid)
+			}
+			if start := info.Proc.P_starttime; start.Sec > 0 {
+				identity.startTime = start.Nano() / int64(time.Millisecond)
+			}
+		}
+	}
+
 	path, err := getExecPathFromProcInfo(pid)
 	if err == nil && path != "" {
 		return path, nil
