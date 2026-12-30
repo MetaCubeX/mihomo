@@ -82,7 +82,10 @@ func createOrGetLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, addition
 				log.Errorln("listenLocalConn failed with error: %s, packet loss (rAddr[%T]=%s lAddr[%T]=%s)", err.Error(), rAddr, remote, lAddr, local)
 				return nil, err
 			}
-			natTable.AddForLocalConn(local, remote, conn)
+			if !natTable.AddForLocalConn(local, remote, conn) {
+				_ = conn.Close()
+				return nil, net.ErrClosed
+			}
 			localConn = conn
 		}
 	}
@@ -96,18 +99,22 @@ func listenLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, additions ...
 	if err != nil {
 		return nil, err
 	}
+	local, remote := lAddr.String(), rAddr.String()
 	go func() {
 		log.Debugln("TProxy listenLocalConn rAddr=%s lAddr=%s", rAddr, lAddr)
 		for {
 			buf := pool.Get(pool.UDPBufferSize)
 			br, err := lc.Read(buf)
 			if err != nil {
+				pool.Put(buf)
 				if errors.Is(err, net.ErrClosed) {
 					log.Debugln("TProxy local conn listener exit.. rAddr=%s lAddr=%s", rAddr, lAddr)
-					pool.Put(buf)
 					return
 				}
+				continue
 			}
+			// Client packets may arrive on this connected socket without a reply.
+			tunnel.NatTable().GetForLocalConn(local, remote)
 			// since following localPackets are pass through this socket which listen rAddr
 			// I choose current listener as packet's packet conn
 			handlePacketConn(lc, tunnel, buf[:br], lAddr, rAddr, additions...)
