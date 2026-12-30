@@ -25,11 +25,11 @@ require (
 	github.com/metacubex/gopacket v1.1.20-0.20230608035415-7e2f98a3e759
 	github.com/metacubex/http v0.2.1
 	github.com/metacubex/jls-quic-go v0.0.0-20260727080412-732f2fc9a34d
-	github.com/metacubex/jls-tls v0.0.0-20261226145610-4eb5688c73e1
+	github.com/metacubex/jls-tls v0.0.0-20261230132921-7ad8dd603f29
 	github.com/metacubex/kcp-go v0.0.0-20260105040817-550693377604
 	github.com/metacubex/mhurl v0.1.0
 	github.com/metacubex/mipstack v0.0.0-20261019124225-9a80a07eaeb9
-	github.com/metacubex/mlkem v0.1.1
+	github.com/metacubex/mlkem v0.1.2
 	github.com/metacubex/naiveproxy-go v0.0.0-20261223031852-b6ff08cb6b1f
 	github.com/metacubex/quic-go v0.61.1-0.20261226025636-bf4ee0d6f576
 	github.com/metacubex/randv2 v0.2.0
@@ -47,7 +47,7 @@ require (
 	github.com/metacubex/ssh v0.1.1
 	github.com/metacubex/tailscale v0.0.0-20260821153257-ff0ecd818181
 	github.com/metacubex/tfo-go v0.0.0-20261223020103-e3b22b78be54
-	github.com/metacubex/tls v0.1.10
+	github.com/metacubex/tls v0.1.11
 	github.com/metacubex/utls v1.9.0-alpha.1
 	github.com/metacubex/wireguard-go v0.0.0-20250820062549-a6cecdd7f57f
 	github.com/metacubex/yq v0.0.0-20261215123954-15828c78238c
@@ -120,12 +120,12 @@ require (
 	github.com/metacubex/chacha20poly1305 v0.1.0 // indirect
 	github.com/metacubex/cryptobyte v0.1.0 // indirect
 	github.com/metacubex/gvisor v0.0.0-20260922041103-e2cbcd6e7400 // indirect
-	github.com/metacubex/hkdf v0.1.1 // indirect
-	github.com/metacubex/hpke v0.1.1 // indirect
+	github.com/metacubex/hkdf v0.1.2 // indirect
+	github.com/metacubex/hpke v0.1.2 // indirect
 	github.com/metacubex/jsonv2 v0.0.0-20260721082349-16b4998c8f89 // indirect
 	github.com/metacubex/nftables v0.0.0-20260426003805-208c2c1ba2cb // indirect
 	github.com/metacubex/qpack v0.6.0 // indirect
-	github.com/metacubex/sha3 v0.1.0 // indirect
+	github.com/metacubex/sha3 v0.1.1 // indirect
 	github.com/metacubex/tailscale-wireguard-go v0.0.0-20260725073821-e61ab99cede2 // indirect
 	github.com/metacubex/wazero v0.0.0-20261217195645-b15c98c172b5 // indirect
 	github.com/metacubex/x-text v0.1.1 // indirect
