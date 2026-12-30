@@ -103,6 +103,7 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 				for _, filterReg := range filterRegs {
 					if mat, _ := filterReg.MatchString(p); mat {
 						groupOption.Proxies = append(groupOption.Proxies, p)
+						break
 					}
 				}
 			}
