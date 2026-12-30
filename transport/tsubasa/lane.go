@@ -216,26 +216,34 @@ func (a *scheduler) chooseMain(backlog, size int, now time.Time) {
 	}
 }
 
+// Treat the previous winner as the first candidate. The next lane has
+// to save more time than the mean jitter of the two paths.
 func (a *scheduler) fastest(size, windows int, now time.Time) *lane {
-	best := a.quick
-	if best != nil && best.full() {
-		best = nil
+	paths := a.mask
+	id := bits.TrailingZeros16(paths)
+	if a.quick != nil {
+		id = int(a.quick.id)
 	}
-	var earliest time.Duration
-	if best != nil {
-		earliest = best.arrival(size, windows, now, false)
-	}
-	for _, l := range a.lanes {
-		if l == nil || best == l || l.full() {
+	var winner *lane
+	var eta time.Duration
+	for ; paths != 0; id = bits.TrailingZeros16(paths) {
+		paths &^= 1 << id
+		l := a.lanes[id]
+		if l.full() {
 			continue
 		}
-		eta := l.arrival(size, windows, now, false)
-		if best == nil || eta+(l.tx.deviation+best.tx.deviation)/2 < earliest {
-			best, earliest = l, eta
+		if paths == 0 && winner == nil {
+			winner = l
+			break
 		}
+		at := l.arrival(size, windows, now, false)
+		if winner != nil && at+(winner.tx.deviation+l.tx.deviation)/2 >= eta {
+			continue
+		}
+		winner, eta = l, at
 	}
-	a.quick = best
-	return best
+	a.quick = winner
+	return winner
 }
 
 // A small response may leave the main queue if it fits entirely in the

@@ -158,26 +158,33 @@ func (s *session) datagramModel() lossModel {
 	return model
 }
 
-// The repair count is the upper quantile of losses before k successes.
-// Dispersion above one allows for a run of losses in a single gap.
+// Find the smallest repair budget whose negative binomial tail is at
+// most miss. For bursts beyond the decoder window, scale its budget
+// in proportion to the burst size.
 func (m lossModel) repairs(k, miss float64) float64 {
-	if k <= 0 || m.rate <= 0 {
+	if m.rate <= 0 || k <= 0 {
 		return 0
 	}
+	n := min(k, maxGaps)
+	p := 1 - (1-m.rate)/m.dispersion
+	r := n * m.rate / (m.dispersion - 1 + m.rate)
+	mass := math.Pow(1-p, r)
+	uncovered := 1.
+	var count float64
+	for count < maxSources {
+		uncovered -= mass
+		if uncovered <= miss {
+			break
+		}
+		// P(j+1) / P(j) = p * (r+j) / (j+1).
+		numerator := p * (r + count)
+		count++
+		mass *= numerator / count
+	}
 	if k > maxGaps {
-		return m.repairs(maxGaps, miss) / maxGaps * k
+		return k * (count / maxGaps)
 	}
-	q := 1 - (1-m.rate)/m.dispersion
-	shape := k * m.rate / (m.dispersion - 1 + m.rate)
-	p := math.Pow(1-q, shape)
-	left := 1 - p
-	n := 0.
-	for n < maxSources && left > miss {
-		p *= q * (shape + n) / (n + 1)
-		left -= p
-		n++
-	}
-	return n
+	return count
 }
 
 func (m lossModel) isolated() lossModel {

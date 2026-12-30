@@ -30,45 +30,64 @@ type groupCalm struct {
 	until               time.Time
 }
 
+// A clean run can earn wider groups or a pause in repairs. A new link
+// inherits these thresholds, but its cumulative counters start over.
 func (c *groupCalm) update(got, total, rebuilt uint64, now time.Time, flush time.Duration) {
-	threshold := c.threshold
-	if threshold == 0 {
-		threshold = 3001
+	received, sent, repaired := got, total, rebuilt
+	if got >= c.got && total >= c.total && rebuilt >= c.rebuilt {
+		received -= c.got
+		sent -= c.total
+		repaired -= c.rebuilt
+	} else {
+		c.until = time.Time{}
 	}
-	c.wide, c.rest = max(c.wide, threshold), max(c.rest, threshold)
-	if got < c.got || total < c.total || rebuilt < c.rebuilt {
-		c.got, c.total, c.rebuilt, c.until = 0, 0, 0, time.Time{}
-	}
-	sent, received, recovered := total-c.total, got-c.got, rebuilt-c.rebuilt
 	c.got, c.total, c.rebuilt = got, total, rebuilt
-	missed := int64(sent) - int64(received)
-	if missed > 0 && c.level != 0 && c.until.IsZero() {
-		c.rest = min(c.rest*2, 64*threshold)
-		c.owed, c.until = 0, now.Add(2*flush+10*time.Millisecond)
+
+	base := c.threshold
+	if base == 0 {
+		base = 3/.001 + 1 // Rule of three at the default loss target.
 	}
+	c.wide = max(base, c.wide)
+	c.rest = max(base, c.rest)
+
+	// A gap ends a pause immediately. Wait two flushes plus a grace
+	// period for late packets and repairs before penalizing wide groups.
+	missing := int64(sent) - int64(received)
+	unrecovered := missing - int64(repaired)
+	limit := 64 * base
 	if !c.until.IsZero() {
-		c.owed += missed - int64(recovered)
-		if c.owed <= 0 {
-			c.until = time.Time{}
-		} else if !now.Before(c.until) {
-			c.wide = min(c.wide*2, 64*threshold)
-			c.rest, c.until = max(c.rest, c.wide), time.Time{}
+		c.owed += unrecovered
+	} else if c.level != 0 && missing > 0 {
+		c.rest = min(limit, 2*c.rest)
+		c.owed = unrecovered
+		c.until = now.Add(2*flush + 10*time.Millisecond)
+	}
+	if !c.until.IsZero() && (c.owed <= 0 || !now.Before(c.until)) {
+		c.until = time.Time{}
+		if c.owed > 0 {
+			c.wide = min(limit, 2*c.wide)
+			c.rest = max(c.wide, c.rest)
 		}
 	}
-	if missed > 0 {
+
+	if missing > 0 {
 		c.level, c.clean = 0, 0
 		return
 	}
+
 	c.clean += sent
-	if c.clean >= c.rest {
-		c.level = fecRest
-		if c.rest > threshold && c.clean >= 8*c.rest {
-			c.rest = max(c.wide, c.rest/2)
-		}
-	} else if c.clean >= c.wide {
+	if c.clean >= c.wide {
 		c.level = fecWide
 	}
-	if c.level != 0 && c.wide > threshold && c.clean >= 8*c.wide {
+	if c.clean >= c.rest {
+		c.level = fecRest
+	}
+
+	// Halve a threshold after eight times that many clean packets.
+	if c.rest > base && c.clean/8 >= c.rest {
+		c.rest = max(c.rest/2, c.wide)
+	}
+	if c.wide > base && c.clean/8 >= c.wide {
 		c.wide /= 2
 	}
 }
@@ -196,26 +215,39 @@ func (f *groupFeedback) adjust(s *session, k int, now time.Time) {
 	f.loss = 1 - float64(f.arrived)/float64(f.expected)
 	p := wilsonBound(f.loss, f.expected, 1.645)
 	if k <= 4 {
-		p = float64(missing+1) / float64(sent+2)
+		p = sparseLoss(missing, sent)
 	}
 	f.asked = s.groupRepairs(p, k)
 	s.askRepairs(f.asked, f.loss, f.calm.level)
 }
 
+// Add one observation of each outcome for a sparse group.
+func sparseLoss(missing, sent uint64) float64 {
+	return float64(missing+1) / float64(sent+2)
+}
+
+// Recheck after another interval of the same length. An early report
+// can increase protection, leaving reductions to the periodic review.
 func (f *groupFeedback) sooner(s *session, k int, now time.Time) {
 	f.watch = now.Add(now.Sub(f.since))
-	missing, n := f.missing()
-	if n == 0 {
+	missing, sent := f.missing()
+	if sent == 0 || f.asked >= s.config.FECMax {
 		return
 	}
-	loss := float64(missing) / float64(n)
-	if f.asked > 0 && (missing < 3 || 1-wilsonBound(1-loss, int(n), 2.6) <= f.loss) {
-		return
+
+	loss := float64(missing) / float64(sent)
+	if f.asked > 0 {
+		// Require three losses and a one-sided Wilson lower bound above
+		// the loss rate used for the current request.
+		const z = 2.6
+		if missing < 3 || f.loss >= 1-wilsonBound(1-loss, int(sent), z) {
+			return
+		}
 	}
-	r := s.groupRepairs(float64(missing+1)/float64(n+2), k)
-	if r > f.asked {
-		f.asked, f.loss = r, loss
-		s.askRepairs(r, loss, 0)
+	if count := s.groupRepairs(sparseLoss(missing, sent), k); count > f.asked {
+		f.asked = count
+		f.loss = loss
+		s.askRepairs(count, loss, 0)
 	}
 }
 

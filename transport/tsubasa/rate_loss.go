@@ -206,14 +206,24 @@ func unlikely(n, k int, p float64) bool {
 	return d > 0 && d*d > 4*float64(n)*p*(1-p) && binomialTail(n, k, p, lossAlarm) < lossAlarm
 }
 
+// Evaluate P(X >= k) on the decreasing side of the distribution.
+// Each step trades a failure for a success using the ratio of adjacent
+// binomial coefficients. Stop once the loss decision is known.
 func binomialTail(n, k int, p, stop float64) float64 {
-	term := math.Exp(logChoose(n, k) + float64(k)*math.Log(p) + float64(n-k)*math.Log1p(-p))
-	sum := term
-	for i := k; i < n && sum < stop && term > sum*1e-13; i++ {
-		term *= float64(n-i) / float64(i+1) * p / (1 - p)
-		sum += term
+	const relativeTolerance = 1e-13
+	hits, misses := k, n-k
+	logMass := logChoose(n, k) + float64(hits)*math.Log(p) + float64(misses)*math.Log1p(-p)
+	mass := math.Exp(logMass)
+	var tail float64
+	for {
+		tail += mass
+		if misses <= 0 || tail >= stop || mass <= tail*relativeTolerance {
+			return tail
+		}
+		hits++
+		mass *= float64(misses) / float64(hits) * p / (1 - p)
+		misses--
 	}
-	return sum
 }
 
 // With no earlier low-rate samples, compare startup with drain using

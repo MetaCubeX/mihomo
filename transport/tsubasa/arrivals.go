@@ -54,11 +54,17 @@ func (o *arrivalOrder) advance(below uint64) {
 	}
 }
 
-func (o *arrivalOrder) expire(now time.Time, wait time.Duration) {
+// expire reports a path gap as soon as it passes the reordering window.
+func (o *arrivalOrder) expire(now time.Time, wait time.Duration) bool {
 	for o.passed < len(o.marks) && now.Sub(o.marks[o.passed].at) >= wait {
 		o.below = o.marks[o.passed].number + 1
 		o.passed++
 	}
+	if o.gap == 0 || o.gap >= o.below {
+		return false
+	}
+	o.gap = 0
+	return true
 }
 
 func (o *arrivalOrder) due(wait time.Duration) time.Time {
@@ -160,29 +166,33 @@ func (a *arrivals) advance(to uint64) bool {
 	return a.lost != before
 }
 
+// With multiple paths active in the last RTT, wait at least one RTT
+// for reordering unless every active path has passed the packet.
 func (a *arrivals) settle(now time.Time, trip time.Duration) bool {
-	var gap bool
-	live, common := 0, ^uint64(0)
-	for _, o := range a.by {
-		if o == nil {
+	cutoff := now.Add(-trip)
+	common := a.largest + 1
+	var active int
+	var report bool
+	for id := range a.by {
+		path := a.by[id]
+		if path == nil {
 			continue
 		}
-		o.expire(now, o.wait())
-		if o.gap != 0 && o.gap < o.below {
-			gap, o.gap = true, 0
+		if path.expire(now, path.wait()) {
+			report = true
 		}
-		if now.Sub(o.marks[len(o.marks)-1].at) < trip {
-			live++
-			common = min(common, o.below)
+		if path.marks[len(path.marks)-1].at.After(cutoff) {
+			common = min(common, path.below)
+			active++
 		}
 	}
 	a.wait = a.all.wait()
-	if live > 1 {
+	if active >= 2 {
 		a.wait = max(a.wait, trip)
 		a.all.advance(common)
 	}
 	a.all.expire(now, a.wait)
-	return a.advance(a.all.below) || gap
+	return a.advance(a.all.below) || report
 }
 
 func (a *arrivals) deadline() (due time.Time) {

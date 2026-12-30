@@ -127,18 +127,19 @@ type trialPath struct {
 	at       time.Duration
 }
 
+// Decide when the confidence interval for the paired gain excludes zero.
+// The margin starts at three standard errors for two pairs and narrows
+// toward one as more pairs arrive.
 func (t *laneTrial) result() int {
 	if t.count < 2 {
 		return 0
 	}
 	n := float64(t.count)
-	mean := t.sum / n
-	errorBar := math.Sqrt(max(0., t.squares/n-mean*mean)/(n-1)) * (1 + 2/(n-1))
-	if mean > errorBar {
-		return 1
-	}
-	if mean < -errorBar {
-		return -1
+	signal := math.Abs(t.sum) / n
+	variance := max(0., t.squares/n-signal*signal)
+	uncertainty := math.Sqrt(variance / (n - 1))
+	if signal > (1+2/(n-1))*uncertainty {
+		return int(math.Copysign(1, t.sum))
 	}
 	return 0
 }
