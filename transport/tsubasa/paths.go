@@ -18,16 +18,15 @@ const (
 )
 
 type udpPath struct {
-	kept     bool
-	greeted  bool
-	flow     [quicCIDSize]byte
-	flowAt   time.Time
-	site     string
-	writes   pathWriter
-	id       byte
-	conn     net.Conn
-	listener net.PacketConn
-	remote   net.Addr
+	kept    bool
+	greeted bool
+	flow    [quicCIDSize]byte
+	flowAt  time.Time
+	site    string
+	writes  pathWriter
+	id      byte
+	conn    net.PacketConn
+	remote  net.Addr
 	pathMetrics
 }
 

@@ -16,14 +16,14 @@ import (
 // A deterministic lossy path. Discard part of the first handshake, then
 // drop, duplicate and reorder *sealed* datagrams on the way to the receiver.
 type impairedConn struct {
-	net.Conn
+	net.PacketConn
 	mu   sync.Mutex
 	at   int
 	data int
 	held []byte
 }
 
-func (c *impairedConn) Write(b []byte) (int, error) {
+func (c *impairedConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.at++
@@ -39,14 +39,14 @@ func (c *impairedConn) Write(b []byte) (int, error) {
 			c.held = bytes.Clone(b)
 			return len(b), nil
 		case 7:
-			if _, err := c.Conn.Write(b); err != nil {
+			if _, err := c.PacketConn.WriteTo(b, addr); err != nil {
 				return 0, err
 			}
 		}
 	}
-	n, err := c.Conn.Write(b)
+	n, err := c.PacketConn.WriteTo(b, addr)
 	if err == nil && c.held != nil {
-		_, err = c.Conn.Write(c.held)
+		_, err = c.PacketConn.WriteTo(c.held, addr)
 		c.held = nil
 	}
 	return n, err
@@ -54,8 +54,8 @@ func (c *impairedConn) Write(b []byte) (int, error) {
 
 func TestStreamRecovery(t *testing.T) {
 	for _, mode := range []string{"", "quic"} {
-		client := testPair(t, Config{Look: mode, FEC: true}, echoHandler, func(c net.Conn) net.Conn {
-			return &impairedConn{Conn: c}
+		client := testPair(t, Config{Look: mode, FEC: true}, echoHandler, func(c net.PacketConn, _ net.Addr) net.PacketConn {
+			return &impairedConn{PacketConn: c}
 		})
 		conn, err := client.DialContext(context.Background(), "tcp", "host.example:443")
 		if err != nil {
@@ -207,11 +207,11 @@ func TestStreamDeadlines(t *testing.T) {
 func TestClientCancellation(t *testing.T) {
 	var calls atomic.Int32
 	blocked := make(chan struct{})
-	dial := func(ctx context.Context) (net.Conn, error) {
+	dial := func(ctx context.Context) (net.PacketConn, net.Addr, error) {
 		calls.Add(1)
 		close(blocked)
 		<-ctx.Done()
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
 	client, err := NewClient(Config{Password: testPassword}, []ServerDialer{{Dial: dial}})
 	if err != nil {

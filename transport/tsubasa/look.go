@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"net"
 	"net/netip"
 	"sort"
 	"sync"
@@ -190,7 +189,7 @@ func (c *clientPeer) recordQUIC(s *session, failures int, next netip.AddrPort) {
 	h.cache.record(h.server, s.wire.peerCaps&capTwoKeys != 0, 0)
 }
 
-func (c *clientPeer) openQUIC(ctx context.Context, conn net.Conn, site siteChoice, invited *invitation) (*session, error) {
+func (c *clientPeer) openQUIC(ctx context.Context, conn dialedSocket, site siteChoice, invited *invitation) (*session, error) {
 	stop := contextutils.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	x, err := c.owner.keys.initiate(quic, c.config.capabilities())
@@ -198,7 +197,7 @@ func (c *clientPeer) openQUIC(ctx context.Context, conn net.Conn, site siteChoic
 		return nil, err
 	}
 	x.oneKey, x.returning = site.oneKey, site.returning
-	v := c.look.sent(addrPort(conn.RemoteAddr()), site.name)
+	v := c.look.sent(addrPort(conn.remote), site.name)
 	w, err := x.quicHandshake(ctx, conn, site.name, invited, 0)
 	if err != nil {
 		return nil, err
@@ -256,8 +255,8 @@ func (c *clientPeer) quicTargets(server netip.AddrPort, r *renewal) (first, othe
 	return
 }
 
-func (c *clientPeer) connectQUIC(ctx context.Context, conn net.Conn, r *renewal) (*session, error) {
-	server := addrPort(conn.RemoteAddr())
+func (c *clientPeer) connectQUIC(ctx context.Context, conn dialedSocket, r *renewal) (*session, error) {
+	server := addrPort(conn.remote)
 	primary := c.siteFor(server, 0, true)
 	first, other, next, places := c.quicTargets(server, r)
 	var invited *invitation
@@ -284,7 +283,7 @@ func (c *clientPeer) connectQUIC(ctx context.Context, conn net.Conn, r *renewal)
 		if err == nil {
 			s, err = c.openQUIC(ctx, socket, site, invited)
 		}
-		if err != nil && socket != nil {
+		if err != nil && socket.PacketConn != nil {
 			_ = socket.Close()
 		}
 		return result{s, err}

@@ -234,7 +234,7 @@ func (s *session) updatePorts(removed net.PacketConn) {
 	defer s.mu.Unlock()
 	if removed != nil {
 		for _, p := range s.paths {
-			if p != nil && p.listener == removed {
+			if p != nil && p.conn == removed {
 				s.removePath(p)
 			}
 		}

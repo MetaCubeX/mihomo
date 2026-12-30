@@ -110,7 +110,7 @@ func (s *session) learnPorts(value []byte) {
 		for _, p := range removed {
 			s.removePath(p)
 			s.workers.Add(1)
-			go func(conn net.Conn) {
+			go func(conn net.PacketConn) {
 				defer s.workers.Done()
 				_ = conn.Close()
 			}(p.conn)
@@ -166,7 +166,7 @@ func (s *session) readPath(p *udpPath, w *wire) {
 	defer s.workers.Done()
 	buf := make([]byte, maxPacketSize)
 	for {
-		n, err := p.conn.Read(buf)
+		n, _, err := p.conn.ReadFrom(buf)
 		if tooLarge(err) {
 			continue
 		}
@@ -489,7 +489,7 @@ func (s *session) openPath(id byte, target netip.AddrPort, purpose pathPurpose, 
 	trial := purpose == pathTrial
 	ctx, cancel := context.WithTimeout(plan.ctx, handshakeTimeout)
 	defer cancel()
-	var conn net.Conn
+	var conn dialedSocket
 	var err error
 	if config.DialPath != nil && target.IsValid() {
 		conn, err = config.dialAt(ctx, target)
@@ -497,7 +497,7 @@ func (s *session) openPath(id byte, target netip.AddrPort, purpose pathPurpose, 
 		conn, err = dialSocket(ctx, plan.dial)
 	}
 	if err == nil && config.Look == "quic" {
-		conn, err = plan.joinQUIC(ctx, conn, w, id)
+		conn.PacketConn, err = plan.joinQUIC(ctx, conn, w, id)
 	}
 	s.mu.Lock()
 	now := time.Now()
@@ -528,7 +528,7 @@ func (s *session) openPath(id byte, target netip.AddrPort, purpose pathPurpose, 
 			plan.initial = now.Add(time.Second)
 		}
 		s.mu.Unlock()
-		if conn != nil {
+		if conn.PacketConn != nil {
 			_ = conn.Close()
 		}
 		return
@@ -539,9 +539,9 @@ func (s *session) openPath(id byte, target netip.AddrPort, purpose pathPurpose, 
 	} else {
 		plan.initial = now.Add(time.Duration(randv2.IntN(int(100 * time.Millisecond))))
 	}
-	p := newPath(id, conn.RemoteAddr(), s.baseMTU, now)
-	p.conn, p.kept = conn, purpose == pathHeld
-	if flow, ok := conn.(*quicFlow); ok {
+	p := newPath(id, conn.remote, s.baseMTU, now)
+	p.conn, p.kept = conn.PacketConn, purpose == pathHeld
+	if flow, ok := p.conn.(*quicFlow); ok {
 		p.flow = flow.id
 	}
 	if purpose == pathBack {

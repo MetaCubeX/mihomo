@@ -3,7 +3,6 @@ package tsubasa
 import (
 	"bytes"
 	"context"
-	"net"
 	"time"
 
 	"github.com/metacubex/mlkem"
@@ -87,7 +86,7 @@ func (k *kemExchange) collect(p []byte, base byte, size int) []byte {
 	return bytes.Join(k.sources, nil)[:size]
 }
 
-func (x *clientExchange) runKEM(ctx context.Context, conn net.Conn, w *wire) error {
+func (x *clientExchange) runKEM(ctx context.Context, conn dialedSocket, w *wire) error {
 	src := kemSplit(x.ek)
 	var exchange kemExchange
 	b := make([]byte, 2048)
@@ -104,7 +103,7 @@ func (x *clientExchange) runKEM(ctx context.Context, conn net.Conn, w *wire) err
 			if err != nil {
 				return err
 			}
-			if _, err = conn.Write(data); err != nil {
+			if _, err = conn.WriteTo(data, conn.remote); err != nil {
 				return err
 			}
 		}
@@ -112,7 +111,7 @@ func (x *clientExchange) runKEM(ctx context.Context, conn net.Conn, w *wire) err
 			return err
 		}
 		for {
-			n, err := conn.Read(b)
+			n, _, err := conn.ReadFrom(b)
 			if err != nil {
 				if timeout(err) {
 					break

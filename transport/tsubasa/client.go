@@ -15,9 +15,9 @@ import (
 
 var errHandshakeTimeout = errors.New("tsubasa: handshake timed out")
 
-// DialFunc returns a connected datagram socket to the proxy. It is called
-// again for a replacement session so the host can re-resolve the endpoint.
-type DialFunc func(context.Context) (net.Conn, error)
+// DialFunc returns a dedicated UDP socket and the server address for WriteTo.
+// A replacement session calls it again to resolve the server afresh.
+type DialFunc func(context.Context) (net.PacketConn, net.Addr, error)
 
 // ServerDialer keeps the configured port available while the server name
 // is still resolving. An IP-only alternate can then dial independently.
@@ -346,11 +346,15 @@ func (c *clientPeer) establish(ctx context.Context, r *renewal) (*session, error
 	return s, nil
 }
 
-func (c *clientPeer) connected(w *wire, conn net.Conn, trip time.Duration) *session {
-	s := newSession(w, c.config, conn.LocalAddr(), conn.RemoteAddr())
+func (c *clientPeer) connected(w *wire, conn dialedSocket, trip time.Duration) *session {
+	local := conn.LocalAddr()
+	if local == nil {
+		local = &net.UDPAddr{IP: net.IPv4zero}
+	}
+	s := newSession(w, c.config, local, conn.remote)
 	s.handshakeRTT = trip
 	s.paths[0].tx.rtt, s.paths[0].tx.deviation = trip, trip/2
-	s.paths[0].conn = conn
+	s.paths[0].conn = conn.PacketConn
 	return s
 }
 

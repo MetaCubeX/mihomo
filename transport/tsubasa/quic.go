@@ -446,7 +446,7 @@ func (f *quicFlight) early(b []byte) []byte {
 	return append(p, body...)
 }
 
-func (f *quicFlight) send(conn net.Conn) error {
+func (f *quicFlight) send(conn dialedSocket) error {
 	initial := f.number == 1
 	room := initialSize - initialOverhead - len(f.token)
 	if len(f.token) >= quicSmallLimit {
@@ -462,19 +462,20 @@ func (f *quicFlight) send(conn net.Conn) error {
 		if p == nil {
 			return errMalformed
 		}
-		if _, err := conn.Write(p); err != nil {
+		if _, err := conn.WriteTo(p, conn.remote); err != nil {
 			return err
 		}
 		f.number++
 	}
 	if initial && f.x.returning && len(f.x.join) == 0 {
-		_, err := conn.Write(f.early(randomBytes(quicClientHeaderSize + 58 + int(randomBytes(1)[0]&7))))
+		early := f.early(randomBytes(quicClientHeaderSize + 58 + int(randomBytes(1)[0]&7)))
+		_, err := conn.WriteTo(early, conn.remote)
 		return err
 	}
 	return nil
 }
 
-func (f *quicFlight) receive(conn net.Conn, b []byte) (*wire, error) {
+func (f *quicFlight) receive(conn dialedSocket, b []byte) (*wire, error) {
 	f.reply.add(f.server, b)
 	w, p, hp, suite, err := f.x.quicReply(&f.reply)
 	if err != nil || w == nil {
@@ -488,15 +489,16 @@ func (f *quicFlight) receive(conn net.Conn, b []byte) (*wire, error) {
 	if f.x.returning {
 		fin := quicHandshakePacket(hp, p.scid, nil, 0, randomBytes(finished+5-quicHandshakeHeader))
 		initial := f.client.sealSize(p.scid, nil, f.token, f.number, ack, initialSize-len(fin))
-		if _, err := conn.Write(append(initial, fin...)); err != nil {
+		if _, err := conn.WriteTo(append(initial, fin...), conn.remote); err != nil {
 			return nil, err
 		}
 	} else {
-		if _, err := conn.Write(f.client.seal(p.scid, nil, f.number, ack)); err != nil {
+		if _, err := conn.WriteTo(f.client.seal(p.scid, nil, f.number, ack), conn.remote); err != nil {
 			return nil, err
 		}
 		for i, size := range []int{39, finished} {
-			if _, err := conn.Write(quicHandshakePacket(hp, p.scid, nil, uint32(i), randomBytes(size-quicHandshakeHeader))); err != nil {
+			packet := quicHandshakePacket(hp, p.scid, nil, uint32(i), randomBytes(size-quicHandshakeHeader))
+			if _, err := conn.WriteTo(packet, conn.remote); err != nil {
 				return nil, err
 			}
 		}
@@ -506,7 +508,7 @@ func (f *quicFlight) receive(conn net.Conn, b []byte) (*wire, error) {
 
 // Older peers may not answer a path join. Only that exchange has a
 // limited reply window after which we can keep using the same socket.
-func (x *clientExchange) quicHandshake(ctx context.Context, conn net.Conn, name string, invited *invitation, joinWait time.Duration) (*wire, error) {
+func (x *clientExchange) quicHandshake(ctx context.Context, conn dialedSocket, name string, invited *invitation, joinWait time.Duration) (*wire, error) {
 	f, err := x.newFlight(name)
 	if err != nil {
 		return nil, err
@@ -532,7 +534,7 @@ func (x *clientExchange) quicHandshake(ctx context.Context, conn net.Conn, name 
 			return nil, err
 		}
 		for {
-			n, err := conn.Read(b)
+			n, _, err := conn.ReadFrom(b)
 			if err != nil {
 				if timeout(err) {
 					break

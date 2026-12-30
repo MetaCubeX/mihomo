@@ -20,8 +20,8 @@ import (
 
 const udpBufferSize = 8 << 20
 
-// SetUDPBuffers leaves room for bursts on sockets that expose buffer setters.
-func SetUDPBuffers(pc net.PacketConn) {
+// setUDPBuffers leaves room for bursts on sockets that expose buffer setters.
+func setUDPBuffers(pc net.PacketConn) {
 	grow := func(set func(int) error) {
 		for n := udpBufferSize; n >= 64<<10; n = n / 4 * 3 {
 			if set(n) == nil {
@@ -136,7 +136,7 @@ func (s *session) writePath(p *udpPath, queue <-chan outboundFrame) {
 			batch = append(batch, b)
 		}
 		s.mu.Unlock()
-		if err := p.writeBatch(batch); err != nil {
+		if err := p.writeBatch(batch, s.server != nil); err != nil {
 			s.lostPath(p, err)
 			return
 		}
@@ -146,24 +146,16 @@ func (s *session) writePath(p *udpPath, queue <-chan outboundFrame) {
 // writeBatch sends one path's datagrams in order. Each slice is a separate
 // packet and may be reused as soon as writeBatch returns. A failed WriteTo
 // on a shared listener only drops that packet.
-func (p *udpPath) writeBatch(packets [][]byte) error {
+func (p *udpPath) writeBatch(packets [][]byte, shared bool) error {
 	for _, b := range packets {
-		if err := p.write(b); err != nil && p.conn != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (p *udpPath) write(data []byte) error {
-	if p.conn == nil {
-		_, err := p.listener.WriteTo(data, p.remote)
-		return err
-	}
-	for i := 0; i < 4; i++ {
-		_, err := p.conn.Write(data)
-		if !tooLarge(err) {
-			return err
+		for i := 0; i < 4; i++ {
+			_, err := p.conn.WriteTo(b, p.remote)
+			if err == nil || shared {
+				break
+			}
+			if !tooLarge(err) {
+				return err
+			}
 		}
 	}
 	return nil

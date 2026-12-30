@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"time"
 
-	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/tsubasa"
@@ -91,24 +90,23 @@ func (t *Tsubasa) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
 }
 
 func (t *Tsubasa) dialUDP(server string) tsubasa.DialFunc {
-	return func(ctx context.Context) (net.Conn, error) {
+	return func(ctx context.Context) (net.PacketConn, net.Addr, error) {
 		ctx, cancel := context.WithTimeout(ctx, dialer.DefaultUDPTimeout)
 		defer cancel()
 		addr, err := resolveUDPAddr(ctx, "udp", server, t.prefer)
 		if err != nil {
-			return nil, fmt.Errorf("resolve tsubasa server: %w", err)
+			return nil, nil, fmt.Errorf("resolve tsubasa server: %w", err)
 		}
 		return t.dialPath(ctx, addr.AddrPort())
 	}
 }
 
-func (t *Tsubasa) dialPath(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
+func (t *Tsubasa) dialPath(ctx context.Context, addr netip.AddrPort) (net.PacketConn, net.Addr, error) {
 	pc, err := t.dialer.ListenPacket(ctx, "udp", "", addr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	tsubasa.SetUDPBuffers(pc)
-	return N.NewBindPacketConn(pc, net.UDPAddrFromAddrPort(addr)), nil
+	return pc, net.UDPAddrFromAddrPort(addr), nil
 }
 
 // Close implements C.ProxyAdapter

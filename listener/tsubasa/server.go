@@ -55,15 +55,11 @@ func New(config LC.TsubasaServer, lc C.InboundListenConfig, tunnel C.Tunnel, add
 		log.Warnln("[Tsubasa] refused %d handshakes, latest from %s as %q: %q", n, from, username, reason)
 	}
 	if config.LookSite != "none" {
-		options.DialLookSite = func(ctx context.Context, address string) (net.Conn, error) {
+		options.DialLookSite = func(ctx context.Context, address string) (net.PacketConn, net.Addr, error) {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			pc, addr, err := inner.HandleUdp(tunnel, "udp", address, "")
-			if err != nil {
-				return nil, err
-			}
-			return N.NewBindPacketConn(pc, addr), nil
+			return inner.HandleUdp(tunnel, "udp", address, "")
 		}
 	}
 	server, err := tsubasa.NewServer(options, func(network, address string, conn *tsubasa.Conn) {

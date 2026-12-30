@@ -221,7 +221,7 @@ func (e *endpoint) register(open bool) {
 }
 
 func (s *Server) Serve(pc net.PacketConn) error {
-	SetUDPBuffers(pc)
+	setUDPBuffers(pc)
 	e := &endpoint{Server: s, pc: pc}
 	e.register(true)
 	defer e.register(false)
@@ -413,7 +413,7 @@ func (e *endpoint) start(w *wire, addr net.Addr) *session {
 		}
 		s.greeting = e.ticket
 	}
-	s.paths[0].listener = e.pc
+	s.paths[0].conn = e.pc
 	if w.chain != nil {
 		s.kem = &kemExchange{start: time.Now()}
 	}

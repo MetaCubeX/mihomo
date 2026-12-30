@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/net/deadline"
 )
 
@@ -120,7 +119,7 @@ func (c *memoryPacketConn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-func testPair(t *testing.T, config Config, handler Handler, wrap func(net.Conn) net.Conn, ports ...uint16) *Client {
+func testPair(t *testing.T, config Config, handler Handler, wrap func(net.PacketConn, net.Addr) net.PacketConn, ports ...uint16) *Client {
 	t.Helper()
 	config.Password = testPassword
 	serverConfig := Config{Password: testPassword, MTU: config.MTU, FEC: config.FEC}
@@ -142,25 +141,25 @@ func testPair(t *testing.T, config Config, handler Handler, wrap func(net.Conn) 
 		})
 	}
 	var clientPort atomic.Int32
-	dial := func(ctx context.Context, target netip.AddrPort) (net.Conn, error) {
+	dial := func(ctx context.Context, target netip.AddrPort) (net.PacketConn, net.Addr, error) {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		pc := listeners[target.Port()]
 		if pc == nil || pc.AddrPort() != target {
-			return nil, &net.AddrError{Err: "unknown test endpoint", Addr: target.String()}
+			return nil, nil, &net.AddrError{Err: "unknown test endpoint", Addr: target.String()}
 		}
-		conn := N.NewBindPacketConn(newMemoryPacketConn(int(clientPort.Add(1))), pc.LocalAddr())
+		var conn net.PacketConn = newMemoryPacketConn(int(clientPort.Add(1)))
 		if wrap != nil {
-			conn = wrap(conn)
+			conn = wrap(conn, pc)
 		}
-		return conn, nil
+		return conn, pc, nil
 	}
 	if config.DialPath == nil {
 		config.DialPath = dial
 	}
 	primary := listeners[15300].AddrPort()
-	dialServer := func(ctx context.Context) (net.Conn, error) {
+	dialServer := func(ctx context.Context) (net.PacketConn, net.Addr, error) {
 		return dial(ctx, primary)
 	}
 	client, err := NewClient(config, []ServerDialer{{Dial: dialServer, Port: primary.Port()}})
@@ -296,10 +295,11 @@ func TestCloseReleasesPeer(t *testing.T) {
 
 func TestHandshakeCancellation(t *testing.T) {
 	start := make(chan struct{}, 1)
-	a, b := net.Pipe()
+	a, b := newMemoryPacketConn(1), newMemoryPacketConn(2)
+	b.packets = make(chan message)
 	defer b.Close()
-	dial := func(ctx context.Context) (net.Conn, error) {
-		return &blockedWriter{a, start}, nil
+	dial := func(ctx context.Context) (net.PacketConn, net.Addr, error) {
+		return &blockedWriter{a, start}, b, nil
 	}
 	client, err := NewClient(Config{Password: testPassword}, []ServerDialer{{Dial: dial}})
 	if err != nil {
@@ -349,8 +349,8 @@ func TestSiteFallback(t *testing.T) {
 	defer site.Close()
 	s := &Server{keys: testCredentials(), config: Config{
 		LookSite: site.String(),
-		DialLookSite: func(context.Context, string) (net.Conn, error) {
-			return N.NewBindPacketConn(newMemoryPacketConn(1000), site), nil
+		DialLookSite: func(context.Context, string) (net.PacketConn, net.Addr, error) {
+			return newMemoryPacketConn(1000), site, nil
 		},
 	}}
 	a := &endpoint{Server: s, pc: newMemoryPacketConn(15300)}
@@ -423,8 +423,8 @@ func TestUserRotation(t *testing.T) {
 	defer cancel()
 	open := func(user Peer, port int) (*Conn, *Conn) {
 		t.Helper()
-		client, err := NewClient(Config{Password: user.Password}, []ServerDialer{{Dial: func(context.Context) (net.Conn, error) {
-			return N.NewBindPacketConn(newMemoryPacketConn(port), pc), nil
+		client, err := NewClient(Config{Password: user.Password}, []ServerDialer{{Dial: func(context.Context) (net.PacketConn, net.Addr, error) {
+			return newMemoryPacketConn(port), pc, nil
 		}}})
 		if err != nil {
 			t.Fatal(err)

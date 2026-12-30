@@ -80,7 +80,7 @@ func (s *session) pauseFlows(now time.Time, mask uint16) {
 		}
 		s.removePath(p)
 		s.workers.Add(1)
-		go func(conn net.Conn) {
+		go func(conn net.PacketConn) {
 			defer s.workers.Done()
 			_ = conn.Close()
 		}(p.conn)
@@ -178,7 +178,7 @@ func (s *session) greetingSize(p *udpPath) int {
 func (s *session) acceptPath(id byte, remote net.Addr, listener net.PacketConn, now time.Time) *udpPath {
 	old := s.paths[id]
 	p := newPath(id, remote, s.baseMTU, now)
-	p.listener = listener
+	p.conn = listener
 	to := addrPort(remote)
 	back := to.IsValid() && s.returning[id] == to
 	if back {

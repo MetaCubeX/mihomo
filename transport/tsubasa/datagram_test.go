@@ -103,9 +103,9 @@ func TestDatagramQueue(t *testing.T) {
 	rx := &wire{caps: capabilities, keys: trafficKeys(keys.psk, nil, true, false)}
 	peer := newMemoryPacketConn(2)
 	peer.packets = make(chan message)
-	first.listener, first.remote = newMemoryPacketConn(1), peer
+	first.conn, first.remote = newMemoryPacketConn(1), peer
 	deadline := time.Now().Add(time.Second)
-	first.listener.SetWriteDeadline(deadline)
+	first.conn.SetWriteDeadline(deadline)
 	peer.SetReadDeadline(deadline)
 	ready := s.writable.wait()
 	s.writers.Add(1)

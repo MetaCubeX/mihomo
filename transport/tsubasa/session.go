@@ -576,7 +576,7 @@ func (s *session) receivePacket(packet receivedPacket, listener net.PacketConn) 
 	plain, path, n := packet.plain, packet.path, packet.number
 	fresh, remote, now := packet.fresh, packet.remote, packet.at
 	p := s.paths[path]
-	if fresh && listener != nil && (p == nil || p.listener != listener || !sameAddr(p.remote, remote)) {
+	if fresh && listener != nil && (p == nil || p.conn != listener || !sameAddr(p.remote, remote)) {
 		p = s.acceptPath(path, remote, listener, now)
 		if path == 0 {
 			s.remote = remote

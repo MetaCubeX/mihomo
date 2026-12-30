@@ -82,18 +82,18 @@ type Config struct {
 	Calibration        Calibration      // probe sizes, repetitions and timing for packet size calibration
 	Paths              int              // limit on paths carrying traffic per direction (1 to 16, default 1)
 	Also               []netip.AddrPort // other IPs of this server (port zero follows the configured or advertised ports)
-	// DialPath opens a datagram socket to a known server IP and port.
+	// DialPath returns a dedicated UDP socket and its destination for a known server IP and port.
 	// Without it, the client uses only ServerDialer.Dial.
-	DialPath func(context.Context, netip.AddrPort) (net.Conn, error)
+	DialPath func(context.Context, netip.AddrPort) (net.PacketConn, net.Addr, error)
 
 	// Server only.
 	Users    map[string]string // one password per username
 	Refuse   map[string]string // refusal reason for all credentials of a username, overriding Peer.Refuse
 	Peers    []Peer            // individual credentials, allowing multiple passwords per username
 	LookSite string            // fixed HTTP/3 host:port, or empty for the authenticated client's SNI on port 443
-	// DialLookSite opens a datagram socket for HTTP/3 sampling and QUIC
-	// forwarding. A nil function disables both.
-	DialLookSite func(context.Context, string) (net.Conn, error)
+	// DialLookSite returns a UDP socket and destination for HTTP/3 sampling
+	// and QUIC forwarding. A nil function disables both.
+	DialLookSite func(context.Context, string) (net.PacketConn, net.Addr, error)
 	// OnRefuse reports authenticated handshakes denied by Refuse or Peer.Refuse.
 	// Calls from different listening sockets may overlap. A nil callback
 	// leaves the refusal policy in effect without reporting it.

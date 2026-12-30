@@ -20,7 +20,8 @@
 //
 // A [Client] uses [ServerDialer.Dial] to resolve and dial a configured server.
 // The optional [Config.DialPath] opens paths to known IP endpoints. Both
-// dialers must return a [net.Conn] that preserves datagram boundaries.
+// return a dedicated [net.PacketConn] and the destination for WriteTo.
+// The client closes each socket when it retires the path.
 //
 // [Client.DialContext] sends the target host and port in OPEN, so a TCP
 // target can remain a domain name. The [PacketConn] returned by

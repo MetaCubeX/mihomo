@@ -14,21 +14,30 @@ import (
 	"golang.org/x/exp/slices"
 )
 
+// Keep each dial result paired with its destination while paths race.
+type dialedSocket struct {
+	net.PacketConn
+	remote net.Addr
+}
+
 // A dial through a proxy can finish after another path has won. Transfer
 // ownership only while the caller is still waiting for this socket.
-func dialSocket(ctx context.Context, dial DialFunc) (net.Conn, error) {
+func dialSocket(ctx context.Context, dial DialFunc) (dialedSocket, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return dialedSocket{}, err
 	}
 	type result struct {
-		conn net.Conn
-		err  error
+		socket dialedSocket
+		err    error
 	}
 	ready := make(chan result)
 	go func() {
-		conn, err := dial(ctx)
+		conn, remote, err := dial(ctx)
+		if err == nil {
+			setUDPBuffers(conn)
+		}
 		select {
-		case ready <- result{conn, err}:
+		case ready <- result{dialedSocket{conn, remote}, err}:
 		case <-ctx.Done():
 			if conn != nil {
 				_ = conn.Close()
@@ -40,26 +49,26 @@ func dialSocket(ctx context.Context, dial DialFunc) (net.Conn, error) {
 		if err := ctx.Err(); err != nil {
 			r.err = err
 		}
-		if r.err != nil && r.conn != nil {
-			_ = r.conn.Close()
-			r.conn = nil
+		if r.err != nil && r.socket.PacketConn != nil {
+			_ = r.socket.Close()
+			return dialedSocket{}, r.err
 		}
-		return r.conn, r.err
+		return r.socket, r.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return dialedSocket{}, ctx.Err()
 	}
 }
 
-func (c *Config) dialAt(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
+func (c *Config) dialAt(ctx context.Context, addr netip.AddrPort) (dialedSocket, error) {
 	dial := c.DialPath
-	return dialSocket(ctx, func(ctx context.Context) (net.Conn, error) {
+	return dialSocket(ctx, func(ctx context.Context) (net.PacketConn, net.Addr, error) {
 		return dial(ctx, addr)
 	})
 }
 
 // The first socket normally supplies the resolved server address. A slow
 // resolver or proxy must not prevent the explicit alternates from dialing.
-func (c *clientPeer) firstSocket(ctx context.Context) (net.Conn, error) {
+func (c *clientPeer) firstSocket(ctx context.Context) (dialedSocket, error) {
 	if c.config.DialPath == nil {
 		return dialSocket(ctx, c.dialer.Dial)
 	}
@@ -88,12 +97,12 @@ func (c *clientPeer) firstSocket(ctx context.Context) (net.Conn, error) {
 	if len(others) == 0 {
 		return dialSocket(ctx, c.dialer.Dial)
 	}
-	result, _ := raceDials(ctx, len(others)+1, func(ctx context.Context, i int) (net.Conn, error) {
+	result, _ := raceDials(ctx, len(others)+1, func(ctx context.Context, i int) (dialedSocket, error) {
 		if i == 0 {
 			return dialSocket(ctx, c.dialer.Dial)
 		}
 		return c.config.dialAt(ctx, others[i-1])
-	}, func(conn net.Conn) { _ = conn.Close() })
+	}, func(conn dialedSocket) { _ = conn.Close() })
 	return result.value, result.err
 }
 
@@ -160,7 +169,7 @@ func (c *clientPeer) candidates(server netip.AddrPort) []netip.AddrPort {
 }
 
 type dialFlow struct {
-	net.Conn
+	dialedSocket
 	addr           netip.AddrPort
 	index, answers int
 	writing        bool
@@ -189,7 +198,7 @@ func (f *dialFlow) listen(ctx context.Context, replies chan<- dialReply) {
 	// Leave room for the first full-sized datagram in that case.
 	var buf [maxPacketSize]byte
 	for ctx.Err() == nil {
-		n, err := f.Read(buf[:])
+		n, _, err := f.ReadFrom(buf[:])
 		if tooLarge(err) {
 			continue
 		}
@@ -225,11 +234,11 @@ func (g *dialGroup) ask(f *dialFlow, x *clientExchange, single bool) {
 
 func (f *dialFlow) writeFlight(packets [][]byte) error {
 	for _, packet := range packets {
-		if n, err := f.Write(packet); err != nil {
+		if n, err := f.WriteTo(packet, f.remote); err != nil {
 			if n != 0 || timeout(err) {
 				return err
 			}
-			if _, err = f.Write(packet); err != nil {
+			if _, err = f.WriteTo(packet, f.remote); err != nil {
 				return err
 			}
 		}
@@ -251,8 +260,8 @@ type dialGroup struct {
 	cancel      context.CancelFunc
 }
 
-func (c *clientPeer) startDial(ctx context.Context, first net.Conn) *dialGroup {
-	server := addrPort(first.RemoteAddr())
+func (c *clientPeer) startDial(ctx context.Context, first dialedSocket) *dialGroup {
+	server := addrPort(first.remote)
 	targets := c.candidates(server)
 	if len(targets) == 0 {
 		targets = []netip.AddrPort{server}
@@ -270,8 +279,8 @@ func (c *clientPeer) startDial(ctx context.Context, first net.Conn) *dialGroup {
 	}
 	for i, addr := range targets {
 		f := &dialFlow{index: i, addr: addr}
-		if first != nil && addr == server {
-			f.Conn, first = first, nil
+		if first.PacketConn != nil && addr == server {
+			f.dialedSocket, first = first, dialedSocket{}
 			g.start(ctx, f)
 			continue
 		}
@@ -279,17 +288,17 @@ func (c *clientPeer) startDial(ctx context.Context, first net.Conn) *dialGroup {
 		go func() {
 			defer g.workers.Done()
 			conn, err := c.config.dialAt(run, f.addr)
-			f.Conn = conn
+			f.dialedSocket = conn
 			select {
 			case g.ready <- dialReply{flow: f, err: err}:
 			case <-run.Done():
-				if conn != nil {
+				if conn.PacketConn != nil {
 					_ = conn.Close()
 				}
 			}
 		}()
 	}
-	if first != nil {
+	if first.PacketConn != nil {
 		_ = first.Close()
 	}
 	return g
@@ -408,8 +417,8 @@ func (g *dialGroup) keep(addr netip.Addr, count int) ([]*dialFlow, error) {
 	return kept, nil
 }
 
-func (c *clientPeer) connectNative(ctx context.Context, first net.Conn, mode wireMode, invited *invitation) (*session, error) {
-	server := addrPort(first.RemoteAddr())
+func (c *clientPeer) connectNative(ctx context.Context, first dialedSocket, mode wireMode, invited *invitation) (*session, error) {
+	server := addrPort(first.remote)
 	g := c.startDial(ctx, first)
 	defer g.close()
 	a, w, err := g.exchange(ctx, c.owner.keys, mode, c.config.capabilities(), invited)
@@ -420,7 +429,7 @@ func (c *clientPeer) connectNative(ctx context.Context, first net.Conn, mode wir
 	if err != nil {
 		return nil, err
 	}
-	primary := kept[0].Conn
+	primary := kept[0].dialedSocket
 	if w.chain != nil {
 		if err := a.runKEM(ctx, primary, w); err != nil {
 			return nil, err
@@ -433,8 +442,8 @@ func (c *clientPeer) connectNative(ctx context.Context, first net.Conn, mode wir
 		f.stop = nil
 		if i > 0 {
 			now := time.Now()
-			p := newPath(byte(i), f.RemoteAddr(), s.baseMTU, now)
-			p.conn = f.Conn
+			p := newPath(byte(i), f.remote, s.baseMTU, now)
+			p.conn = f.PacketConn
 			s.installPath(p, now)
 		}
 	}

@@ -81,21 +81,21 @@ func (s *Server) serveSite(ctx context.Context, f *siteFlow, site *siteObserver,
 	if err != nil {
 		return
 	}
-	if from := addrPort(addr).Addr(); from.IsValid() && !from.IsLoopback() && from == addrPort(conn.RemoteAddr()).Addr() {
+	if from := addrPort(addr).Addr(); from.IsValid() && !from.IsLoopback() && from == addrPort(conn.remote).Addr() {
 		_ = conn.Close()
 		return
 	}
 	f.relay(ctx, conn)
 }
 
-// A connected UDP socket can report a previous datagram's loss as an
+// A UDP socket can report a previous datagram's loss as an
 // error on the next read. A successful read starts the allowance over.
-func readSite(ctx context.Context, conn net.Conn, replies chan<- []byte) {
+func readSite(ctx context.Context, conn net.PacketConn, replies chan<- []byte) {
 	defer close(replies)
 	buf := make([]byte, 2048)
 	failures := 0
 	for {
-		n, err := conn.Read(buf)
+		n, _, err := conn.ReadFrom(buf)
 		if err != nil {
 			failures++
 			if failures > maxSiteErrors || errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
@@ -112,10 +112,10 @@ func readSite(ctx context.Context, conn net.Conn, replies chan<- []byte) {
 	}
 }
 
-func (f *siteFlow) relay(ctx context.Context, conn net.Conn) {
+func (f *siteFlow) relay(ctx context.Context, conn dialedSocket) {
 	stop := contextutils.AfterFunc(ctx, func() { _ = conn.Close() })
 	replies := make(chan []byte, 8)
-	go readSite(ctx, conn, replies)
+	go readSite(ctx, conn.PacketConn, replies)
 	defer func() {
 		if stop() {
 			_ = conn.Close()
@@ -147,7 +147,7 @@ func (f *siteFlow) relay(ctx context.Context, conn net.Conn) {
 				pending = pending[1:]
 			}
 			// Losing a datagram (for example an MTU probe) does not end the flow.
-			_, _ = conn.Write(p.data)
+			_, _ = conn.WriteTo(p.data, conn.remote)
 		case b, ok := <-replies:
 			if !ok {
 				return
@@ -327,7 +327,7 @@ func (s *Server) watchSite(name, address string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &siteObserver{
 		cancel: cancel,
-		dial: func(ctx context.Context) (net.Conn, error) {
+		dial: func(ctx context.Context) (net.PacketConn, net.Addr, error) {
 			return s.config.DialLookSite(ctx, address)
 		},
 	}
@@ -395,7 +395,7 @@ func observeFlight(ctx context.Context, name string, open DialFunc) (flightLayou
 		if err := conn.SetReadDeadline(time.Now().Add(700 * time.Millisecond)); err != nil {
 			return nil, false
 		}
-		n, err := conn.Read(buf)
+		n, _, err := conn.ReadFrom(buf)
 		now := time.Now()
 		if err != nil || n == 0 || !last.IsZero() && now.Sub(last) > 100*time.Millisecond {
 			break

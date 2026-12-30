@@ -23,7 +23,7 @@ const (
 // A path joining an authenticated link can carry data with its first
 // flight. Regular packets use the path's new connection ID after the reply.
 type quicFlow struct {
-	net.Conn
+	dialedSocket
 	history *lookHistory
 	visit   *siteHello
 	id      [quicCIDSize]byte
@@ -35,12 +35,12 @@ type quicFlow struct {
 	held    [][]byte
 }
 
-func (p *pathPlan) joinQUIC(ctx context.Context, conn net.Conn, w *wire, id byte) (net.Conn, error) {
+func (p *pathPlan) joinQUIC(ctx context.Context, conn dialedSocket, w *wire, id byte) (net.PacketConn, error) {
 	stop := contextutils.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	x, err := w.credentials.initiate(quic, p.peer.config.capabilities())
 	if err != nil {
-		return conn, err
+		return conn.PacketConn, err
 	}
 	index := p.siteIndex
 	if w.peerCaps&capElsewhere != 0 {
@@ -49,39 +49,39 @@ func (p *pathPlan) joinQUIC(ctx context.Context, conn net.Conn, w *wire, id byte
 	name := p.peer.siteFor(p.server, index, false).name
 	x.oneKey, x.returning = w.peerCaps&capTwoKeys == 0, w.peerCaps&capBack != 0
 	x.join = append(be.AppendUint32(nil, w.id), id)
-	v := p.peer.look.sent(addrPort(conn.RemoteAddr()), name)
+	v := p.peer.look.sent(addrPort(conn.remote), name)
 	if !x.returning {
 		reply, err := x.quicHandshake(ctx, conn, name, nil, 2*p.trip+quicRetry)
 		if reply != nil {
 			p.peer.look.answered(v)
 		}
-		return conn, err
+		return conn.PacketConn, err
 	}
 	x.join = append(x.join, joinReturning)
 	f, err := x.newFlight(name)
 	if err != nil {
-		return conn, err
+		return conn.PacketConn, err
 	}
 	if err := f.send(conn); err != nil {
-		return conn, err
+		return conn.PacketConn, err
 	}
 	flow := w.flowID(w.id, id, expand(w.psk, "tsubasa quic flow|", quicFlowSize, x.priv.PublicKey().Bytes()))
-	return &quicFlow{Conn: conn, flight: f, id: flow, history: &p.peer.look, visit: v}, nil
+	return &quicFlow{dialedSocket: conn, flight: f, id: flow, history: &p.peer.look, visit: v}, nil
 }
 
 // Serialize early data with the reader's retries and final flight.
-func (c *quicFlow) Write(b []byte) (int, error) {
+func (c *quicFlow) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if len(b) < quicClientHeaderSize {
 		return 0, errMalformed
 	}
 	if c.ready.Load() {
-		return c.Conn.Write(b)
+		return c.PacketConn.WriteTo(b, addr)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.flight != nil {
 		if len(b)-quicClientHeaderSize+earlyHeader <= initialSize {
-			if _, err := c.Conn.Write(c.flight.early(b)); err != nil {
+			if _, err := c.PacketConn.WriteTo(c.flight.early(b), addr); err != nil {
 				return 0, err
 			}
 		} else if len(c.held) < 64 {
@@ -89,7 +89,7 @@ func (c *quicFlow) Write(b []byte) (int, error) {
 		}
 		return len(b), nil
 	}
-	return c.Conn.Write(b)
+	return c.PacketConn.WriteTo(b, addr)
 }
 
 func (c *quicFlow) answered() error {
@@ -97,7 +97,7 @@ func (c *quicFlow) answered() error {
 		return err
 	}
 	for _, b := range c.held {
-		if _, err := c.Conn.Write(b); err != nil {
+		if _, err := c.PacketConn.WriteTo(b, c.remote); err != nil {
 			return err
 		}
 	}
@@ -114,7 +114,7 @@ func (c *quicFlow) retry() error {
 		return c.answered()
 	}
 	c.tries++
-	if err := c.flight.send(c.Conn); err != nil {
+	if err := c.flight.send(c.dialedSocket); err != nil {
 		return err
 	}
 	return c.SetReadDeadline(time.Now().Add(quicRetry << c.tries))
@@ -123,7 +123,7 @@ func (c *quicFlow) retry() error {
 func (c *quicFlow) receive(b []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	w, err := c.flight.receive(c.Conn, b)
+	w, err := c.flight.receive(c.dialedSocket, b)
 	if err != nil || w == nil {
 		return err
 	}
@@ -134,32 +134,32 @@ func (c *quicFlow) receive(b []byte) error {
 	return c.answered()
 }
 
-func (c *quicFlow) Read(b []byte) (int, error) {
+func (c *quicFlow) ReadFrom(b []byte) (int, net.Addr, error) {
 	if !c.started {
 		c.started = true
 		if err := c.SetReadDeadline(time.Now().Add(quicRetry)); err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 	}
 	for c.flight != nil {
-		n, err := c.Conn.Read(b)
+		n, addr, err := c.PacketConn.ReadFrom(b)
 		if err != nil {
 			if !timeout(err) {
-				return 0, err
+				return 0, nil, err
 			}
 			if err := c.retry(); err != nil {
-				return 0, err
+				return 0, nil, err
 			}
 			continue
 		}
 		if n == 0 || b[0]&quicLongBit == 0 {
-			return n, nil
+			return n, addr, nil
 		}
 		if err := c.receive(b[:n]); err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 	}
-	return c.Conn.Read(b)
+	return c.PacketConn.ReadFrom(b)
 }
 
 func (s *session) behindHello() bool {

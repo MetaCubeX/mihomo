@@ -119,7 +119,7 @@ func TestMultipath(t *testing.T) {
 			c.mu.Unlock()
 			peer.mu.Lock()
 			for id, port := range ports {
-				if p := peer.paths[id]; p == nil || addrPort(p.listener.LocalAddr()).Port() != port {
+				if p := peer.paths[id]; p == nil || addrPort(p.conn.LocalAddr()).Port() != port {
 					t.Errorf("path %d did not return from port %d", id, port)
 				}
 				if id < 3 && port != 15300 || id == 3 && port != 15301 {
@@ -166,15 +166,15 @@ func TestPathLimit(t *testing.T) {
 }
 
 type silentPath struct {
-	net.Conn
+	net.PacketConn
 	silent atomic.Bool
 }
 
-func (p *silentPath) Write(b []byte) (int, error) {
+func (p *silentPath) WriteTo(b []byte, addr net.Addr) (int, error) {
 	if p.silent.Load() {
 		return len(b), nil
 	}
-	return p.Conn.Write(b)
+	return p.PacketConn.WriteTo(b, addr)
 }
 
 func TestHandshakeAlternates(t *testing.T) {
@@ -184,9 +184,9 @@ func TestHandshakeAlternates(t *testing.T) {
 				netip.MustParseAddrPort("192.0.2.1:15301"),
 				netip.MustParseAddrPort("192.0.2.1:15302"),
 			}}
-			client := testPair(t, cfg, echoHandler, func(c net.Conn) net.Conn {
-				p := &silentPath{Conn: c}
-				p.silent.Store(addrPort(c.RemoteAddr()).Port() != 15302)
+			client := testPair(t, cfg, echoHandler, func(c net.PacketConn, addr net.Addr) net.PacketConn {
+				p := &silentPath{PacketConn: c}
+				p.silent.Store(addrPort(addr).Port() != 15302)
 				return p
 			}, 15301, 15302)
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -211,10 +211,10 @@ func TestHandshakeAlternates(t *testing.T) {
 func TestFallbackServer(t *testing.T) {
 	server := testPair(t, Config{}, echoHandler, nil)
 	stopped := make(chan struct{})
-	blocked := func(ctx context.Context) (net.Conn, error) {
+	blocked := func(ctx context.Context) (net.PacketConn, net.Addr, error) {
 		<-ctx.Done()
 		close(stopped)
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
 	client, err := NewClient(Config{Password: testPassword}, []ServerDialer{{Dial: blocked}, server.dialer})
 	if err != nil {
@@ -243,9 +243,9 @@ func TestAlternateDuringDial(t *testing.T) {
 		Password: testPassword, DialPath: server.config.DialPath,
 		Also: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:0")},
 	}
-	blocked := func(ctx context.Context) (net.Conn, error) {
+	blocked := func(ctx context.Context) (net.PacketConn, net.Addr, error) {
 		<-ctx.Done()
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
 	client, err := NewClient(cfg, []ServerDialer{{Dial: blocked, Port: server.dialer.Port}})
 	if err != nil {
@@ -265,7 +265,7 @@ func TestAlternateDuringDial(t *testing.T) {
 
 func TestSwitchTo(t *testing.T) {
 	server := testPair(t, Config{}, echoHandler, nil)
-	unavailable := ServerDialer{Dial: func(context.Context) (net.Conn, error) { return nil, net.ErrClosed }}
+	unavailable := ServerDialer{Dial: func(context.Context) (net.PacketConn, net.Addr, error) { return nil, nil, net.ErrClosed }}
 	client, err := NewClient(Config{Password: testPassword}, []ServerDialer{unavailable, server.dialer, unavailable})
 	if err != nil {
 		t.Fatal(err)
@@ -296,11 +296,11 @@ func TestReconfigureDuringHandshake(t *testing.T) {
 	server := testPair(t, Config{}, echoHandler, nil)
 	started := make(chan struct{})
 	var calls atomic.Int32
-	dial := func(ctx context.Context) (net.Conn, error) {
+	dial := func(ctx context.Context) (net.PacketConn, net.Addr, error) {
 		if calls.Add(1) == 1 {
 			close(started)
 			<-ctx.Done()
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		}
 		return server.dialer.Dial(ctx)
 	}
@@ -337,8 +337,8 @@ func TestReconfigureDuringHandshake(t *testing.T) {
 func TestPathFailover(t *testing.T) {
 	for _, failure := range []string{"closed", "silent"} {
 		t.Run(failure, func(t *testing.T) {
-			client := testPair(t, Config{}, echoHandler, func(c net.Conn) net.Conn {
-				return &silentPath{Conn: c}
+			client := testPair(t, Config{}, echoHandler, func(c net.PacketConn, _ net.Addr) net.PacketConn {
+				return &silentPath{PacketConn: c}
 			}, 15301)
 			c, err := client.DialContext(context.Background(), "tcp", "example.org:443")
 			if err != nil {
@@ -415,10 +415,10 @@ func TestUnavailablePort(t *testing.T) {
 	client := testPair(t, Config{Paths: 2}, echoHandler, nil, 15301, 15302)
 	dial := client.config.DialPath
 	var failures atomic.Int32
-	client.config.DialPath = func(ctx context.Context, target netip.AddrPort) (net.Conn, error) {
+	client.config.DialPath = func(ctx context.Context, target netip.AddrPort) (net.PacketConn, net.Addr, error) {
 		if target.Port() == 15301 {
 			failures.Add(1)
-			return nil, net.ErrClosed
+			return nil, nil, net.ErrClosed
 		}
 		return dial(ctx, target)
 	}
@@ -441,13 +441,13 @@ func TestUnavailablePort(t *testing.T) {
 
 func TestCloseWhileOpeningPath(t *testing.T) {
 	started := make(chan struct{}, 1)
-	client := testPair(t, Config{Paths: 2, DialPath: func(ctx context.Context, _ netip.AddrPort) (net.Conn, error) {
+	client := testPair(t, Config{Paths: 2, DialPath: func(ctx context.Context, _ netip.AddrPort) (net.PacketConn, net.Addr, error) {
 		select {
 		case started <- struct{}{}:
 		default:
 		}
 		<-ctx.Done()
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}}, echoHandler, nil)
 	c, err := client.DialContext(context.Background(), "tcp", "example.org:443")
 	if err != nil {
@@ -467,10 +467,11 @@ func TestCloseWhileOpeningPath(t *testing.T) {
 }
 
 func TestCloseWhileJoiningQUIC(t *testing.T) {
-	a, b := net.Pipe()
+	a, b := newMemoryPacketConn(1), newMemoryPacketConn(2)
+	b.packets = make(chan message)
 	defer b.Close()
-	client := testPair(t, Config{Paths: 2, Look: "quic", DialPath: func(context.Context, netip.AddrPort) (net.Conn, error) {
-		return a, nil
+	client := testPair(t, Config{Paths: 2, Look: "quic", DialPath: func(context.Context, netip.AddrPort) (net.PacketConn, net.Addr, error) {
+		return a, b, nil
 	}}, echoHandler, nil)
 	c, err := client.DialContext(context.Background(), "tcp", "example.org:443")
 	if err != nil {
@@ -478,10 +479,10 @@ func TestCloseWhileJoiningQUIC(t *testing.T) {
 	}
 	defer c.Close()
 	b.SetReadDeadline(time.Now().Add(2 * time.Second))
-	if _, err := b.Read(make([]byte, 2048)); err != nil {
+	if _, _, err := b.ReadFrom(make([]byte, 2048)); err != nil {
 		t.Fatal(err)
 	}
-	// The second Initial is blocked on the pipe. The original path works.
+	// The second Initial is blocked on the unbuffered channel. The original path works.
 	exchange(t, c, 1024)
 	done := make(chan struct{})
 	go func() {
@@ -496,27 +497,28 @@ func TestCloseWhileJoiningQUIC(t *testing.T) {
 }
 
 type blockedWriter struct {
-	net.Conn
+	net.PacketConn
 	started chan struct{}
 }
 
-func (p blockedWriter) Write(b []byte) (int, error) {
+func (p blockedWriter) WriteTo(b []byte, addr net.Addr) (int, error) {
 	select {
 	case p.started <- struct{}{}:
 	default:
 	}
-	return p.Conn.Write(b)
+	return p.PacketConn.WriteTo(b, addr)
 }
 
 func TestBlockedPathWrite(t *testing.T) {
 	client := testPair(t, Config{Paths: 1}, echoHandler, nil, 15301)
-	a, b := net.Pipe()
+	a, b := newMemoryPacketConn(1), newMemoryPacketConn(2)
+	b.packets = make(chan message)
 	defer b.Close()
 	started := make(chan struct{}, 1)
 	dial := client.config.DialPath
-	client.config.DialPath = func(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
+	client.config.DialPath = func(ctx context.Context, addr netip.AddrPort) (net.PacketConn, net.Addr, error) {
 		if addr.Port() == 15301 {
-			return &blockedWriter{a, started}, nil
+			return &blockedWriter{a, started}, b, nil
 		}
 		return dial(ctx, addr)
 	}
@@ -545,9 +547,9 @@ func TestBlockedPathWrite(t *testing.T) {
 
 func TestIdleExploration(t *testing.T) {
 	target := make(chan netip.AddrPort, 1)
-	s := newSession(&wire{}, Config{Paths: 1, DialPath: func(_ context.Context, addr netip.AddrPort) (net.Conn, error) {
+	s := newSession(&wire{}, Config{Paths: 1, DialPath: func(_ context.Context, addr netip.AddrPort) (net.PacketConn, net.Addr, error) {
 		target <- addr
-		return nil, net.ErrClosed
+		return nil, nil, net.ErrClosed
 	}}, nil, nil)
 	s.limit = 1
 	s.keepEvery = keepAlive // keep the randomized keepalive outside the observation window
@@ -724,7 +726,8 @@ func TestLateStreamPacket(t *testing.T) {
 	}
 	// Hold the session lock through the move. The reader must still be
 	// able to queue the first packet and read the duplicate.
-	a, peer := net.Pipe()
+	a, peer := newMemoryPacketConn(1), newMemoryPacketConn(2)
+	a.packets = make(chan message)
 	defer peer.Close()
 	s.mu.Lock()
 	defer func() {
@@ -741,7 +744,7 @@ func TestLateStreamPacket(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
-		if _, err := peer.Write(packet); err != nil {
+		if _, err := peer.WriteTo(packet, a); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -788,7 +791,7 @@ func TestPathRebinding(t *testing.T) {
 		t.Fatal("damaged or replayed packet reached the session queue")
 	}
 	s.processPackets()
-	if s.paths[1].listener != b || s.paths[1].remote != b {
+	if s.paths[1].conn != b || s.paths[1].remote != b {
 		t.Fatal("late packet changed the return address")
 	}
 	if !old.receive(s, rx.id, send(), a) {
@@ -796,7 +799,7 @@ func TestPathRebinding(t *testing.T) {
 	}
 	old.closed.Store(true)
 	s.processPackets()
-	if s.paths[1].listener != b {
+	if s.paths[1].conn != b {
 		t.Fatal("queued packet reactivated a removed listener")
 	}
 }
@@ -887,9 +890,9 @@ func TestPortDeclarations(t *testing.T) {
 
 func TestReconnectOnAdvertisedPort(t *testing.T) {
 	var blocked atomic.Bool
-	client := testPair(t, Config{}, echoHandler, func(c net.Conn) net.Conn {
-		p := &silentPath{Conn: c}
-		p.silent.Store(blocked.Load() && addrPort(c.RemoteAddr()).Port() == 15300)
+	client := testPair(t, Config{}, echoHandler, func(c net.PacketConn, addr net.Addr) net.PacketConn {
+		p := &silentPath{PacketConn: c}
+		p.silent.Store(blocked.Load() && addrPort(addr).Port() == 15300)
 		return p
 	}, 15301)
 	c, err := client.DialContext(context.Background(), "tcp", "example.org:443")
@@ -1044,7 +1047,7 @@ func TestReconnectLiveStreams(t *testing.T) {
 	client := testPair(t, Config{}, func(network, address string, c *Conn) {
 		calls.Add(1)
 		echoHandler(network, address, c)
-	}, func(c net.Conn) net.Conn { return &silentPath{Conn: c} })
+	}, func(c net.PacketConn, _ net.Addr) net.PacketConn { return &silentPath{PacketConn: c} })
 	tcp, err := client.DialContext(context.Background(), "tcp", "example.org:443")
 	if err != nil {
 		t.Fatal(err)
@@ -1108,9 +1111,9 @@ func TestReconnectAnswered(t *testing.T) {
 	defer c.Close()
 	exchange(t, c, 2048)
 	c.mu.Lock()
-	client.dialer.Dial = func(ctx context.Context) (net.Conn, error) {
+	client.dialer.Dial = func(ctx context.Context) (net.PacketConn, net.Addr, error) {
 		<-ctx.Done()
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
 	p := c.paths[0]
 	p.dead = true
