@@ -42,6 +42,8 @@ Configuration example is located at [/docs/config.yaml](https://github.com/MetaC
 
 Documentation can be found in [mihomo Docs](https://wiki.metacubex.one/).
 
+For UDP entries in [`/connections`](https://wiki.metacubex.one/api/#connections), `udpMultiplePeers` becomes `true` once the session has exchanged payloads with more than one observed IP and port pair. In that case, `upload` and `download` cover the entire session, and the destination in `metadata` may account for only part of the traffic. TCP entries omit this field.
+
 ## For development
 
 Requirements:
