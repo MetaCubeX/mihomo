@@ -60,7 +60,9 @@ func findProcessName(network string, ip netip.Addr, port int, identity *processI
 		itemSize += 208
 	}
 
-	var fallbackUDPPID uint32
+	var candidates socketCandidates
+	var selected, fallbackUDPPID uint32
+	matched := false
 	// skip the first xinpgen(24 bytes) block
 	for i := 24; i+itemSize <= len(buf); i += itemSize {
 		// offset of xinpcb_n and xsocket_n
@@ -94,17 +96,28 @@ func findProcessName(network string, ip netip.Addr, port int, identity *processI
 		if ip == srcIP {
 			// xsocket_n.so_last_pid
 			pid := readNativeUint32(buf[so+68 : so+72])
-			pp, err := getExecPathFromPID(pid, identity)
-			return 0, pp, err
+			candidates.add(pid)
+			if !matched {
+				selected, matched = pid, true
+			}
+			if identity == nil || candidates.conflict {
+				break
+			}
 		}
 
 		// udp packet connection may be not equal with srcIP
 		if network == UDP && srcIP.IsUnspecified() && isIPv4 == srcIsIPv4 {
 			fallbackUDPPID = readNativeUint32(buf[so+68 : so+72])
+			candidates.add(fallbackUDPPID)
 		}
 	}
 
+	if matched {
+		pp, err := getExecPathFromPID(selected, candidates.confirmed(selected, identity))
+		return 0, pp, err
+	}
 	if fallbackUDPPID != 0 {
+		identity = candidates.confirmed(fallbackUDPPID, identity)
 		if path, err := getExecPathFromPID(fallbackUDPPID, identity); err == nil && path != "" {
 			return 0, path, nil
 		}

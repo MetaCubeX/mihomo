@@ -66,7 +66,11 @@ type inetDiagResponse struct {
 }
 
 func findProcessName(network string, ip netip.Addr, srcPort int, identity *processIdentity) (uint32, string, error) {
-	uid, inode, err := resolveSocketByNetlink(network, ip, srcPort)
+	candidates := newSocketCandidates(identity)
+	if runtime.GOOS == "android" {
+		candidates = nil
+	}
+	uid, inode, err := resolveSocketByNetlink(network, ip, srcPort, candidates)
 	if runtime.GOOS == "android" {
 		// on Android (especially recent releases), netlink INET_DIAG can fail or return UID 0 / empty process info for some apps
 		// so trying fallback to resolve /proc/net/{tcp,tcp6,udp,udp6}
@@ -82,7 +86,7 @@ func findProcessName(network string, ip netip.Addr, srcPort int, identity *proce
 	if err != nil {
 		return 0, "", err
 	}
-	pp, err := resolveProcessNameByProcSearch(inode, uid, identity)
+	pp, err := resolveProcessNameByProcSearch(inode, uid, candidates.confirmed(inode, identity))
 	if runtime.GOOS == "android" {
 		// if inode-based /proc/<pid>/fd resolution fails but UID is known,
 		// fall back to resolving the process/package name by UID (typical on Android where all app processes share one UID).
@@ -93,18 +97,18 @@ func findProcessName(network string, ip netip.Addr, srcPort int, identity *proce
 	return uid, pp, err
 }
 
-func resolveSocketByNetlink(network string, ip netip.Addr, srcPort int) (uint32, uint32, error) {
-	uid, inode, err := resolveSocketByNetlinkFamily(network, ip, srcPort)
+func resolveSocketByNetlink(network string, ip netip.Addr, srcPort int, candidates *socketCandidates) (uint32, uint32, error) {
+	uid, inode, err := resolveSocketByNetlinkFamily(network, ip, srcPort, candidates)
 	if errors.Is(err, ErrNotFound) && ip.Is4() {
 		// a dual-stack AF_INET6 socket (IPV6_V6ONLY=0) can also send IPv4 packets,
 		// but INET_DIAG only dumps sockets of the requested family, so retry the
 		// lookup as AF_INET6 with the IPv4-mapped address
-		return resolveSocketByNetlinkFamily(network, netip.AddrFrom16(ip.As16()), srcPort)
+		return resolveSocketByNetlinkFamily(network, netip.AddrFrom16(ip.As16()), srcPort, candidates)
 	}
 	return uid, inode, err
 }
 
-func resolveSocketByNetlinkFamily(network string, ip netip.Addr, srcPort int) (uid uint32, inode uint32, err error) {
+func resolveSocketByNetlinkFamily(network string, ip netip.Addr, srcPort int, candidates *socketCandidates) (uid uint32, inode uint32, err error) {
 	request := &inetDiagRequest{
 		States: 0xffffffff,
 		Cookie: [2]uint32{0xffffffff, 0xffffffff},
@@ -147,7 +151,14 @@ func resolveSocketByNetlinkFamily(network string, ip netip.Addr, srcPort int) (u
 		return 0, 0, err
 	}
 
+	return selectSocket(messages, network, ip, srcPort, candidates)
+}
+
+// selectSocket preserves the original first exact or last fallback result
+// for routing. Only matching endpoints can establish socket identity.
+func selectSocket(messages []netlink.Message, network string, ip netip.Addr, srcPort int, candidates *socketCandidates) (uid uint32, inode uint32, err error) {
 	err = ErrNotFound
+	matched := false
 	for _, msg := range messages {
 		if len(msg.Data) < inetDiagResponseSize {
 			continue
@@ -155,8 +166,9 @@ func resolveSocketByNetlinkFamily(network string, ip netip.Addr, srcPort int) (u
 
 		response := (*inetDiagResponse)(unsafe.Pointer(&msg.Data[0]))
 
-		// always set to allow fallback when check fails
-		uid, inode, err = response.UID, response.INode, nil
+		if !matched {
+			uid, inode, err = response.UID, response.INode, nil
+		}
 
 		// check src port
 		if binary.BigEndian.Uint16(response.SrcPort[:]) != uint16(srcPort) {
@@ -177,12 +189,17 @@ func resolveSocketByNetlinkFamily(network string, ip netip.Addr, srcPort int) (u
 		default:
 			continue
 		}
-		if src != ip.Unmap() {
+		if src == ip.Unmap() {
+			matched = true
+		} else if network != UDP || !src.IsUnspecified() {
 			continue
 		}
-
-		// this is the one we want
-		break
+		if candidates != nil {
+			candidates.add(response.INode)
+		}
+		if matched && (candidates == nil || candidates.conflict) {
+			break
+		}
 	}
 
 	return
@@ -234,14 +251,19 @@ func resolveProcessNameByProcSearch(inode, uid uint32, identity *processIdentity
 				}
 				return splitCmdline(cmdline), nil
 			}
+			exe, err := os.Readlink(filepath.Join(processPath, "exe"))
 			if identity != nil {
-				pid, _ := strconv.ParseUint(f.Name(), 10, 32)
-				identity.pid = uint32(pid)
-				if stat, err := os.ReadFile(filepath.Join(processPath, "stat")); err == nil {
+				stat, _ := os.ReadFile(filepath.Join(processPath, "stat"))
+				// The process may have exited or reused this descriptor while
+				// reading exe and stat. Recheck just the matched fd.
+				n, linkErr := unix.Readlink(filepath.Join(fdPath, fd.Name()), buffer)
+				if linkErr == nil && bytes.Equal(buffer[:n], socket) {
+					pid, _ := strconv.ParseUint(f.Name(), 10, 32)
+					identity.pid = uint32(pid)
 					identity.readProcStat(string(stat))
 				}
 			}
-			return os.Readlink(filepath.Join(processPath, "exe"))
+			return exe, err
 		}
 	}
 

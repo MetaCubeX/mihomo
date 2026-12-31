@@ -42,10 +42,22 @@ func TestSocketIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// An unconnected UDP socket can be bound to all interfaces while the
+	// intercepted packet carries a concrete local source address.
+	wild, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wild.Close()
+	if _, err := wild.WriteTo([]byte{1}, udp.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+
 	var start int64
 	for _, metadata := range []*C.Metadata{
 		{NetWork: C.TCP, SrcIP: ip, SrcPort: uint16(tcp.LocalAddr().(*net.TCPAddr).Port)},
 		{NetWork: C.UDP, SrcIP: ip, SrcPort: uint16(udp.LocalAddr().(*net.UDPAddr).Port)},
+		{NetWork: C.UDP, SrcIP: ip, SrcPort: uint16(wild.LocalAddr().(*net.UDPAddr).Port)},
 	} {
 		uid, path, err := FindProcessName(metadata.NetWork.String(), ip, int(metadata.SrcPort))
 		if err != nil {
@@ -65,6 +77,33 @@ func TestSocketIdentity(t *testing.T) {
 			t.Fatalf("%s: unexpected process start time %d (previous %d)", metadata.NetWork, got, start)
 		}
 		start = got
+	}
+}
+
+// TestIdentityCandidates keeps routing results separate from optional
+// identity fields, including when a later lookup reuses the same metadata.
+func TestIdentityCandidates(t *testing.T) {
+	identity := processIdentity{pid: 42, parentPID: 7, startTime: 1234}
+	var candidates socketCandidates
+	for _, id := range []uint32{42, 42} {
+		candidates.add(id)
+	}
+	if candidates.confirmed(42, &identity) != &identity || candidates.confirmed(7, &identity) != nil {
+		t.Fatal("only the selected owner should be confirmed")
+	}
+	candidates.add(7)
+	candidates.add(42)
+	if candidates.confirmed(42, &identity) != nil {
+		t.Fatal("conflicting candidates must remain ambiguous")
+	}
+	metadata := &C.Metadata{Process: "helper"}
+	identity.publish(metadata, 1234)
+	if metadata.PID != 42 || metadata.ParentPID != 7 || metadata.ProcessStartTime != 1234 {
+		t.Fatal("dropped valid process details")
+	}
+	identity.publish(metadata, 1233)
+	if metadata.PID != 0 || metadata.ParentPID != 0 || metadata.ProcessStartTime != 0 || metadata.Process != "helper" {
+		t.Fatal("a newer process must not supply identity for an older socket lookup")
 	}
 }
 
