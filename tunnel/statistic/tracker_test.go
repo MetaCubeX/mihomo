@@ -13,7 +13,8 @@ import (
 // peerPacketConn supplies deterministic packet endpoints without network I/O.
 type peerPacketConn struct {
 	C.PacketConn
-	from net.Addr
+	from     net.Addr
+	writeErr error
 }
 
 func (c *peerPacketConn) Chains() C.Chain           { return nil }
@@ -21,7 +22,7 @@ func (c *peerPacketConn) ProviderChains() C.Chain   { return nil }
 func (c *peerPacketConn) RemoteDestination() string { return "" }
 
 func (c *peerPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
-	return len(p), nil
+	return len(p), c.writeErr
 }
 
 func (c *peerPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -103,6 +104,34 @@ func TestPeerObservation(t *testing.T) {
 	_, _ = tracker.WriteTo([]byte{2}, second)
 	if !tracker.UDPMultiplePeers.Load() {
 		t.Fatal("missed second destination")
+	}
+}
+
+// TestUnconfirmedUDPPeers covers adapters that return the payload length
+// together with a write error, and placeholder addresses used by outbounds.
+func TestUnconfirmedUDPPeers(t *testing.T) {
+	conn := &peerPacketConn{}
+	tracker := NewUDPTracker(conn, &Manager{}, &C.Metadata{}, nil, 0, 0, false)
+	a := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 3478}
+	b := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 3478}
+	write := func(addr net.Addr, err error) {
+		t.Helper()
+		conn.writeErr = err
+		if n, got := tracker.WriteTo([]byte{1}, addr); n != 1 || got != err {
+			t.Fatalf("changed write result: %d, %v", n, got)
+		}
+	}
+	write(b, net.ErrClosed)
+	write(a, nil)
+	write(&net.UDPAddr{IP: net.IPv4zero, Port: 3478}, nil)
+	write(&net.UDPAddr{IP: net.IPv6unspecified, Port: 3478}, nil)
+	write(b, net.ErrClosed)
+	if tracker.UDPMultiplePeers.Load() || tracker.UploadTotal.Load() != 5 {
+		t.Fatalf("unconfirmed peer or changed accounting: %v, %d", tracker.UDPMultiplePeers.Load(), tracker.UploadTotal.Load())
+	}
+	write(b, nil)
+	if !tracker.UDPMultiplePeers.Load() {
+		t.Fatal("missed successful retry to a second peer")
 	}
 }
 

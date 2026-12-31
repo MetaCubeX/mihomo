@@ -189,7 +189,11 @@ func (ut *udpTracker) observePeer(addr net.Addr) {
 	if !ok {
 		return
 	}
-	peer := netip.AddrPortFrom(ip.Unmap().WithZone(udp.Zone), uint16(udp.Port))
+	ip = ip.Unmap()
+	if ip.IsUnspecified() {
+		return // Some outbounds use an unspecified address as a placeholder.
+	}
+	peer := netip.AddrPortFrom(ip.WithZone(udp.Zone), uint16(udp.Port))
 	ut.firstPeerOnce.Do(func() { ut.firstPeer = peer })
 	if ut.firstPeer != peer {
 		ut.UDPMultiplePeers.Store(true)
@@ -224,7 +228,9 @@ func (ut *udpTracker) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
 
 func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
 	n, err := ut.PacketConn.WriteTo(b, addr)
-	if n > 0 {
+	// Some adapters return len(b) even when sending fails. Keep the existing
+	// byte accounting, but do not infer a peer from a failed write.
+	if err == nil && n > 0 {
 		ut.observePeer(addr)
 	}
 	upload := int64(n)
