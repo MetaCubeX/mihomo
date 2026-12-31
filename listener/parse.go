@@ -147,6 +147,13 @@ func ParseListener(mapping map[string]any) (C.InboundListener, error) {
 			return nil, err
 		}
 		listener, err = IN.NewShadowQuic(shadowQuicOption)
+	case "tsubasa":
+		tsubasaOption := &IN.TsubasaOption{}
+		err = decoder.Decode(mapping, tsubasaOption)
+		if err != nil {
+			return nil, err
+		}
+		listener, err = IN.NewTsubasa(tsubasaOption)
 	case "anytls":
 		anytlsOption := &IN.AnyTLSOption{}
 		err = decoder.Decode(mapping, anytlsOption)

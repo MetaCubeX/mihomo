@@ -44,6 +44,7 @@ const (
 	TRUSTTUNNEL
 	NAIVE
 	SHADOWQUIC
+	TSUBASA
 	INNER
 )
 
@@ -127,6 +128,8 @@ func (t Type) String() string {
 		return "Naive"
 	case SHADOWQUIC:
 		return "ShadowQuic"
+	case TSUBASA:
+		return "Tsubasa"
 	case INNER:
 		return "Inner"
 	default:
@@ -179,6 +182,8 @@ func ParseType(t string) (*Type, error) {
 		res = NAIVE
 	case "SHADOWQUIC":
 		res = SHADOWQUIC
+	case "TSUBASA":
+		res = TSUBASA
 	case "INNER":
 		res = INNER
 	default:

@@ -27,4 +27,5 @@
 // https://github.com/XTLS/Xray-core/commit/4c6fd94d97159f5a3e740ba6dd2d9b65e3ed320c
 // https://github.com/XTLS/Xray-core/commit/19f890729656bc923ae3dee8426168c93b8ee9c2
 // https://github.com/XTLS/Xray-core/commit/cbade89ab11af26ba1e480a3688a6c205fa3c3f8
+// https://github.com/XTLS/Xray-core/commit/d19d06ffaeff5fba72efdbbae80f9f4f0311453b
 package encryption

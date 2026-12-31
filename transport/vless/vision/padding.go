@@ -40,7 +40,7 @@ func ApplyPadding(buffer *buf.Buffer, command byte, userUUID *[]byte, paddingTLS
 		*userUUID = nil
 	}
 
-	buffer.Extend(int(paddingLen))
+	buf.Must(buffer.WriteZeroN(int(paddingLen)))
 	log.Debugln("XTLS Vision write padding: command=%d, payloadLen=%d, paddingLen=%d", command, contentLen, paddingLen)
 }
 
