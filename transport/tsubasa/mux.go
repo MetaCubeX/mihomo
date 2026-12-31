@@ -35,6 +35,7 @@ type mux struct {
 	measured    streamMeasurement
 	nextID      uint64
 	streams     map[uint64]*Conn
+	live        []*Conn // dense list for window updates and aging, maintained with streams
 	packetConns map[*PacketConn]struct{}
 	retired     map[uint64]retiredStream
 	gone        []uint64
@@ -127,6 +128,8 @@ func (m *mux) stop(err error) {
 func (m *mux) newStream(id uint64) *Conn {
 	c := &Conn{mux: m, id: id, sendMax: m.peerWindow, recvMax: m.limits.initial, active: time.Now()}
 	c.step = m.limits.conn / creditStep
+	c.index = len(m.live)
+	m.live = append(m.live, c)
 	m.streams[id] = c
 	return c
 }
@@ -157,7 +160,18 @@ func (m *mux) open(target string) (*Conn, error) {
 // Late DATA returns connection credit once even after the stream is gone.
 // Keep at least the last 1024 stream IDs, and all IDs from the last minute.
 func (m *mux) forget(id, high uint64) {
-	delete(m.streams, id)
+	if c := m.streams[id]; c != nil {
+		c.expectReply(false)
+		last := len(m.live) - 1
+		m.live[c.index] = m.live[last]
+		m.live[c.index].index = c.index
+		m.live[last] = nil
+		m.live = m.live[:last]
+		delete(m.streams, id)
+	}
+	if len(m.streams) == 0 {
+		m.tx.probeIn = 0
+	}
 	if id&1 == 0 || id >= numberLimit {
 		return
 	}
@@ -248,6 +262,7 @@ func (m *mux) processInput(now time.Time) {
 }
 
 func (m *mux) handle(p streamPacket, now time.Time) {
+	m.tx.lastReceived = now
 	if p.gone {
 		m.stop(errSessionClosed)
 		return
@@ -303,6 +318,9 @@ func (m *mux) handle(p streamPacket, now time.Time) {
 					buf = p.buffer
 				}
 				c.receive(f.offset, f.data, f.fin, buf)
+				if m.wire.client && !c.udp && i < len(p.frames) {
+					m.tx.expectMore(len(p.body), f.fin)
+				}
 				if c.pc != nil && f.fin {
 					c.closeWrite()
 					c.finish(net.ErrClosed)

@@ -82,8 +82,20 @@ func (e *datagramEncoder) encode(last uint64, count int, share, reads float64) [
 
 func (e *datagramEncoder) emitRepair(s *session, last uint64, count int, share, reads float64, now time.Time) bool {
 	b := e.encode(last, max(1, count), share, reads)
-	if b == nil || !s.emit(b) {
+	if b == nil {
 		return false
+	}
+	if len(b)+s.wire.overhead() > s.deliveryMTU() {
+		// The path shrank after these symbols went out. Reusing the
+		// same window would keep producing undeliverable repairs.
+		e.first = last + 1
+		return false
+	}
+	if !s.emit(b) {
+		return false
+	}
+	if last+1 != e.next {
+		return true // an older NACK does not protect the current tail
 	}
 	for len(e.repairs) > 0 && now.Sub(e.repairs[0].at) > udpSoon+stripePause {
 		e.repairs = e.repairs[1:]

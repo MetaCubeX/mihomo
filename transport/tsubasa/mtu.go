@@ -8,9 +8,12 @@ import (
 )
 
 const (
-	mtuFloor    = 508
-	mtuFallback = 1220
-	mtuSteps    = 8
+	mtuFloor         = 508
+	mtuFallback      = 1220
+	mtuSteps         = 8
+	mtuLossThreshold = 1.0 / 8
+	mtuRetry         = 250 * time.Millisecond
+	mtuRetryLimit    = 7
 
 	quicGrowAfter   = 90
 	quicLargePacket = 1000
@@ -30,6 +33,8 @@ func (w *wire) initialShortPackets() uint8 {
 type pathMTU struct {
 	limit, low, high, confirmed int
 	final, queued, waiting      bool
+	repeated                    bool
+	guesses                     int
 	due, answered               time.Time
 	rest                        time.Duration
 	probes                      [mtuSteps + 2]sizeProbe
@@ -68,7 +73,7 @@ func (s *session) mtuPaths() uint16 {
 func (s *session) updateMTU() {
 	active := s.mtuPaths()
 	s.pathMTU = 0
-	short := false
+	s.warming = false
 	for i, p := range s.paths {
 		if p == nil {
 			continue
@@ -78,20 +83,14 @@ func (s *session) updateMTU() {
 		if active&(1<<i) == 0 {
 			continue
 		}
-		short = short || p.warmup > 0
+		s.warming = s.warming || p.warmup > 0
 		if n > 0 && (s.pathMTU == 0 || n < s.pathMTU) {
 			s.pathMTU = n
 		}
 	}
 	// The congestion window tracks what the path can carry even while
 	// the QUIC look limits the size of packets being sent.
-	size := s.negotiatedMTU()
-	if s.pathMTU > 0 {
-		size = min(size, s.pathMTU)
-	}
-	if short {
-		s.pathMTU = min(size, initialSize)
-	}
+	size := s.deliveryMTU()
 	for _, p := range s.paths {
 		if p != nil && size > 0 {
 			p.tx.rate.mss = size
@@ -125,11 +124,18 @@ func (s *session) checkMTU(p *udpPath, number uint64, bitmap []byte, now time.Ti
 	if r.queued {
 		return
 	}
+	// The report covering this train may itself have been lost. Once
+	// the first probe falls out of the bitmap, repeat the train once.
+	if r.waiting && !r.repeated && number >= r.probes[len(r.probes)-1].number && number-r.probes[0].number >= reportBitmapBits {
+		r.waiting, r.repeated, r.due = false, true, now
+		s.reschedule()
+		return
+	}
 	passed, longer := r.received(number, bitmap)
 	switch {
 	case longer && !r.waiting, r.waiting && number >= r.probes[len(r.probes)-1].number:
 		q.delivered(passed - s.wire.prefixSize())
-		if r.decide(now, passed, s.maxWireSize()) {
+		if r.decide(now, passed, s.maxWireSize(), q.all.loss()) {
 			s.checkLengths()
 		}
 	case r.waiting || !r.due.IsZero() && !now.Before(r.due):
@@ -186,7 +192,7 @@ func (r *pathMTU) nextSize(passed int) (next int) {
 	return
 }
 
-func (r *pathMTU) decide(now time.Time, passed, maxSize int) bool {
+func (r *pathMTU) decide(now time.Time, passed, maxSize int, loss float64) bool {
 	const (
 		resolution = 8 // bytes
 		recheck    = 30 * time.Second
@@ -198,7 +204,7 @@ func (r *pathMTU) decide(now time.Time, passed, maxSize int) bool {
 		return false
 	}
 
-	r.waiting, r.due = false, now
+	r.waiting, r.repeated, r.due = false, false, now
 	if passed == 0 {
 		// Distinguish a transient outage from a change to the safe size.
 		if r.confirmed != 0 {
@@ -212,6 +218,15 @@ func (r *pathMTU) decide(now time.Time, passed, maxSize int) bool {
 		}
 	}
 	if r.final && passed <= r.low {
+		// Congestion can make a full queue look like a size limit. Don't
+		// advertise it to the peer until we have a reliable measurement.
+		if loss > mtuLossThreshold && r.guesses < mtuRetryLimit {
+			r.rest = mtuRetry << r.guesses
+			r.guesses++
+			r.answered, r.due = now, now.Add(r.rest)
+			return false
+		}
+		r.guesses = 0
 		// Only the first confirmation requests a survey in the other direction.
 		first := r.rest < recheck
 		r.rest = max(recheck, backoff)
@@ -233,7 +248,7 @@ func (r *pathMTU) decide(now time.Time, passed, maxSize int) bool {
 func (s *session) maintainMTU(now, next time.Time) time.Time {
 	active := s.mtuPaths()
 	for i, p := range s.paths {
-		if p == nil {
+		if p == nil || p.saveCredit() {
 			continue
 		}
 		r := &p.mtu

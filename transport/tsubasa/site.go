@@ -19,6 +19,7 @@ const (
 	minSiteCIDSize = 8 // minimum length for a connection ID learned from a site
 	siteIdle       = 30 * time.Second
 	maxSiteErrors  = 16
+	maxSiteFlight  = 9000
 )
 
 type sitePacket struct {
@@ -153,6 +154,11 @@ func (f *siteFlow) relay(ctx context.Context, conn dialedSocket) {
 				return
 			}
 			timer.Reset(siteIdle)
+			// Some sites check the limit before starting a datagram. A
+			// further one after the allowance ran out is unambiguous.
+			if !path.validated && path.budget <= int64(held) {
+				path.exceeded = true
+			}
 			if pc != nil && path.allow(b) {
 				_, _ = pc.WriteTo(b, addr)
 			} else if held+len(b) <= maxSiteHeld {
@@ -163,14 +169,54 @@ func (f *siteFlow) relay(ctx context.Context, conn dialedSocket) {
 	}
 }
 
-// Apply QUIC's three-times anti-amplification limit until the sender proves
-// it received a connection ID chosen by the site.
+// Apply QUIC's three-times anti-amplification limit until a site CID
+// or a Handshake following a bounded response validates the address.
 type sitePath struct {
 	budget    int64
 	validated bool
+	answered  bool
+	exceeded  bool
 	tooMany   bool
 	clientIDs [][]byte
 	serverIDs [][]byte
+}
+
+// A visitor can coalesce its Handshake with an Initial or 0-RTT packet.
+// QUIC v2 rotates the long-header type codes (RFC 9369 §3.2).
+func siteHandshake(b []byte) bool {
+	r := cursor{b: b}
+	for len(r.b) >= quicLongBaseSize && !r.bad {
+		kind := r.u8() & quicLongTypeMask
+		if kind&quicHeaderMask != quicHeaderMask {
+			return false
+		}
+		switch r.u32() {
+		case quicVersion:
+		case quicVersion2:
+			if kind == initialPacket {
+				return false // Retry
+			}
+			kind -= earlyPacket - initialPacket
+		default:
+			return false
+		}
+		if len(r.vector8()) > quicMaxCIDSize || len(r.vector8()) > quicMaxCIDSize {
+			return false
+		}
+		switch kind {
+		case initialPacket:
+			r.quicVector()
+		case retryPacket:
+			return false
+		}
+		if len(r.quicVector()) < quicSampleEnd || r.bad {
+			return false
+		}
+		if kind == handshakeLong {
+			return true
+		}
+	}
+	return false
 }
 
 func hasID(ids [][]byte, id []byte) bool {
@@ -201,7 +247,9 @@ func (p *sitePath) received(b []byte) {
 	if !ok {
 		return
 	}
-	if hasID(p.serverIDs, dst) {
+	// Only the site can authenticate a Handshake. Rely on its own
+	// validation only while it has observed the same amplification limit.
+	if hasID(p.serverIDs, dst) || p.answered && !p.exceeded && siteHandshake(b) {
 		p.validated = true
 	} else if !hasID(p.clientIDs, dst) {
 		if len(p.clientIDs) >= maxSiteIDs {
@@ -228,6 +276,7 @@ func (p *sitePath) allow(b []byte) bool {
 		return false
 	}
 	p.budget -= int64(len(b))
+	p.answered = p.answered || len(b) > 0
 	return true
 }
 
@@ -389,7 +438,7 @@ func observeFlight(ctx context.Context, name string, open DialFunc) (flightLayou
 
 	var layout flightLayout
 	var stream cryptoStream
-	buf := make([]byte, maxInitialSize)
+	buf := make([]byte, maxSiteFlight)
 	var last time.Time
 	for i := 0; i < 24; i++ {
 		if err := conn.SetReadDeadline(time.Now().Add(700 * time.Millisecond)); err != nil {
@@ -411,7 +460,7 @@ func observeFlight(ctx context.Context, name string, open DialFunc) (flightLayou
 				part.kind = quicFixedBit
 			default:
 				p, ok := parseLong(b)
-				if !ok || len(p.scid) < minSiteCIDSize || len(p.dcid) != 0 {
+				if !ok || len(p.dcid) != 0 {
 					return nil, false
 				}
 				part.size = len(p.data)

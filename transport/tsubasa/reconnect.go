@@ -68,6 +68,18 @@ func (s *session) renewLink(now, next time.Time) time.Time {
 	if now.Before(plan.retry) {
 		return earlier(next, plan.retry)
 	}
+	if !plan.gone && !plan.hop.requested && s.canRenewFlows() {
+		for _, p := range s.paths {
+			if p != nil && p.renew != nil && p.renew.test != nil {
+				// Let the returning flow answer while keeping a full link
+				// handshake available if the server is no longer reachable.
+				until := p.renew.test.at.Add(max(time.Second, 4*s.handshakeRTT))
+				if now.Before(until) {
+					return earlier(next, until)
+				}
+			}
+		}
+	}
 	var since time.Time
 	if !plan.gone && !plan.hop.requested && s.wire.mode == quic {
 		since = s.unanswered(now, true)
@@ -189,7 +201,7 @@ func (c *Client) renew(ctx context.Context, s *session, r *renewal) {
 }
 
 func (s *session) replaceLink(c *Client, fresh *session, now time.Time, updated bool) {
-	s.plan.cancel()
+	s.stopPlan()
 	s.startDrain(now)
 	if !updated && s.config.Autotune > 0 {
 		fresh.wire.mode = s.wire.mode

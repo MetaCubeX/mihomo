@@ -127,6 +127,7 @@ func (b *streamBuffer) reset() {
 type Conn struct {
 	*mux
 	id                          uint64
+	index                       int // position in mux.live
 	opened, udp                 bool
 	active                      time.Time
 	closed                      error
@@ -154,6 +155,7 @@ type Conn struct {
 	openAcked, finAcked                bool
 	resetSent, resetAcked, peerSending bool
 	cut                                bool
+	awaitingReply                      bool
 	recent, answer                     uint64
 }
 
@@ -173,6 +175,9 @@ func (c *Conn) receive(offset uint64, data []byte, fin bool, buf *packetBuffer) 
 	end := offset + uint64(len(data))
 	if len(data) > 0 {
 		c.answer = 0
+	}
+	if len(data) > 0 || fin {
+		c.expectReply(false)
 	}
 	if end < offset || end > c.recvMax+max(uint64(streamWindow), c.limits.initial)-c.limits.initial || c.fin && end > c.high || fin && end < c.high {
 		c.abort(errMalformed, resetProtocolError)
@@ -363,13 +368,16 @@ func (c *Conn) write(b []byte) (int, error) {
 			}
 		case len(b) == n:
 			return n, nil
-		case c.output.Len() < c.limits.sendBuffer:
-			// The queue belongs to this writer. Connection credit is shared
-			// only when the scheduler takes bytes for a packet.
+		default:
 			if c.output.Len() == 0 {
+				c.tx.writers++
 				c.queue()
 			}
-			size := min(len(b)-n, c.limits.sendBuffer-c.output.Len())
+			space := c.sendAllowance(c.tx.writers) - c.output.Len()
+			if space <= 0 {
+				break
+			}
+			size := min(len(b)-n, space)
 			c.output.write(b[n : n+size])
 			c.tx.backlog += size
 			n += size
@@ -481,7 +489,11 @@ func (c *Conn) reap() {
 // A normal close leaves the queued bytes and FIN with the sender. A reset
 // cancels both. Only bytes already assigned to packets cost peer credit.
 func (c *Conn) discardOutput() {
-	c.tx.backlog -= c.output.Len()
+	c.expectReply(false)
+	if n := c.output.Len(); n != 0 {
+		c.tx.writers--
+		c.tx.backlog -= n
+	}
 	c.output.reset()
 	c.opening, c.finPending = nil, false
 	c.writeSignal().wake()

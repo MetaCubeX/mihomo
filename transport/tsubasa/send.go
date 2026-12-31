@@ -11,37 +11,43 @@ const (
 	maxUnreportedMembers = 32
 	maxPTOProbes         = 2
 	maxPTOBackoff        = 10
+	replyProbeRounds     = 4
+	maxReplySilence      = 2 * time.Second
+	minFullResponse      = 1000
 )
 
 type sender struct {
-	disableTailRepair             bool
-	number                        uint64
-	unacked                       []streamFlight
-	unsettled                     int64
-	pending                       []*outputStripe
-	repairQueue                   []*outputStripe
-	short                         *outputStripe
-	progress                      ackProgress
-	odds                          repairOdds
-	lastMember, peerMark          uint64
-	markAt, lastDatagram, crowded time.Time
-	datagramGap                   time.Duration
-	ping, behindTail, certify     bool
-	inFlight, bytes               int
-	control                       [][]byte
-	datagrams                     []queuedDatagram
-	ready                         []*Conn
-	eligible                      int
-	backlog                       int
-	halved                        time.Time
-	busiest                       uint64
-	lastSend, lastPacket          time.Time
-	keepIn                        time.Duration
-	windowHeld                    bool
-	probes, backoff               int
-	nextAck                       uint64
-	ackCount                      int
-	ackDelay                      time.Duration
+	disableTailRepair                    bool
+	number                               uint64
+	unacked                              []streamFlight
+	unsettled                            int64
+	pending                              []*outputStripe
+	repairQueue                          []*outputStripe
+	short                                *outputStripe
+	progress                             ackProgress
+	odds                                 repairOdds
+	lastMember, peerMark                 uint64
+	markAt, lastDatagram, crowded        time.Time
+	datagramGap                          time.Duration
+	ping, behindTail, certify            bool
+	inFlight, bytes                      int
+	control                              [][]byte
+	datagrams                            []queuedDatagram
+	ready                                []*Conn
+	writers                              int // TCP streams with queued bytes
+	eligible                             int
+	backlog                              int
+	halved                               time.Time
+	busiest                              uint64
+	lastSend, lastPacket                 time.Time
+	lastReceived                         time.Time
+	waitingReplies, largestData, probeIn int
+	keepIn                               time.Duration
+	windowHeld                           bool
+	probes, backoff                      int
+	nextAck                              uint64
+	ackCount                             int
+	ackDelay                             time.Duration
 }
 
 // A stripe may have been recovered while reports, probes or repairs are
@@ -221,6 +227,74 @@ func (m *mux) timeout() time.Duration {
 	return (trip + max(4*jitter, time.Millisecond) + maxAckDelay) << m.tx.backoff
 }
 
+// An acknowledged request can still be waiting for its first response.
+// Count streams, not writes, so one reply settles all writes on that stream.
+func (c *Conn) expectReply(waiting bool) {
+	if c.awaitingReply == waiting {
+		return
+	}
+	c.awaitingReply = waiting
+	if waiting {
+		c.tx.waitingReplies++
+		if c.tx.probeIn == 0 {
+			c.tx.probeIn = replyProbeRounds
+		}
+	} else {
+		c.tx.waitingReplies--
+	}
+}
+
+// A full packet in a download suggests that more is on the way. Measure
+// fullness against the peer's packets, since MTUs can differ by direction.
+func (t *sender) expectMore(n int, fin bool) {
+	t.largestData = max(t.largestData, n)
+	switch {
+	case !fin && n >= max(minFullResponse, t.largestData*15/16):
+		t.probeIn = 1
+	case t.waitingReplies > 0:
+		t.probeIn = replyProbeRounds
+	default:
+		t.probeIn = 0
+	}
+}
+
+func (m *mux) keepStream(now, next time.Time) time.Time {
+	t := &m.tx
+	if !m.wire.client || t.ping || len(t.unacked) > 0 || len(m.streams) == 0 {
+		return next
+	}
+	// A peer with Back counts outer traffic towards stream activity.
+	// It still needs a numbered probe if an answer has stalled.
+	var due time.Time
+	if m.wire.peerCaps&capBack == 0 && !t.lastPacket.IsZero() {
+		if t.keepIn == 0 {
+			t.keepIn = time.Duration((.7 + .3*randv2.Float64()) * float64(streamKeepalive))
+		}
+		due = t.lastPacket.Add(t.keepIn)
+	}
+	if t.probeIn > 0 {
+		last := t.lastPacket
+		if t.lastReceived.After(last) {
+			last = t.lastReceived
+		}
+		at := last.Add(time.Duration(t.probeIn) * m.timeout())
+		if due.IsZero() || at.Before(due) {
+			due = at
+		}
+	}
+	if due.IsZero() || now.Before(due) {
+		return earlier(next, due)
+	}
+	t.ping, t.keepIn = true, 0
+	if t.probeIn > 0 {
+		t.probeIn *= 2
+		if time.Duration(t.probeIn)*m.timeout() > maxReplySilence {
+			t.probeIn = 0
+		}
+	}
+	return next
+}
+
 func (m *mux) timers(now, next time.Time) time.Time {
 	t := &m.tx
 	for _, l := range m.lanes {
@@ -258,19 +332,7 @@ func (m *mux) timers(now, next time.Time) time.Time {
 			t.ping = t.ping || len(t.pending) == 0 && t.lastMember >= t.peerMark+maxUnreportedMembers
 		}
 	}
-	// A server that announced Back also counts outer traffic towards
-	// stream activity. Other servers need an occasional numbered packet.
-	if m.wire.client && m.wire.peerCaps&capBack == 0 && len(m.streams) > 0 &&
-		len(t.unacked) == 0 && !t.ping && !t.lastPacket.IsZero() {
-		if t.keepIn == 0 {
-			t.keepIn = time.Duration((.7 + .3*randv2.Float64()) * float64(streamKeepalive))
-		}
-		if due := t.lastPacket.Add(t.keepIn); now.Before(due) {
-			next = earlier(next, due)
-		} else {
-			t.ping, t.keepIn = true, 0
-		}
-	}
+	next = m.keepStream(now, next)
 	if t.lastSend.IsZero() || len(t.unacked) == 0 && !t.windowHeld {
 		return next
 	}

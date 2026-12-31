@@ -144,28 +144,32 @@ func (s *Server) notifyRefusal(k *credentials, from net.Addr) {
 	}
 }
 
-// A known address gets one direct attempt. All listeners share 100 ms
-// per second for unsuccessful searches across the remaining credentials.
-// A nil key with complete=false means the budget prevented a full search.
-func (e *endpoint) tryKeys(addr net.Addr, start time.Time, try func(*credentials) bool) (found *credentials, complete bool) {
+// The last working key doesn't need a search. In particular, established
+// paths remain usable when the budget for new senders is exhausted.
+func (e *endpoint) tryKeys(addr net.Addr, kind trialKind, try func(*credentials) bool) *credentials {
 	from := addrPort(addr)
 	known := e.known[from]
 	if e.accepts(known) && try(known) {
-		return known, true
+		return known
 	}
-	users := e.users.Load()
-	if start.IsZero() {
-		if users == nil && known == e.keys {
-			return nil, true
-		}
-		start = time.Now()
+	if known == e.keys && e.users.Load() == nil {
+		return nil
 	}
-	if !e.trials.allow(start) {
-		return nil, false
+	start := time.Now()
+	if !e.trials.allow(kind, start) {
+		return nil
 	}
+	found := e.searchKeys(from, known, try)
+	if found == nil {
+		e.trials.charge(kind, start, time.Now())
+	}
+	return found
+}
+
+func (e *endpoint) searchKeys(from netip.AddrPort, known *credentials, try func(*credentials) bool) (found *credentials) {
 	if e.keys != nil && e.keys != known && try(e.keys) {
 		found = e.keys
-	} else if users != nil {
+	} else if users := e.users.Load(); users != nil {
 		for _, key := range users.byPeer {
 			if key != known && try(key) {
 				found = key
@@ -173,12 +177,8 @@ func (e *endpoint) tryKeys(addr net.Addr, start time.Time, try func(*credentials
 			}
 		}
 	}
-	if found == nil {
-		e.trials.charge(start, time.Now())
-		return nil, true
-	}
-	if found.refuse != "" {
-		return found, true
+	if found == nil || found.refuse != "" {
+		return found
 	}
 	if from.IsValid() {
 		if e.known == nil {
@@ -192,25 +192,58 @@ func (e *endpoint) tryKeys(addr net.Addr, start time.Time, try func(*credentials
 		}
 		e.known[from] = found
 	}
-	return found, true
+	return found
 }
 
+type trialKind uint8
+
+const (
+	trialRaw trialKind = iota
+	trialMasked
+	trialInitial
+	trialKinds
+
+	trialBurst = 25 * time.Millisecond
+)
+
+// Failed authentication shares a tenth of one CPU across all listeners.
+// Keep a separate debt for each wire format so one cannot starve another.
 type trialBudget struct {
-	mu    sync.Mutex
-	until time.Time
+	mu   sync.Mutex
+	at   time.Time
+	debt [trialKinds]time.Duration
 }
 
-func (b *trialBudget) allow(now time.Time) bool {
+func (b *trialBudget) advance(now time.Time) {
+	elapsed := now.Sub(b.at)
+	if elapsed <= 0 {
+		return
+	}
+	b.at = now
+	active := 0
+	for _, d := range b.debt {
+		if d > 0 {
+			active++
+		}
+	}
+	if active > 0 {
+		share := elapsed / time.Duration(10*active)
+		for i, d := range b.debt {
+			b.debt[i] = max(0, d-share)
+		}
+	}
+}
+
+func (b *trialBudget) allow(kind trialKind, now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.until.Sub(now) < time.Second
+	b.advance(now)
+	return b.debt[kind] < trialBurst
 }
 
-func (b *trialBudget) charge(start, now time.Time) {
+func (b *trialBudget) charge(kind trialKind, start, now time.Time) {
 	b.mu.Lock()
-	if b.until.Before(now) {
-		b.until = now
-	}
-	b.until = b.until.Add(10 * now.Sub(start))
+	b.advance(now)
+	b.debt[kind] += now.Sub(start)
 	b.mu.Unlock()
 }

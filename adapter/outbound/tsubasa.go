@@ -7,8 +7,10 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/tsubasa"
@@ -26,7 +28,8 @@ type TsubasaOption struct {
 	Name              string   `proxy:"name"`
 	Server            string   `proxy:"server"`
 	Servers           []string `proxy:"servers,omitempty"`
-	Port              int      `proxy:"port"`
+	Port              int      `proxy:"port,omitempty"`
+	Ports             string   `proxy:"ports,omitempty"`
 	Password          string   `proxy:"password"`
 	UDP               bool     `proxy:"udp,omitempty"`
 	KeepAlive         string   `proxy:"keepalive,omitempty"`
@@ -66,6 +69,7 @@ type TsubasaOption struct {
 	Autotune          string   `proxy:"autotune,omitempty"`
 	Look              string   `proxy:"look,omitempty"`
 	LookName          string   `proxy:"look-name,omitempty"`
+	RenewFlows        *bool    `proxy:"renew-flows,omitempty"`
 	Rests             bool     `proxy:"rests,omitempty"`
 	Hop               string   `proxy:"hop,omitempty"`
 }
@@ -122,8 +126,22 @@ func (t *Tsubasa) ProxyInfo() C.ProxyInfo {
 }
 
 func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
-	if option.Server == "" || option.Port < 1 || option.Port > 65535 {
+	var ports []uint16
+	if option.Ports != "" {
+		ranges, err := utils.NewUnsignedRanges[uint16](option.Ports)
+		if err != nil || len(ranges) != 1+strings.Count(option.Ports, ",")+strings.Count(option.Ports, "/") {
+			return nil, fmt.Errorf("tsubasa: invalid ports %q", option.Ports)
+		}
+		ranges.Range(func(port uint16) bool {
+			ports = append(ports, port)
+			return len(ports) <= tsubasa.MaxClientPorts
+		})
+	}
+	if option.Server == "" || option.Port < 0 || option.Port > 65535 || option.Port == 0 && len(ports) == 0 {
 		return nil, errors.New("tsubasa: invalid server or port")
+	}
+	if len(ports) != 0 {
+		option.Port = int(ports[0])
 	}
 
 	addr := net.JoinHostPort(option.Server, strconv.Itoa(option.Port))
@@ -195,20 +213,22 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
 			MaxWire: option.CalibrateMax,
 			Repeat:  option.CalibrateRepeat,
 		},
-		DisablePMTU: option.PMTU != nil && !*option.PMTU,
-		Paths:       option.Paths,
-		Also:        also,
-		DialPath:    outbound.dialPath,
-		FEC:         option.FEC,
-		DisableHARQ: option.HARQ != nil && !*option.HARQ,
-		CC:          option.CC,
-		Obfs:        option.Obfs,
-		ObfsPrefix:  option.ObfsPrefix,
-		Autotune:    autotune,
-		Look:        option.Look,
-		LookName:    option.LookName,
-		Rests:       option.Rests,
-		Hop:         hop,
+		DisablePMTU:       option.PMTU != nil && !*option.PMTU,
+		Paths:             option.Paths,
+		Ports:             ports,
+		Also:              also,
+		DialPath:          outbound.dialPath,
+		FEC:               option.FEC,
+		DisableHARQ:       option.HARQ != nil && !*option.HARQ,
+		CC:                option.CC,
+		Obfs:              option.Obfs,
+		ObfsPrefix:        option.ObfsPrefix,
+		Autotune:          autotune,
+		Look:              option.Look,
+		LookName:          option.LookName,
+		DisableRenewFlows: option.RenewFlows != nil && !*option.RenewFlows,
+		Rests:             option.Rests,
+		Hop:               hop,
 	}
 	if option.CalibrateTimeout != "" {
 		config.Calibration.RoundTimeout, err = time.ParseDuration(option.CalibrateTimeout)
@@ -242,6 +262,10 @@ func NewTsubasa(option TsubasaOption) (*Tsubasa, error) {
 		number, parseErr := strconv.ParseUint(port, 10, 16)
 		if err != nil || host == "" || parseErr != nil || number == 0 {
 			return nil, fmt.Errorf("tsubasa: invalid fallback server %q", server)
+		}
+		if len(ports) != 0 {
+			number = uint64(ports[0])
+			server = net.JoinHostPort(host, strconv.Itoa(option.Port))
 		}
 		servers = append(servers, tsubasa.ServerDialer{Dial: outbound.dialUDP(server), Port: uint16(number)})
 	}

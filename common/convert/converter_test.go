@@ -117,8 +117,12 @@ func TestConvertsV2Ray_hysteria2RealmScheme(t *testing.T) {
 }
 
 func TestConvertsV2RayTsubasa(t *testing.T) {
-	uris := "tsubasa://test%3Apass%40word@[2001:db8::1]:15300?look=quic&sni=example.org&hello=browser&also=192.0.2.1,192.0.2.2:15301#test\n" +
+	uris := "tsubasa://test%3Apass%40word@[2001:db8::1]:15300?look=quic&sni=example.org,example.net&hello=browser&ports=443,8443&also=192.0.2.1,192.0.2.2:15301#test\n" +
 		"tsubasa://pass@example.org:15300?obfs=tls#udp\n" +
+		"tsubasa://pass@example.org:15300?ports=443,443\n" +
+		"tsubasa://pass@example.org:15300?ports=0\n" +
+		"tsubasa://pass@example.org:15300?ports=1,2,3,4,5,6,7,8,9\n" +
+		"tsubasa://pass@example.org:15300?ports=443-445\n" +
 		"tsubasa://pass@example.org:15300?transport=faketcp-auto&obfs=tls#auto"
 	proxies, err := ConvertsV2Ray([]byte(uris))
 	require.NoError(t, err)
@@ -128,9 +132,10 @@ func TestConvertsV2RayTsubasa(t *testing.T) {
 	assert.Equal(t, "tsubasa", p["type"])
 	assert.Equal(t, "2001:db8::1", p["server"])
 	assert.Equal(t, "15300", p["port"])
+	assert.Equal(t, "443,8443", p["ports"])
 	assert.Equal(t, "test:pass@word", p["password"])
 	assert.Equal(t, "quic", p["look"])
-	assert.Equal(t, "example.org", p["look-name"])
+	assert.Equal(t, "example.org,example.net", p["look-name"])
 	assert.Equal(t, "browser", p["hello"])
 	assert.Equal(t, []string{"192.0.2.1", "192.0.2.2:15301"}, p["also"])
 
@@ -141,6 +146,15 @@ func TestConvertsV2RayTsubasa(t *testing.T) {
 	for _, p := range proxies {
 		_, err := adapter.ParseProxy(p)
 		assert.NoError(t, err)
+	}
+	delete(p, "port")
+	p["ports"] = "443,8443-8445,65535"
+	_, err = adapter.ParseProxy(p)
+	assert.NoError(t, err)
+	for _, ports := range []string{"", "0", "443,,8443", "443,442-444", "1-9", "65536"} {
+		p["ports"] = ports
+		_, err = adapter.ParseProxy(p)
+		assert.Error(t, err, ports)
 	}
 }
 

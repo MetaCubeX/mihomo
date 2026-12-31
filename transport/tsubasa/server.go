@@ -286,7 +286,7 @@ func (e *endpoint) sweep(now time.Time) {
 		}
 	}
 	e.mu.Unlock()
-	e.trimResting(now, false)
+	e.trimResting(now)
 }
 
 func (e *endpoint) receive(s *session, id uint32, b []byte, remote net.Addr) bool {
@@ -316,7 +316,11 @@ func (e *endpoint) handle(b []byte, addr net.Addr) {
 			e.handleInitial(b, addr)
 			return
 		}
-		key, _ := e.tryKeys(addr, time.Time{}, func(keys *credentials) bool {
+		kind := trialMasked
+		if id == 0 {
+			kind = trialRaw
+		}
+		key := e.tryKeys(addr, kind, func(keys *credentials) bool {
 			return e.handleMasked(keys, b, addr) ||
 				len(b) >= minHello && len(b) <= thirdsSize && e.handleNative(keys, b, addr)
 		})
@@ -379,19 +383,6 @@ func hostOf(addr net.Addr) string {
 	return host
 }
 
-func (s *Server) full() bool {
-	s.mu.RLock()
-	full := len(s.sessions) >= maxSessions
-	s.mu.RUnlock()
-	if full {
-		s.trimResting(time.Now(), true)
-		s.mu.RLock()
-		full = len(s.sessions) >= maxSessions
-		s.mu.RUnlock()
-	}
-	return full
-}
-
 func (e *endpoint) sessionID() uint32 {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -404,6 +395,8 @@ func (e *endpoint) sessionID() uint32 {
 }
 
 func (e *endpoint) start(w *wire, addr net.Addr) *session {
+	// Replays, partial handshakes and returning paths never reach here.
+	e.makeRoom(maxSessions)
 	s := newSession(w, e.config, e.pc.LocalAddr(), addr)
 	s.handler = e.handler
 	s.server = e.Server
@@ -465,7 +458,7 @@ func (e *endpoint) nativeReplies(keys *credentials, mode wireMode, pub []byte, h
 	copy(key[:], pub)
 	now := time.Now()
 	if h.piece == nil {
-		if e.full() || !e.reserve(pub, now) {
+		if !e.reserve(pub, now) {
 			return
 		}
 		reply, err := keys.respond(mode, pub, nil, h, e.sessionID(), e.config.capabilities())
@@ -481,7 +474,7 @@ func (e *endpoint) nativeReplies(keys *credentials, mode wireMode, pub []byte, h
 	}
 	hs := e.handshakes[key]
 	if hs == nil {
-		if len(e.handshakes) >= maxHandshakes || e.full() {
+		if len(e.handshakes) >= maxHandshakes {
 			return
 		}
 		hs = &partialHandshake{identity: keys, host: hostOf(addr), mode: mode, caps: h.caps, created: now}
@@ -496,7 +489,7 @@ func (e *endpoint) nativeReplies(keys *credentials, mode wireMode, pub []byte, h
 	count := 1
 	if hs.reply == nil {
 		ek := hs.input.join(mlkem.EncapsulationKeySize768)
-		if ek == nil || e.full() {
+		if ek == nil {
 			return
 		}
 		reply, err := keys.respond(mode, bytes.Clone(pub), ek, h, e.sessionID(), e.config.capabilities())

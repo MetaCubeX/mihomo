@@ -1676,10 +1676,11 @@ proxies: # socks5
     type: tsubasa
     server: example.com
     port: 15300
+    # ports: 443,8443-8445 # 设置后可省略 port，仅使用这里列出的端口，最多 8 个，忽略服务端通告。备用服务器同样适用
     password: "<请替换为两端一致的随机长密码>"
     udp: true
     paths: 1 # 每个方向同时承载流量的路径上限，范围 1 到 16。握手和探测期间可能使用更多端口
-    # also: ["2001:db8::1", "192.0.2.10:15301"] # 同一服务器的其他地址。省略端口时，首连使用配置的端口，随后使用服务端通告的端口
+    # also: ["2001:db8::1", "192.0.2.10:15301"] # 同一服务器的其他地址。省略端口时沿用服务器的端口选择，显式端口仅用于该转发地址
     # servers: ["backup.example.com:15300"] # 共享密码的独立备用服务器。切换服务器后，已有流需重新建立
     # keepalive: 15s # 0 关闭定时保活。QUIC 外观下，配置值大于等于 15s 时使用 27s
     # hop: 15m # 定期换连接并恢复流。QUIC 外观默认 15m，其他模式默认关闭，0 关闭
@@ -1696,7 +1697,7 @@ proxies: # socks5
     # pmtu: true # 校准时同时探测可通过的最大包长
     # conn-window: 32M # 总接收窗口，至少 256K。窗口和缓冲区使用 K、M、G（二进制）
     # stream-window: 8M # 单流接收窗口。默认从总窗口的 1/4 起，最多增至 1/2，手动设置时以该值为上限
-    # stream-send-buffer: 8M # 每条流的发送缓冲区
+    # stream-send-buffer: 8M # 显式设置时为每条 TCP 流的发送缓冲上限。默认由有待发送数据的流均分 8 MiB，每条流至少 32 KiB
     # max-rate: 100M # 流发送总速率，计入 IP 和 UDP 头，单位为 bit/s，支持 k、M、G（十进制），默认不限速
     # tail-repair: true # 关闭后仅在发现丢包时发送流修复包
     # reorder: true # 接收端重排 UDP 数据报。客户端使用多路径时始终重排
@@ -1717,7 +1718,8 @@ proxies: # socks5
     # obfs-prefix: none # none 或 tls，tls 只添加 TLS 记录头
     # autotune: 5m # 开启 obfs 时，定期比较两种前缀的丢包情况
     # look: quic
-    # look-name: www.cloudflare.com # QUIC 外观握手优先使用的域名，默认从候选站点选择
+    # look-name: www.cloudflare.com,www.example.org # QUIC 外观握手优先使用的域名，多个域名用逗号或空格分隔，默认从内置站点选择
+    # renew-flows: true # QUIC 外观下，路径不再收到回应时优先更换外层 UDP 连接，保留会话和已有流
     # hello: browser # 第一次就使用双密钥 ClientHello，之后根据服务端响应自动选择
     # rests: true # QUIC 空闲且没有打开的流时暂停保活，按需恢复会话
     # dialer-proxy: proxy # 上游代理需支持 UDP
@@ -2702,7 +2704,7 @@ listeners:
     #   bob: "账号已停用"
     mtu: 1452
     # idle: 2m # 普通会话的空闲超时。可恢复的会话最多保留 24h
-    # 休眠会话共用 64 MiB 的估算内存预算。超出预算或会话数达到上限时，优先回收较久未活动的会话
+    # 休眠会话共用 64 MiB 的估算内存预算，超出预算时优先回收最久未活动的会话； 达到会话数上限时，从占用会话最多的凭据中优先回收未使用、闲置最久的会话
     # conn-window: 64M # 每个连接的总接收窗口，服务端默认 64 MiB
     # max-rate: 100M # 本监听器所有客户端共享的流发送速率，默认不限速
     # window、policy、stream-window、stream-send-buffer、tail-repair 和 reorder 相关选项同出站

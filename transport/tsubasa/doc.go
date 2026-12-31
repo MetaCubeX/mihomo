@@ -2,7 +2,7 @@
 // Streams client and server.
 //
 // The wire format and transport behavior follow [Tsubasa v313.34],
-// with selected updates through [Tsubasa v313.71].
+// with selected updates through [Tsubasa v314.03].
 //
 // A session multiplexes TCP streams and UDP flows over one or more UDP paths.
 // The outer packets use native framing, obfuscation with an optional TLS
@@ -25,6 +25,8 @@
 // The optional [Config.DialPath] opens paths to known IP endpoints. Both
 // return a dedicated [net.PacketConn] and the destination for WriteTo.
 // The client closes each socket when it retires the path.
+// [Config.Ports] overrides the server's default and advertised ports.
+// An explicit port on an alternate address applies only to that address.
 //
 // [Client.DialContext] sends the target host and port in OPEN, so a TCP
 // target can remain a domain name. The [PacketConn] returned by
@@ -43,6 +45,11 @@
 // streams and flow control state (reconnect.go). Switching servers starts
 // a new session and closes the old streams (failover.go).
 //
+// With the QUIC look, a path can replace its UDP socket without changing
+// session keys, packet numbers or stream state (renew.go). Peers that
+// negotiate capCredit can coordinate how many packets to send on each
+// socket. The client keeps its observations in memory for its own lifetime.
+//
 // Each path has its own writer. Reserve queue space under the session lock
 // and release the lock before socket I/O so a blocked path cannot stall the
 // others. The deadline rules in socket.go apply only to underlying sockets.
@@ -54,7 +61,7 @@
 // PolyForm Noncommercial License 1.0.0 used by upstream [Tsubasa v313.34].
 //
 // [Tsubasa v313.34]: https://github.com/AFK-in-RL/tsubasa/tree/v313.34
-// [Tsubasa v313.71]: https://github.com/AFK-in-RL/tsubasa/tree/v313.71
-// [wire v2 specification]: https://github.com/AFK-in-RL/tsubasa/blob/v313.71/PROTOCOL.md
-// [upstream wire.go]: https://github.com/AFK-in-RL/tsubasa/blob/v313.71/internal/stream/wire.go#L12
+// [Tsubasa v314.03]: https://github.com/AFK-in-RL/tsubasa/tree/v314.03
+// [wire v2 specification]: https://github.com/AFK-in-RL/tsubasa/blob/v314.03/PROTOCOL.md
+// [upstream wire.go]: https://github.com/AFK-in-RL/tsubasa/blob/v314.03/internal/stream/wire.go#L12
 package tsubasa

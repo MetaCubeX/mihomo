@@ -406,7 +406,8 @@ func (s *session) feedback(p *udpPath, a deliverySample, receipt []byte, now tim
 	if a.bytes > q.limitedUntil {
 		q.limitedUntil = 0
 	}
-	q.account(a, now, outage || !q.reported && q.first > 0)
+	newFlow := p.budget.report(a)
+	q.account(a, now, outage || newFlow || !q.reported && q.first > 0)
 	if r := q.rate.resume; s.server != nil && r != nil && r.stage == resumeRejected && r.key.IsValid() {
 		s.identity.memory.forget(r)
 		r.key = netip.Prefix{}
@@ -435,6 +436,10 @@ func (s *session) feedback(p *udpPath, a deliverySample, receipt []byte, now tim
 	q.last, q.reported, q.retag, q.heard = a, true, true, now
 	p.probing = pathProbe{reportedAt: now}
 	p.dead, p.mute = false, false
+	if p.renew != nil && p.renew.test != nil && advanced {
+		// The old flow recovered before we installed its replacement.
+		s.cancelRenewal(p)
+	}
 	if s.plan != nil && s.plan.renew != nil && s.answeredAgain(s.plan.renew, now) {
 		s.plan.renew.cancel()
 	}

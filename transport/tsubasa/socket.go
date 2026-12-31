@@ -100,8 +100,16 @@ func (s *session) writePath(p *udpPath, queue <-chan outboundFrame) {
 		if d := s.drain; d != nil && d.old.paths[p.id] == p {
 			link = d.old
 		}
+		// A returning client keeps its writer. Resolve the destination
+		// under the lock so an in-flight batch keeps its original address.
+		if current := link.paths[p.id]; current != nil && current.writes.queue == queue {
+			p = current
+		}
 		if link.paths[p.id] != p || s.closed != nil && !s.ending {
 			frame.buffer.release()
+			for len(queue) > 0 {
+				(<-queue).buffer.release()
+			}
 			s.mu.Unlock()
 			return
 		}
@@ -110,7 +118,7 @@ func (s *session) writePath(p *udpPath, queue <-chan outboundFrame) {
 		n := 1 + len(queue)
 		if w := &p.writes; w.queue == queue {
 			full := p.full()
-			if full {
+			if full || p.budget.credit > trialCredit && !p.budget.active {
 				link.writable.wake()
 			}
 			if full || link.stalled&(1<<p.id) != 0 {

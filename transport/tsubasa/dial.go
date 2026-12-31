@@ -3,6 +3,7 @@ package tsubasa
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sort"
@@ -73,6 +74,9 @@ func (c *clientPeer) firstSocket(ctx context.Context) (dialedSocket, error) {
 		return dialSocket(ctx, c.dialer.Dial)
 	}
 	port := c.dialer.Port
+	if len(c.config.Ports) != 0 {
+		port = c.config.Ports[0]
+	}
 	var others []netip.AddrPort
 	if s := c.current; s != nil {
 		s.mu.Lock()
@@ -94,19 +98,36 @@ func (c *clientPeer) firstSocket(ctx context.Context) (dialedSocket, error) {
 			others = append(others, addr)
 		}
 	}
-	if len(others) == 0 {
-		return dialSocket(ctx, c.dialer.Dial)
-	}
-	result, _ := raceDials(ctx, len(others)+1, func(ctx context.Context, i int) (dialedSocket, error) {
-		if i == 0 {
-			return dialSocket(ctx, c.dialer.Dial)
+	result, _ := raceDials(ctx, len(others)+1, 1, func(ctx context.Context, i int) (dialedSocket, error) {
+		if i > 0 {
+			return c.config.dialAt(ctx, others[i-1])
 		}
-		return c.config.dialAt(ctx, others[i-1])
+		conn, err := dialSocket(ctx, c.dialer.Dial)
+		if err != nil || len(c.config.Ports) == 0 {
+			return conn, err
+		}
+		// A reload can change the allowed ports without changing the resolver.
+		at := addrPort(conn.remote)
+		if at.IsValid() && slices.Contains(c.config.Ports, at.Port()) {
+			return conn, nil
+		}
+		_ = conn.Close()
+		if !at.IsValid() {
+			return dialedSocket{}, errors.New("tsubasa: a port list requires a resolved server address")
+		}
+		ports := c.config.Ports
+		result, _ := raceDials(ctx, len(ports), 1, func(ctx context.Context, i int) (dialedSocket, error) {
+			return c.config.dialAt(ctx, netip.AddrPortFrom(at.Addr(), ports[i]))
+		}, func(conn dialedSocket) { _ = conn.Close() })
+		return result.value, result.err
 	}, func(conn dialedSocket) { _ = conn.Close() })
 	return result.value, result.err
 }
 
 func (c Config) endpoints(server netip.AddrPort, ports []uint16) []netip.AddrPort {
+	if len(c.Ports) != 0 {
+		ports = c.Ports
+	}
 	out := make([]netip.AddrPort, 0, len(ports))
 	seen := make(map[netip.AddrPort]bool)
 	add := func(addr netip.AddrPort) {
@@ -159,7 +180,7 @@ func (c *clientPeer) candidates(server netip.AddrPort) []netip.AddrPort {
 		}
 		hosts[p.Addr()] = true
 	}
-	n := min(4*len(hosts), 8)
+	n := min(max(4*len(hosts), len(c.config.Ports)), 8)
 	addrs := make([]netip.AddrPort, n)
 	step := max(1, len(places)/n)
 	for i := range addrs {
@@ -170,18 +191,18 @@ func (c *clientPeer) candidates(server netip.AddrPort) []netip.AddrPort {
 
 // Native handshakes can span ports. A different source IP needs its own
 // key exchange and its own evidence that long pieces can get through.
-type nativeRoute struct {
+type ipRoute struct {
 	server, local netip.Addr
 }
 
-func (r nativeRoute) valid() bool {
+func (r ipRoute) valid() bool {
 	return r.server.IsValid() && !r.server.IsUnspecified() && r.local.IsValid() && !r.local.IsUnspecified()
 }
 
 type dialFlow struct {
 	dialedSocket
 	addr           netip.AddrPort
-	route          nativeRoute
+	route          ipRoute
 	index, answers int
 	writing        bool
 	stop           func() bool
@@ -195,7 +216,7 @@ type dialReply struct {
 
 type dialAttempt struct {
 	*clientExchange
-	route  nativeRoute
+	route  ipRoute
 	ports  int
 	retry  bool
 	sentAt time.Time
@@ -337,7 +358,7 @@ func (g *dialGroup) start(ctx context.Context, f *dialFlow) {
 		return
 	}
 	f.stop = contextutils.AfterFunc(ctx, func() { _ = f.Close() })
-	f.route = nativeRoute{server: f.addr.Addr(), local: addrPort(f.LocalAddr()).Addr()}
+	f.route = ipRoute{server: f.addr.Addr(), local: addrPort(f.LocalAddr()).Addr()}
 	g.flows[f.index] = f
 	g.workers.Add(1)
 	go func() {
@@ -365,7 +386,7 @@ func (g *dialGroup) close() {
 	g.workers.Wait()
 }
 
-func (g *dialGroup) best(route nativeRoute) []*dialFlow {
+func (g *dialGroup) best(route ipRoute) []*dialFlow {
 	var list []*dialFlow
 	for _, f := range g.flows {
 		if f != nil && f.route == route && f.answers >= 0 {
@@ -386,7 +407,7 @@ func (g *dialGroup) wrote(r dialReply) {
 
 // Interrupt only the readers on sockets we may reuse. A write interrupted
 // by a deadline could leave the proxy connection unusable.
-func (g *dialGroup) keep(route nativeRoute, count int) ([]*dialFlow, error) {
+func (g *dialGroup) keep(route ipRoute, count int) ([]*dialFlow, error) {
 	g.cancel()
 	// An answer can arrive before the last packet of a flight has been
 	// written. Only wait if every answering socket is still writing.
@@ -489,7 +510,7 @@ func (g *dialGroup) exchange(ctx context.Context, c *clientPeer, mode wireMode, 
 	retry := time.Now()
 	var askAt time.Time
 	var asked []bool
-	var round map[nativeRoute]*dialAttempt
+	var round map[ipRoute]*dialAttempt
 	var firstRound bool
 	timer := time.NewTimer(0)
 	defer timer.Stop()
@@ -515,7 +536,7 @@ func (g *dialGroup) exchange(ctx context.Context, c *clientPeer, mode wireMode, 
 				retry = now.Add(invited.delay(now))
 			}
 			firstRound = len(attempts) == 0
-			round = make(map[nativeRoute]*dialAttempt)
+			round = make(map[ipRoute]*dialAttempt)
 			asked, askAt = make([]bool, len(g.flows)), now
 		}
 		if !askAt.IsZero() && !now.Before(askAt) && len(g.replies) == 0 {

@@ -26,6 +26,7 @@ type quicFlow struct {
 	dialedSocket
 	history *lookHistory
 	visit   *siteHello
+	choice  flowChoice
 	id      [quicCIDSize]byte
 	mu      sync.Mutex
 	tries   int
@@ -35,20 +36,40 @@ type quicFlow struct {
 	held    [][]byte
 }
 
-func (p *pathPlan) joinQUIC(ctx context.Context, conn dialedSocket, w *wire, id byte) (net.PacketConn, error) {
-	stop := contextutils.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
+func (p *pathPlan) joinHello(w *wire, id byte) (*clientExchange, error) {
 	x, err := w.credentials.initiate(quic, p.peer.config.capabilities())
 	if err != nil {
-		return conn.PacketConn, err
+		return nil, err
 	}
-	index := p.siteIndex
+	x.oneKey, x.returning = w.peerCaps&capTwoKeys == 0, w.peerCaps&capBack != 0
+	x.join = append(be.AppendUint32(nil, w.id), id)
+	if x.returning {
+		x.join = append(x.join, joinReturning)
+	}
+	return x, nil
+}
+
+func (p *pathPlan) flowSite(w *wire, id byte, offset int) siteChoice {
+	index := p.siteIndex + offset
 	if w.peerCaps&capElsewhere != 0 {
 		index += int(id)
 	}
-	name := p.peer.siteFor(p.server, index, false).name
-	x.oneKey, x.returning = w.peerCaps&capTwoKeys == 0, w.peerCaps&capBack != 0
-	x.join = append(be.AppendUint32(nil, w.id), id)
+	return p.peer.siteFor(p.server, index, false)
+}
+
+func (x *clientExchange) returnID(w *wire, id byte) [quicCIDSize]byte {
+	return w.flowID(w.id, id, expand(w.psk, "tsubasa quic flow|", quicFlowSize, x.priv.PublicKey().Bytes()))
+}
+
+func (p *pathPlan) joinQUIC(ctx context.Context, conn dialedSocket, w *wire, id byte) (net.PacketConn, error) {
+	stop := contextutils.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	x, err := p.joinHello(w, id)
+	if err != nil {
+		return conn.PacketConn, err
+	}
+	choice := p.peer.chooseFlow(conn, p.flowSite(w, id, 0), id != 0, "", "")
+	name := choice.name
 	v := p.peer.look.sent(addrPort(conn.remote), name)
 	if !x.returning {
 		reply, err := x.quicHandshake(ctx, conn, name, nil, 2*p.trip+quicRetry)
@@ -57,7 +78,6 @@ func (p *pathPlan) joinQUIC(ctx context.Context, conn dialedSocket, w *wire, id 
 		}
 		return conn.PacketConn, err
 	}
-	x.join = append(x.join, joinReturning)
 	f, err := x.newFlight(name)
 	if err != nil {
 		return conn.PacketConn, err
@@ -65,8 +85,7 @@ func (p *pathPlan) joinQUIC(ctx context.Context, conn dialedSocket, w *wire, id 
 	if err := f.send(conn); err != nil {
 		return conn.PacketConn, err
 	}
-	flow := w.flowID(w.id, id, expand(w.psk, "tsubasa quic flow|", quicFlowSize, x.priv.PublicKey().Bytes()))
-	return &quicFlow{dialedSocket: conn, flight: f, id: flow, history: &p.peer.look, visit: v}, nil
+	return &quicFlow{dialedSocket: conn, flight: f, id: x.returnID(w, id), history: &p.peer.look, visit: v, choice: choice}, nil
 }
 
 // Serialize early data with the reader's retries and final flight.

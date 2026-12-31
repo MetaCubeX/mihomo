@@ -43,6 +43,7 @@ type outboundFrame struct {
 	sealed    bool
 	filler    bool
 	measuring bool
+	witness   bool // one of the final questions on a stalled flow
 }
 
 type session struct {
@@ -84,7 +85,8 @@ type linkState struct {
 	sites      [maxPaths]string
 	siteIndex  int
 	rest       restingFlows
-	returning  [maxPaths]netip.AddrPort
+	returning  [maxPaths][]netip.AddrPort
+	credits    [maxPaths]uint16
 	greeting   int
 	wire       *wire
 	out        chan outboundFrame
@@ -105,6 +107,7 @@ type linkState struct {
 	baseMTU             int
 	peerMTU             int
 	pathMTU             int
+	warming             bool
 	savedPaths          [maxPaths]*pathHint
 	avoidLow, avoidHigh int
 	kem                 *kemExchange
@@ -195,10 +198,20 @@ func (s *session) maxWireSize() int {
 	return mtu
 }
 
-func (s *session) wireSize() int {
-	mtu := s.maxWireSize()
+// An existing symbol can still arrive above the temporary QUIC size
+// used to start a new flow. Only the measured limit rules out a repair.
+func (s *session) deliveryMTU() int {
+	mtu := s.negotiatedMTU()
 	if s.pathMTU > 0 {
 		mtu = min(mtu, s.pathMTU)
+	}
+	return mtu
+}
+
+func (s *session) wireSize() int {
+	mtu := s.deliveryMTU()
+	if s.warming || s.wire.mode == quic && s.wire.client {
+		mtu = min(mtu, initialSize)
 	}
 	return mtu
 }
@@ -245,7 +258,7 @@ func (s *session) shutdown(err error) {
 	s.buffers = packetBuffers{}
 	s.finishDrain()
 	if s.plan != nil {
-		s.plan.cancel()
+		s.stopPlan()
 	}
 	close(s.done)
 	for _, m := range s.muxes {
@@ -371,8 +384,12 @@ func (s *session) dispatch(link *session) {
 		}
 		if p == nil {
 			p = link.pickPath()
+			if p == nil && frame.filler {
+				// Credit reserves room for reports and declarations.
+				p = link.paths[link.steady]
+			}
 		}
-		if p == nil || p.full() {
+		if p == nil || p.full() || !frame.filler && p.spent() {
 			link.out <- frame
 			continue
 		}
@@ -438,12 +455,24 @@ func (s *session) prepare(dst []byte, p *udpPath, frame outboundFrame) []byte {
 	}
 	stream := kind == frameStream || kind == frameShortStream
 	p.tx.sent(n, size, now.Sub(s.epoch), now, stream, frame.filler)
+	if frame.witness && p.renew != nil && p.renew.test != nil {
+		p.renew.test.sent = append(p.renew.test.sent, n)
+		s.reschedule()
+	}
+	if p.budget.credit != 0 {
+		s.reschedule()
+	}
 	if s.along != nil && !s.along.encoder.last.IsZero() {
 		d := &s.along.paths[p.id]
 		if *d == nil {
 			*d = &datagramLoss{}
 		}
 		(*d).send(n, now)
+		if frame.measuring {
+			// A size probe can be lost by design. Start the FEC loss
+			// sample after it, using the actual send order on this path.
+			(*d).through = n
+		}
 	}
 	if kind == frameKeepalive {
 		p.probeQueued = false
@@ -452,6 +481,7 @@ func (s *session) prepare(dst []byte, p *udpPath, frame outboundFrame) []byte {
 		s.noteSend(p, now, size, frame.data[0]&flagWantReport != 0)
 	}
 	if carriesTraffic(kind) && !frame.filler {
+		p.budget.active = true
 		if s.plan != nil {
 			s.plan.lastSent = now
 		}
@@ -601,7 +631,6 @@ func (s *session) receivePacket(packet receivedPacket, listener net.PacketConn) 
 		if path == 0 {
 			s.remote = remote
 		}
-		s.probe(p)
 	}
 	if p == nil {
 		return false
@@ -650,6 +679,7 @@ func (s *session) receivePacket(packet receivedPacket, listener net.PacketConn) 
 		traffic = streamTraffic(kind, body)
 	}
 	if traffic {
+		p.budget.active = true
 		p.lastData = now
 		s.traffic(now)
 	}

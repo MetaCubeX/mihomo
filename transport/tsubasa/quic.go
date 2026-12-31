@@ -18,7 +18,7 @@ const (
 
 	maxInitials    = 1024
 	maxInitialHeld = 8
-	maxInitialSize = 9000
+	maxInitialSize = 1500 // limit retained fragments, not the site's reply
 	initialLife    = 2 * handshakeTimeout
 	initialResend  = 100 * time.Millisecond
 )
@@ -41,19 +41,26 @@ type quicRequest struct {
 	pending         [][]byte
 }
 
-// Once a flight has been answered, keep the answer for retransmissions.
-// Under pressure only an unanswered flight can lose its place.
+// Prefer unanswered flights for eviction. Even a cache full of replies
+// must leave room for a new handshake.
 func (s *Server) sweepInitials(now time.Time, makeRoom bool) {
-	var oldest string
-	var first time.Time
+	var oldest, unanswered string
 	for key, r := range s.initials {
 		if now.Sub(r.created) >= initialLife {
 			delete(s.initials, key)
-		} else if makeRoom && len(r.answer) == 0 && (first.IsZero() || r.created.Before(first)) {
-			oldest, first = key, r.created
+		} else if makeRoom {
+			if oldest == "" || r.created.Before(s.initials[oldest].created) {
+				oldest = key
+			}
+			if len(r.answer) == 0 && (unanswered == "" || r.created.Before(s.initials[unanswered].created)) {
+				unanswered = key
+			}
 		}
 	}
-	if makeRoom && len(s.initials) >= maxInitials && oldest != "" {
+	if makeRoom && len(s.initials) >= maxInitials {
+		if unanswered != "" {
+			oldest = unanswered
+		}
 		delete(s.initials, oldest)
 	}
 	for id, at := range s.issued {
@@ -110,7 +117,8 @@ func (e *endpoint) handleInitial(b []byte, addr net.Addr) {
 		e.handshakeMu.Unlock()
 		return
 	}
-	allowed := e.trials.allow(now) || e.accepts(e.known[addrPort(addr)])
+	search := e.trials.allow(trialInitial, now)
+	allowed := search || e.accepts(e.known[addrPort(addr)])
 	if !initial || !allowed {
 		r := e.initials[key]
 		ours := r != nil && r.identity != nil && now.Sub(r.created) < initialLife
@@ -123,7 +131,12 @@ func (e *endpoint) handleInitial(b []byte, addr net.Addr) {
 		e.forwardSite(addr, "", start, b)
 		return
 	}
-	result := e.offerInitial(key, p, b, addr, now)
+	result := e.offerInitial(key, p, b, addr, now, search)
+	// Include reassembly, failed or refused hellos and incomplete flights.
+	// A cached answer is cheap even when the resend timer suppresses it.
+	if r := e.initials[key]; search && (r == nil || len(r.answer) == 0) {
+		e.trials.charge(trialInitial, now, time.Now())
+	}
 	e.handshakeMu.Unlock()
 	if result.refused != nil {
 		e.notifyRefusal(result.refused, addr)
@@ -149,7 +162,7 @@ type initialResult struct {
 
 // offerInitial runs under handshakeMu. Once a flight is classified, repeats
 // go to the same destination without another key search.
-func (e *endpoint) offerInitial(key string, p longPacket, b []byte, addr net.Addr, now time.Time) initialResult {
+func (e *endpoint) offerInitial(key string, p longPacket, b []byte, addr net.Addr, now time.Time, search bool) initialResult {
 	r := e.initials[key]
 	if r != nil && now.Sub(r.created) >= initialLife {
 		delete(e.initials, key)
@@ -158,9 +171,6 @@ func (e *endpoint) offerInitial(key string, p longPacket, b []byte, addr net.Add
 	if r == nil {
 		if len(e.initials) >= maxInitials {
 			e.sweepInitials(now, true)
-			if len(e.initials) >= maxInitials {
-				return initialResult{}
-			}
 		}
 		r = &quicRequest{created: now, stream: new(cryptoStream)}
 		e.initials[key] = r
@@ -193,15 +203,20 @@ func (e *endpoint) offerInitial(key string, p longPacket, b []byte, addr net.Add
 		ek, pub := client.share[:mlkem.EncapsulationKeySize768], client.share[mlkem.EncapsulationKeySize768:]
 		aad := append(bytes.Clone(pub), ek...)
 		var payload []byte
-		keys, complete := e.tryKeys(addr, now, func(k *credentials) bool {
+		try := func(k *credentials) bool {
 			var err error
 			payload, err = decryptHello(k.handshakeKey(pub, nil, true), client.payload, aad)
 			return err == nil
-		})
-		if !complete {
-			// Trying only the previous key cannot rule out another credential.
-			delete(e.initials, key)
-			return initialResult{}
+		}
+		from := addrPort(addr)
+		keys := e.known[from]
+		if !e.accepts(keys) || !try(keys) {
+			if !search {
+				// The previous key alone cannot rule out another credential.
+				delete(e.initials, key)
+				return initialResult{}
+			}
+			keys = e.searchKeys(from, keys, try)
 		}
 		// A refusal, replay or stale path can authenticate without earning
 		// a reply. Never send these flights to the public site.
@@ -217,8 +232,6 @@ func (e *endpoint) offerInitial(key string, p longPacket, b []byte, addr net.Add
 			r.stream, r.pending = nil, nil
 			return result
 		}
-	} else {
-		e.trials.charge(now, time.Now())
 	}
 	held := append(r.pending, b)
 	r.stream, r.pending = nil, nil
@@ -289,8 +302,6 @@ func (e *endpoint) answerQUIC(request *quicRequest, p longPacket, ch tlsHello, p
 		if !back && previous == nil {
 			return nil
 		}
-	} else if e.full() {
-		return nil
 	}
 	var resp *response
 	if err == errVersion {
@@ -315,7 +326,7 @@ func (e *endpoint) answerQUIC(request *quicRequest, p longPacket, ch tlsHello, p
 			previous.mu.Lock()
 			if previous.closed == nil && previous.wire.id == id {
 				resp.fields.here[0] = joinPresent
-				previous.returning[path] = addrPort(addr)
+				previous.rememberReturn(path, addrPort(addr))
 			}
 			previous.mu.Unlock()
 		}

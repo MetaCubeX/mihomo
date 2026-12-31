@@ -13,7 +13,10 @@ import (
 	"github.com/metacubex/mihomo/common/contextutils"
 )
 
-var errHandshakeTimeout = errors.New("tsubasa: handshake timed out")
+var (
+	errHandshakeTimeout = errors.New("tsubasa: handshake timed out")
+	errNoPathDialer     = errors.New("tsubasa: a port list requires a path dialer")
+)
 
 // DialFunc returns a dedicated UDP socket and the server address for WriteTo.
 // A replacement session calls it again to resolve the server afresh.
@@ -60,6 +63,7 @@ func (c *Config) validateClient() error {
 		return errors.New("tsubasa: users and peers are only supported on the server")
 	}
 	// Path discovery and calibration keep using these after a reload.
+	c.Ports = append([]uint16(nil), c.Ports...)
 	c.Also = append([]netip.AddrPort(nil), c.Also...)
 	c.Calibration.Sizes = append([]int(nil), c.Calibration.Sizes...)
 	return nil
@@ -72,6 +76,9 @@ func NewClient(config Config, servers []ServerDialer) (*Client, error) {
 	}
 	if len(servers) == 0 {
 		return nil, errors.New("tsubasa: missing server")
+	}
+	if len(config.Ports) != 0 && config.DialPath == nil {
+		return nil, errNoPathDialer
 	}
 	c := &Client{
 		peers:    make([]*clientPeer, len(servers)),
@@ -105,6 +112,9 @@ func (c *Client) UpdateConfig(ctx context.Context, config Config) error {
 	}
 	if config.DialPath == nil {
 		config.DialPath = c.config.DialPath
+		if len(config.Ports) != 0 && config.DialPath == nil {
+			return errNoPathDialer
+		}
 	}
 	peers := make([]*clientPeer, len(c.peers))
 	for i, p := range c.peers {

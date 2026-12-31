@@ -3,6 +3,7 @@ package tsubasa
 import (
 	"bytes"
 	"encoding/hex"
+	"strconv"
 	"testing"
 	"time"
 
@@ -172,6 +173,21 @@ func TestInitialRetransmit(t *testing.T) {
 	if got := r.reply(now.Add(100 * time.Millisecond)); len(got) != 1 || got[0][0] != 1 || r.budget != 0 {
 		t.Fatal("retransmit did not respect the remaining amplification budget")
 	}
+	s := &Server{initials: make(map[string]*quicRequest)}
+	for i := 0; i < maxInitials; i++ {
+		s.initials[strconv.Itoa(i)] = &quicRequest{created: now, answer: r.answer}
+	}
+	s.initials["0"].created = now.Add(-time.Second)
+	s.initials["1"].answer = nil
+	s.sweepInitials(now, true)
+	if len(s.initials) != maxInitials-1 || s.initials["1"] != nil {
+		t.Fatal("discarded a reply before an unanswered flight")
+	}
+	s.initials["1"] = &quicRequest{created: now, answer: r.answer}
+	s.sweepInitials(now, true)
+	if len(s.initials) != maxInitials-1 || s.initials["0"] != nil {
+		t.Fatal("full cache did not retire the oldest reply")
+	}
 }
 
 func TestStreamParity(t *testing.T) {
@@ -273,6 +289,35 @@ func TestSiteValidation(t *testing.T) {
 	if many.validated || len(many.serverIDs) != 4 {
 		t.Fatal("accepted more than four site IDs")
 	}
+
+	// A short site ID alone is insufficient. A Handshake can follow
+	// another packet in the same datagram, including in QUIC v2.
+	id := first[:4]
+	hs := longHeader(handshakeLong, id, nil, 64, 1)
+	hs = hs[:cap(hs)]
+	var visitor sitePath
+	visitor.received(hs)
+	if visitor.validated || !visitor.allow(initial(nil, id)[:64]) {
+		t.Fatal("expected a reply before validation")
+	}
+	visitor.received(initial(id, nil))
+	if visitor.validated {
+		t.Fatal("short site ID validated a visitor")
+	}
+	over := visitor
+	over.exceeded = true
+	over.received(hs)
+	if over.validated {
+		t.Fatal("trusted a site that exceeded its budget")
+	}
+	v2 := visitor
+	visitor.received(append(initial(id, nil), hs...))
+	hs[0] = retryPacket // QUIC v2 Handshake
+	be.PutUint32(hs[1:], quicVersion2)
+	v2.received(hs)
+	if !visitor.validated || !v2.validated {
+		t.Fatal("missing Handshake validation for short site IDs")
+	}
 }
 
 func TestTwoPhaseKEM(t *testing.T) {
@@ -349,6 +394,13 @@ func TestHandshakeReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
+	srv.trials.charge(trialInitial, now.Add(-trialBurst), now)
+	if srv.trials.allow(trialInitial, now) || !srv.trials.allow(trialRaw, now) || !srv.trials.allow(trialMasked, now) {
+		t.Fatal("failed Initial trials interfered with other handshakes")
+	}
+	if !srv.trials.allow(trialInitial, now.Add(time.Second)) {
+		t.Fatal("handshake budget did not recover")
+	}
 	if !srv.reserve(pub, now) || srv.reserve(pub, now.Add(replayLifetime-time.Second)) || !srv.reserve(pub, now.Add(replayLifetime+time.Second)) {
 		t.Fatal("incorrect handshake replay interval")
 	}
@@ -369,6 +421,12 @@ func TestHandshakeReplay(t *testing.T) {
 }
 
 func TestInvalidInputs(t *testing.T) {
+	for _, name := range []string{", ", "example.org,127.0.0.1", "a.example.org, b..example.org"} {
+		cfg := Config{Password: testPassword, Look: "quic", LookName: name}
+		if cfg.Validate() == nil {
+			t.Errorf("accepted look-name %q", name)
+		}
+	}
 	for _, addr := range []string{"", ":1", "example:0", "invalid name:80", "example:65536", "udp:bad", "[not:ip]:443", "[::1]:-1"} {
 		if checkTarget(addr) == nil {
 			t.Errorf("accepted %q", addr)

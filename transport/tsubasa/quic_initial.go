@@ -13,6 +13,7 @@ import (
 // carries the authenticated Tsubasa reply; its keys are not TLS traffic keys.
 const (
 	quicVersion          = 1
+	quicVersion2         = 0x6b3343cf
 	quicMinInitialSize   = 1200
 	quicMaxCIDSize       = 20
 	quicCIDSize          = 8
@@ -51,6 +52,7 @@ const (
 	initialPacket   = 0xc0
 	earlyPacket     = 0xd0
 	handshakeLong   = 0xe0
+	retryPacket     = 0xf0 // Handshake in QUIC v2
 )
 
 // RFC 9001 §5.2, QUIC version 1.

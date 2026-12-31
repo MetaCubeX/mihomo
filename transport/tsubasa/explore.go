@@ -18,8 +18,8 @@ func sameAddr(a, b net.Addr) bool {
 	return a != nil && b != nil && a.String() == b.String()
 }
 
-// The handshake fixes the server IP for this session. Only authenticated
-// port declarations may extend the set of destinations on that IP.
+// The handshake fixes the server IP for this session. Without an explicit
+// port list, authenticated declarations can add ports on that IP.
 type pathPlan struct {
 	hop                        rotation
 	gone, anew                 bool
@@ -30,10 +30,11 @@ type pathPlan struct {
 	cancel                     context.CancelFunc
 	dial                       DialFunc
 	server, primary, preferred netip.AddrPort
-	thirds                     nativeRoute
+	thirds                     ipRoute
 	checkThirds                byte
 	ports, spare               []uint16
 	places                     []netip.AddrPort
+	hold                       []netip.AddrPort
 	dead                       map[netip.AddrPort]bool
 	opening                    bool
 	initial, check, next, seen time.Time
@@ -74,7 +75,7 @@ func (p *pathPlan) endpoints(config Config) []netip.AddrPort {
 
 func (s *session) learnPorts(value []byte) {
 	plan := s.plan
-	if !plan.primary.IsValid() || len(value) < 2 || len(value)%2 != 0 || len(value) > 2*maxPorts {
+	if len(s.config.Ports) != 0 || !plan.primary.IsValid() || len(value) < 2 || len(value)%2 != 0 || len(value) > 2*maxPorts {
 		return
 	}
 	var ports, spare []uint16
@@ -157,7 +158,7 @@ func (s *session) startPaths(c *Client) {
 		next:    now.Add(5 * time.Second),
 	}
 	if s.wire.mode != quic && s.wire.caps&capThirds != 0 {
-		s.plan.thirds = nativeRoute{server: s.plan.primary.Addr(), local: addrPort(s.paths[0].conn.LocalAddr()).Addr()}
+		s.plan.thirds = ipRoute{server: s.plan.primary.Addr(), local: addrPort(s.paths[0].conn.LocalAddr()).Addr()}
 		if s.plan.thirds.valid() {
 			s.plan.checkThirds = thirdsReceived | thirdsDelivered
 		}
@@ -166,7 +167,19 @@ func (s *session) startPaths(c *Client) {
 	// this port. These alternatives are only for a replacement handshake.
 	s.plan.hop.schedule(now, s.config.hopInterval())
 	s.plan.hop.latest = now
-	if len(s.wire.spare) > 0 && s.plan.primary.IsValid() && s.config.DialPath != nil {
+	carry := byte(s.config.Paths)
+	s.plan.hold = s.config.Also
+	if len(s.config.Ports) != 0 {
+		s.paths[0].heldFor = s.plan.primary
+		s.plan.ports = s.config.Ports
+		s.plan.places = s.plan.endpoints(s.config)
+		s.plan.hold = slices.Clone(s.config.Also)
+		for _, port := range s.config.Ports {
+			s.plan.hold = append(s.plan.hold, netip.AddrPortFrom(s.plan.server.Addr(), port))
+		}
+		s.limit = s.config.Paths
+		carry |= carryFew
+	} else if len(s.wire.spare) > 0 && s.plan.primary.IsValid() && s.config.DialPath != nil {
 		s.plan.ports = []uint16{s.plan.primary.Port()}
 		s.plan.spare = s.wire.spare
 		s.plan.places = s.plan.endpoints(s.config)
@@ -180,8 +193,11 @@ func (s *session) startPaths(c *Client) {
 	if s.cal.known || s.baseMTU < s.config.MTU {
 		s.announceSizes()
 	}
-	s.declare(fieldCarry, []byte{byte(s.config.Paths)})
+	s.declare(fieldCarry, []byte{carry})
 	s.requestReports()
+	if s.canRenewFlows() {
+		s.setCredit(0, s.paths[0].choice.credit)
+	}
 	for _, p := range s.paths {
 		if p != nil {
 			s.probe(p)
@@ -216,10 +232,14 @@ func (s *session) readPath(p *udpPath, w *wire) {
 }
 
 func (s *session) removePath(p *udpPath) {
+	s.cancelRenewal(p)
 	p.stopWriter()
 	h := p.hint()
 	s.savedPaths[p.id] = &h
 	s.paths[p.id] = nil
+	if s.plan != nil && s.rest.pending&(1<<p.id) == 0 {
+		s.setCredit(p.id, 0)
+	}
 	if s.plan != nil && s.plan.trial == p.id {
 		s.plan.trial = 0
 	}
@@ -289,16 +309,24 @@ func (p *pathPlan) draw(filter netip.AddrPort) netip.AddrPort {
 	return choices[randv2.IntN(len(choices))]
 }
 
-// Reserve one flow for each additional address, independently of trials.
+// Reserve one flow per additional address and per configured server port.
 func (s *session) holdAddress(free int) bool {
 	plan := s.plan
-	for _, addr := range s.config.Also {
-		if addr == plan.primary || addr.Addr() == plan.server.Addr() && (addr.Port() == 0 || addr == plan.server) {
+	for _, addr := range plan.hold {
+		if addr.Addr() == plan.server.Addr() && addr.Port() == 0 {
 			continue
 		}
 		found := false
 		for _, p := range s.paths {
-			if p != nil && p.kept && addrPort(p.remote).Addr() == addr.Addr() {
+			if p == nil {
+				continue
+			}
+			at := p.heldFor
+			if !at.IsValid() {
+				at = addrPort(p.remote)
+			}
+			if at.Addr() == addr.Addr() && (addr.Port() == 0 || addr == at) {
+				p.heldFor = at
 				found = true
 				break
 			}
@@ -312,7 +340,7 @@ func (s *session) holdAddress(free int) bool {
 		}
 		if free < 0 {
 			for i, p := range s.paths {
-				if i != 0 && byte(i) != plan.trial && p != nil && p.dead && !p.kept {
+				if i != 0 && byte(i) != plan.trial && p != nil && p.dead && !p.heldFor.IsValid() {
 					free = i
 					break
 				}
@@ -396,16 +424,39 @@ func (s *session) explore(now, next time.Time, busy bool) time.Time {
 	if len(plan.places) == 0 && len(plan.ports) > 0 {
 		plan.places = plan.endpoints(s.config)
 	}
-	if count < s.config.Paths && free >= 0 {
+	if free >= 0 && count < max(s.config.Paths, len(s.config.Ports)) {
 		if now.Before(plan.initial) {
 			return earlier(next, plan.initial)
 		}
-		target := plan.primary
-		if len(plan.places) > 0 && !slices.Contains(plan.places, target) {
-			target = plan.places[0]
+		if len(s.config.Ports) != 0 && s.holdAddress(free) {
+			return next
 		}
-		s.dialPath(byte(free), target, pathInitial)
-		return next
+		if count < s.config.Paths {
+			target := plan.primary
+			if len(plan.places) > 0 && !slices.Contains(plan.places, target) {
+				target = plan.places[0]
+			}
+			s.dialPath(byte(free), target, pathInitial)
+			return next
+		}
+	}
+	// Keep the carrying flow available while a separate one tries the
+	// remaining names. Do not allocate a second scout to the same endpoint.
+	if p := s.paths[0]; busy && free >= 0 && p != nil && p.choice.explore && p.choice.credit > trialCredit {
+		found := false
+		for _, other := range s.paths[1:] {
+			if other != nil && (sameAddr(other.remote, p.remote) || other.budget.credit == trialCredit) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			if now.Before(plan.initial) {
+				return earlier(next, plan.initial)
+			}
+			s.dialPath(byte(free), addrPort(p.remote), pathHeld)
+			return next
+		}
 	}
 	if !busy || s.config.DialPath == nil || len(plan.places) < 2 || s.silent(now) {
 		return next
@@ -457,10 +508,14 @@ func (s *session) explore(now, next time.Time, busy bool) time.Time {
 		} else if used {
 			preferred = addr
 		}
-		if p.kept {
+		if used && (p.renew != nil || p.choice.credit > trialCredit && p.choice.credit < longFlowPackets) {
+			// A short-lived flow is already looking for a replacement.
+			return next
+		}
+		if p.heldFor.IsValid() && i != 0 {
 			kept++
 		}
-		if i == 0 || used || p.kept && !p.dead || p.incoming(latest, 30*time.Second) {
+		if i == 0 || used || p.heldFor.IsValid() && !p.dead || p.incoming(latest, 30*time.Second) {
 			continue
 		}
 		cost := 2.
@@ -513,18 +568,25 @@ func (s *session) dialPath(id byte, target netip.AddrPort, purpose pathPurpose) 
 	go s.openPath(id, target, purpose, s.plan, s.wire, s.config)
 }
 
+func (p *pathPlan) dialTarget(ctx context.Context, config Config, target netip.AddrPort) (dialedSocket, error) {
+	if config.DialPath != nil && target.IsValid() {
+		return config.dialAt(ctx, target)
+	}
+	conn, err := dialSocket(ctx, p.dial)
+	if err == nil && target.IsValid() && addrPort(conn.remote) != target {
+		// A new DNS answer requires a new session.
+		_ = conn.Close()
+		return dialedSocket{}, errSessionClosed
+	}
+	return conn, err
+}
+
 func (s *session) openPath(id byte, target netip.AddrPort, purpose pathPurpose, plan *pathPlan, w *wire, config Config) {
 	defer s.workers.Done()
 	trial := purpose == pathTrial
 	ctx, cancel := context.WithTimeout(plan.ctx, handshakeTimeout)
 	defer cancel()
-	var conn dialedSocket
-	var err error
-	if config.DialPath != nil && target.IsValid() {
-		conn, err = config.dialAt(ctx, target)
-	} else {
-		conn, err = dialSocket(ctx, plan.dial)
-	}
+	conn, err := plan.dialTarget(ctx, config, target)
 	if err == nil && config.Look == "quic" {
 		conn.PacketConn, err = plan.joinQUIC(ctx, conn, w, id)
 	}
@@ -544,6 +606,8 @@ func (s *session) openPath(id byte, target netip.AddrPort, purpose pathPurpose, 
 				s.rest.clear(id)
 			}
 			s.reschedule()
+		} else if err != nil && len(config.Ports) != 0 {
+			plan.mark(target, true)
 		} else if err != nil {
 			for _, addr := range plan.places {
 				if addr.Addr() == target.Addr() {
@@ -569,9 +633,15 @@ func (s *session) openPath(id byte, target netip.AddrPort, purpose pathPurpose, 
 		plan.initial = now.Add(time.Duration(randv2.IntN(int(100 * time.Millisecond))))
 	}
 	p := newPath(id, conn.remote, s.baseMTU, now)
-	p.conn, p.kept = conn.PacketConn, purpose == pathHeld
+	p.conn = conn.PacketConn
+	if purpose == pathHeld {
+		p.heldFor = target
+	}
 	if flow, ok := p.conn.(*quicFlow); ok {
-		p.flow = flow.id
+		p.flow, p.choice = flow.id, flow.choice
+	}
+	if old != nil {
+		s.cancelRenewal(old)
 	}
 	if purpose == pathBack {
 		s.resumeFlow(p, now)
@@ -579,6 +649,9 @@ func (s *session) openPath(id byte, target netip.AddrPort, purpose pathPurpose, 
 		s.installPath(p, now)
 	}
 	plan.hop.latest = now
+	if s.canRenewFlows() {
+		s.setCredit(id, p.choice.credit)
+	}
 	s.probe(p)
 	s.workers.Add(1)
 	go s.readPath(p, s.wire)

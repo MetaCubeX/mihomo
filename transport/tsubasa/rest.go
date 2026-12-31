@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/metacubex/randv2"
+	"golang.org/x/exp/slices"
 )
 
 const (
@@ -20,7 +21,6 @@ const (
 // keeps the session's traffic keys, sequence numbers and replay window.
 type restingFlows struct {
 	pending  uint16
-	held     uint16
 	first    byte
 	target   [maxPaths]netip.AddrPort
 	previous [maxPaths]*udpPath
@@ -75,9 +75,6 @@ func (s *session) pauseFlows(now time.Time, mask uint16) {
 		f.pending |= 1 << id
 		f.target[id] = addrPort(p.remote)
 		f.previous[id] = p
-		if p.kept {
-			f.held |= 1 << id
-		}
 		s.removePath(p)
 		s.workers.Add(1)
 		go func(conn net.PacketConn) {
@@ -147,8 +144,7 @@ func (s *session) countAwake(n int) {
 
 func (s *session) resumeFlow(p *udpPath, now time.Time) {
 	f := &s.rest
-	bit := uint16(1) << p.id
-	p.kept = f.held&bit != 0
+	p.heldFor = f.previous[p.id].heldFor
 	s.rebind(p, f.previous[p.id], now)
 	f.clear(p.id)
 	s.lastKeep = now
@@ -158,7 +154,6 @@ func (s *session) resumeFlow(p *udpPath, now time.Time) {
 func (f *restingFlows) clear(id byte) {
 	bit := uint16(1) << id
 	f.pending &^= bit
-	f.held &^= bit
 	f.previous[id] = nil
 }
 
@@ -173,6 +168,19 @@ func (s *session) greetingSize(p *udpPath) int {
 	return s.greeting
 }
 
+// Standby handshakes can complete out of order. Do not switch the return
+// address until an authenticated packet advances the path's replay window.
+func (s *session) rememberReturn(id byte, to netip.AddrPort) {
+	list := s.returning[id]
+	if slices.Contains(list, to) {
+		return
+	}
+	if len(list) == maxStandby {
+		list = slices.Delete(list, 0, 1)
+	}
+	s.returning[id] = append(list, to)
+}
+
 // A returning flow on the same host only changes its UDP binding. The old
 // address may still be used by a writer outside the session lock.
 func (s *session) acceptPath(id byte, remote net.Addr, listener net.PacketConn, now time.Time) *udpPath {
@@ -181,22 +189,90 @@ func (s *session) acceptPath(id byte, remote net.Addr, listener net.PacketConn, 
 	p.warmup = s.wire.initialShortPackets()
 	p.conn = listener
 	to := addrPort(remote)
-	back := to.IsValid() && s.returning[id] == to
+	which := slices.Index(s.returning[id], to)
+	back := to.IsValid() && which >= 0
 	if back {
-		s.returning[id] = netip.AddrPort{}
+		s.returning[id] = slices.Delete(s.returning[id], which, which+1)
 	}
 	if back && old != nil && addrPort(old.remote).Addr() == to.Addr() {
 		s.rebind(p, old, now)
 	} else {
 		s.replacePath(p, old, now, back)
 	}
+	if !back || p.budget.credit == 0 {
+		s.probe(p)
+	}
 	return p
+}
+
+// makeRoom runs under handshakeMu, after a new session has authenticated.
+// Charge a batch of evictions to the credential holding the most sessions.
+// Two IDs can still point to the same session while an old link drains.
+func (s *Server) makeRoom(limit int) {
+	s.mu.RLock()
+	if len(s.sessions) < limit {
+		s.mu.RUnlock()
+		return
+	}
+	counts := make(map[*credentials]int)
+	var owner *credentials
+	total := 0
+	for id, link := range s.sessions {
+		if link.wire.id == id {
+			total++
+			counts[link.identity]++
+			if counts[link.identity] > counts[owner] {
+				owner = link.identity
+			}
+		}
+	}
+	if total < limit {
+		s.mu.RUnlock()
+		return
+	}
+	type candidate struct {
+		link   *session
+		unused bool
+		last   time.Time
+	}
+	list := make([]candidate, 0, counts[owner])
+	for id, link := range s.sessions {
+		if link.wire.id == id && link.identity == owner {
+			list = append(list, candidate{link: link})
+		}
+	}
+	s.mu.RUnlock()
+	for i, entry := range list {
+		link := entry.link
+		link.mu.Lock()
+		list[i].unused = link.closed != nil || link.lastTraffic.IsZero() && len(link.muxes) == 0
+		list[i].last = link.lastRead
+		link.mu.Unlock()
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].unused != list[j].unused {
+			return list[i].unused
+		}
+		return list[i].last.Before(list[j].last)
+	})
+	for _, entry := range list[:min(len(list), limit/16+1)] {
+		link := entry.link
+		link.mu.Lock()
+		s.mu.Lock()
+		delete(s.sessions, link.wire.id)
+		s.mu.Unlock()
+		link.shutdown(errSessionClosed)
+		link.mu.Unlock()
+	}
+	s.mu.Lock()
+	s.refreshSites()
+	s.mu.Unlock()
 }
 
 // Retain the most recently active sleeping sessions. The handshake lock
 // keeps session IDs stable, but no server map lock is held while taking a
 // session lock.
-func (s *Server) trimResting(now time.Time, full bool) {
+func (s *Server) trimResting(now time.Time) {
 	type sleeper struct {
 		link *session
 		last time.Time
@@ -212,9 +288,7 @@ func (s *Server) trimResting(now time.Time, full bool) {
 	s.mu.RUnlock()
 	var asleep []sleeper
 	for _, link := range links {
-		if full {
-			link.mu.Lock()
-		} else if !link.mu.TryLock() {
+		if !link.mu.TryLock() {
 			continue
 		}
 		if link.closed == nil && link.resting(now) {
@@ -230,14 +304,11 @@ func (s *Server) trimResting(now time.Time, full bool) {
 		return
 	}
 	sort.Slice(asleep, func(i, j int) bool { return asleep[i].last.After(asleep[j].last) })
-	keep := len(asleep) / 2
-	if !full {
-		budget := int64(64 << 20)
-		keep = 0
-		for keep < len(asleep) && asleep[keep].cost <= budget {
-			budget -= asleep[keep].cost
-			keep++
-		}
+	budget := int64(64 << 20)
+	keep := 0
+	for keep < len(asleep) && asleep[keep].cost <= budget {
+		budget -= asleep[keep].cost
+		keep++
 	}
 	for _, entry := range asleep[keep:] {
 		link := entry.link
@@ -253,9 +324,21 @@ func (s *Server) trimResting(now time.Time, full bool) {
 }
 
 func (s *session) rebind(p, old *udpPath, now time.Time) {
-	old.stopWriter()
+	if s.server != nil {
+		// An authenticated return can overtake replies still waiting for
+		// their packet numbers. They belong on the new return address.
+		p.writes, old.writes = old.writes, pathWriter{}
+	} else {
+		old.stopWriter()
+	}
 	p.pathMetrics = old.pathMetrics
 	p.probeQueued = false
+	p.dead, p.mute = false, false
+	p.probing = pathProbe{reportedAt: now}
+	p.tx.ackedBytes, p.tx.oldest = p.tx.sentBytes, 0
+	p.tx.late = 0
+	p.rx.loss.packets = 0
+	s.beginFlow(p)
 	p.mtu.requeue(now)
 	s.savedPaths[p.id] = nil
 	s.paths[p.id] = p

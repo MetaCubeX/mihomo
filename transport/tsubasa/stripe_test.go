@@ -221,6 +221,31 @@ func TestStreamKeepalive(t *testing.T) {
 	if m.tx.ping {
 		t.Fatal("no open streams")
 	}
+
+	m.wire.peerCaps = capBack
+	m.main = measuredLane(0, now, 40*time.Millisecond, 2e6)
+	m.lanes[0] = m.main
+	c := m.newStream(3)
+	c.expectReply(true)
+	if d := m.timers(now, later); d != now.Add(replyProbeRounds*m.timeout()) {
+		t.Fatal("missing response probe", d)
+	}
+	c.expectReply(false)
+	m.tx.lastReceived = now.Add(time.Second)
+	m.tx.expectMore(initialSize, false)
+	due = m.tx.lastReceived.Add(m.timeout())
+	if m.timers(now, later) != due || m.tx.ping {
+		t.Fatal("full response did not shorten the probe interval")
+	}
+	m.timers(due, later)
+	if !m.tx.ping || m.tx.probeIn != 2 {
+		t.Fatal("missing probe or backoff after a stalled response")
+	}
+	m.tx.ping = false
+	m.tx.expectMore(initialSize, true)
+	if m.timers(later, later) != later || m.tx.ping {
+		t.Fatal("probed a completed response")
+	}
 }
 
 func TestStripeLoss(t *testing.T) {

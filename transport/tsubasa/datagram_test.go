@@ -203,6 +203,9 @@ func TestDatagramNack(t *testing.T) {
 	if n == 0 || len(s.out) != n || enc.tokens != float64(maxRepairTokens-n) {
 		t.Fatal("duplicate request or incorrect charge")
 	}
+	if len(enc.repairs) != 0 {
+		t.Fatal("a repair of an older source counted towards tail protection")
+	}
 	for len(s.out) > 0 {
 		frame := (<-s.out).data
 		found := dec.repair(be.Uint16(frame[1:]), be.Uint16(frame[3:]), frame[repairHeaderSize:], due)
@@ -213,6 +216,15 @@ func TestDatagramNack(t *testing.T) {
 	dec.requestMore(s, now.Add(sourceLifetime), now.Add(time.Second))
 	if len(dec.gaps) != 0 || len(dec.slots) != 0 || len(s.out) != 0 {
 		t.Fatal("held a closed window")
+	}
+	last := enc.push(make([]byte, mtuFallback), now)
+	s.pathMTU = mtuFloor
+	if enc.emitRepair(s, last, 1, 1, 1, now) || enc.first != enc.next || len(s.out) != 0 {
+		t.Fatal("retained an undeliverable repair after MTU reduction")
+	}
+	last = enc.push([]byte("next"), now)
+	if !enc.emitRepair(s, last, 1, 1, 1, now) || len(enc.repairs) != 1 {
+		t.Fatal("did not protect the new tail")
 	}
 }
 

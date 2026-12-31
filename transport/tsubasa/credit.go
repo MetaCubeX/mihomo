@@ -22,10 +22,16 @@ func (c Config) limits() streamLimits {
 	} else {
 		w.top = w.initial
 	}
-	if w.sendBuffer == 0 {
-		w.sendBuffer = streamWindow
-	}
 	return w
+}
+
+// Only TCP streams with unsent data share the default budget. An explicit
+// stream-send-buffer retains its per-stream meaning across config reloads.
+func (m *mux) sendAllowance(writers int) int {
+	if m.limits.sendBuffer != 0 {
+		return m.limits.sendBuffer
+	}
+	return max(32<<10, streamWindow/max(1, writers))
 }
 
 // Advertised credit is irrevocable. After a reduction the peer can finish
@@ -33,8 +39,8 @@ func (c Config) limits() streamLimits {
 func (m *mux) resize(limits streamLimits) {
 	previous := m.limits
 	m.limits = limits
-	if limits.sendBuffer > previous.sendBuffer {
-		for _, c := range m.streams {
+	if limits.sendBuffer != previous.sendBuffer {
+		for _, c := range m.live {
 			c.writeReady.wake()
 		}
 	}
@@ -142,8 +148,12 @@ func (c *Conn) readWindow() uint64 {
 }
 
 func (c *Conn) creditDue() bool {
-	read, window := c.progress(), c.readWindow()
-	return read+window >= c.recvMax+window/windowStep || read >= c.advertised+c.step
+	read := c.progress()
+	if read >= c.advertised+c.step {
+		return true
+	}
+	window := c.readWindow()
+	return read+window >= c.recvMax+window/windowStep
 }
 
 func (m *mux) creditIncrement(consumed uint64) uint64 {
@@ -166,8 +176,8 @@ func (m *mux) updateCredit(now time.Time) {
 	}
 	step := m.creditIncrement(m.lastConsumed)
 	m.lastConsumed = m.consumed
-	for _, c := range m.streams {
-		if c.udp || c.fin || c.readClosed {
+	for _, c := range m.live {
+		if c.high == 0 || c.udp || c.fin || c.readClosed {
 			continue
 		}
 		c.sampleReader(now, trip)

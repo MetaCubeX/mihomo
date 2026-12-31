@@ -12,6 +12,10 @@ import (
 // end so a new request need not share a download's queue or its repairs.
 func (m *mux) readyStreams(now time.Time) bool {
 	t := &m.tx
+	t.eligible = 0
+	if len(t.ready) == 0 {
+		return false
+	}
 	trip := initialRTT
 	if m.main != nil {
 		trip = max(m.main.trip(), time.Millisecond)
@@ -19,18 +23,20 @@ func (m *mux) readyStreams(now time.Time) bool {
 	trips := min(now.Sub(t.halved)/trip, 63)
 	if trips > 0 {
 		t.halved = now
+		t.busiest = 0
+		for _, c := range m.live {
+			c.age(uint64(trips))
+		}
 	}
-	for _, c := range m.streams {
-		c.age(uint64(trips))
+	share := m.sendAllowance(t.writers)
+	full := false
+	for i := 0; i < len(t.ready); {
+		c := t.ready[i]
+		t.busiest = max(t.busiest, c.recent)
 		if c.cut {
 			// A newly announced window may leave no more room to flush.
 			c.reap()
 		}
-	}
-	full := false
-	t.eligible = 0
-	for i := 0; i < len(t.ready); {
-		c := t.ready[i]
 		if c.output.Len() == 0 && c.opening == nil && !c.finPending {
 			c.listed = false
 			end := len(t.ready) - 1
@@ -38,8 +44,11 @@ func (m *mux) readyStreams(now time.Time) bool {
 			t.ready = t.ready[:end]
 			continue
 		}
-		if c.output.Len() > c.limits.sendBuffer/2 {
+		if c.output.Len() > share/2 {
 			full = true
+		}
+		if c.output.Len() < share {
+			c.writeReady.wake() // another writer may have drained or reset
 		}
 		if c.hasOutput() {
 			t.ready[t.eligible], t.ready[i] = c, t.ready[t.eligible]
@@ -106,10 +115,16 @@ func (c *Conn) appendStream(body []byte, room int, flags *memberFlags) ([]byte, 
 		body = appendInts(append(body, streamData, fin), c.id, offset, uint64(n))
 	}
 	body = c.output.take(body, n)
+	if n != 0 && c.output.Len() == 0 {
+		c.tx.writers--
+	}
 	c.written += uint64(n)
 	c.sent += uint64(n)
 	c.recent += uint64(n)
 	c.answer += uint64(n)
+	if n > 0 && c.wire.client {
+		c.expectReply(true)
+	}
 	c.unacked += n
 	if !opening {
 		flags.sent = append(flags.sent, streamReceipt{id: c.id})
@@ -222,9 +237,8 @@ func (m *mux) startTurn(now time.Time) *sendTurn {
 		m.ackFrequency(l, size)
 	}
 	t.trimDatagrams(now, size)
-	t.busiest = 0
 	full := m.readyStreams(now)
-	load := min(t.backlog, 1<<30)
+	load := min(t.backlog, maxLoad)
 	m.chooseMain(load, size, now)
 	m.widen(now, load, full)
 	return &sendTurn{mux: m, owed: m.reportSize(m.owed)}
@@ -250,7 +264,6 @@ func (turn *sendTurn) selectPacket(now time.Time, next *time.Time) (plan sendPla
 
 	// Cap the estimate used by delivery-time and rate calculations. A
 	// large number of writers can queue more than the path can measure.
-	const maxLoad = 1 << 30
 	backlog := min(t.backlog, maxLoad)
 	blocked := t.blocked()
 	waiting := !blocked && first != nil && first.recent*2 < t.busiest && first.output.Len() <= shortPackets*size
@@ -473,6 +486,10 @@ func (turn *sendTurn) nextFrame(now time.Time, next *time.Time) outboundFrame {
 	if p.lane == nil {
 		if due {
 			l := m.fastest(m.packetSize(), 1, now)
+			if l == nil && m.main != nil && !m.main.udpPath.full() {
+				// An unnumbered ACK may use the reserve after data stops.
+				l = m.main
+			}
 			if l == nil {
 				return outboundFrame{}
 			}

@@ -149,6 +149,12 @@ func TestMultipath(t *testing.T) {
 }
 
 func TestPathLimit(t *testing.T) {
+	for _, ports := range [][]uint16{{0}, {443, 443}, {1, 2, 3, 4, 5, 6, 7, 8, 9}} {
+		cfg := Config{Ports: ports, Password: testPassword}
+		if cfg.Validate() == nil {
+			t.Fatal("accepted ports", ports)
+		}
+	}
 	for _, n := range []int{-1, maxPaths + 1} {
 		cfg := Config{Paths: n, Password: testPassword}
 		if cfg.Validate() == nil {
@@ -178,7 +184,93 @@ func (p *silentPath) WriteTo(b []byte, addr net.Addr) (int, error) {
 }
 
 func TestHandshakeAlternates(t *testing.T) {
+	t.Run("look-name", func(t *testing.T) {
+		client := testPair(t, Config{Look: "quic", LookName: "a.example.org, b.example.org"}, echoHandler, nil)
+		conn := dialedSocket{newMemoryPacketConn(1), newMemoryPacketConn(443)}
+		defer conn.Close()
+		site := client.siteFor(addrPort(conn.remote), 0, true)
+		first := client.chooseFlow(conn, site, false, "", "")
+		client.lookCache.recordFlow(first, 20, false, time.Now())
+		second := client.chooseFlow(conn, site, false, "", "")
+		if first.name != "a.example.org" || second.name != "b.example.org" || second.credit != 0 {
+			t.Fatal("did not try the next configured name", first, second)
+		}
+		client.lookCache.recordFlow(second, 22, false, time.Now())
+		main := client.chooseFlow(conn, site, false, "", "")
+		probe := client.chooseFlow(conn, site, true, "", "")
+		if main.credit != 20 || probe.credit != trialCredit || probe.name == main.name {
+			t.Fatal("did not separate data and trial flows", main, probe)
+		}
+		client.lookCache.recordFlow(probe, probe.trial, true, time.Now())
+		if next := client.chooseFlow(conn, site, false, "", ""); next.name != probe.name || next.credit != 0 {
+			t.Fatal("ignored a name that outlasted the cutoff", next)
+		}
+		conn.remote = newMemoryPacketConn(8443)
+		if next := client.chooseFlow(conn, site, false, "", ""); next.name != first.name {
+			t.Fatal("applied the first port's name history to a second port", next)
+		}
+	})
 	for name, look := range map[string]string{"raw": "", "quic": "quic"} {
+		t.Run(name+"/ports", func(t *testing.T) {
+			cfg := Config{Look: look, Ports: []uint16{15301, 15302}}
+			if look != "" {
+				cfg.LookName = "a.example.org, b.example.org"
+			}
+			client := testPair(t, cfg, echoHandler, nil, 15301, 15302, 15303)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			c, err := client.DialContext(ctx, "tcp", "example.org:443")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			exchange(t, c, 1024)
+			waitPaths(t, c.session, 2, 1)
+			c.mu.Lock()
+			first, second := addrPort(c.paths[0].remote), addrPort(c.paths[1].remote)
+			ports := slices.Clone(c.plan.ports)
+			c.mu.Unlock()
+			if !slices.Equal(ports, cfg.Ports) || first == second || !slices.Contains(ports, first.Port()) || !slices.Contains(ports, second.Port()) {
+				t.Fatal(first, second, ports)
+			}
+			if look == "quic" {
+				forward := netip.MustParseAddrPort("192.0.2.10:15301")
+				c.mu.Lock()
+				r := c.plan.newFlowRenewal(forward)
+				c.mu.Unlock()
+				r.cancel()
+				if len(r.targets) != 3 || r.targets[0] != forward || !slices.Contains(r.targets, first) || !slices.Contains(r.targets, second) {
+					t.Fatal("wrong forwarding destinations", r.targets)
+				}
+			}
+			cfg.Password, cfg.Ports = testPassword, []uint16{15303}
+			if err := client.UpdateConfig(ctx, cfg); err != nil {
+				t.Fatal(err)
+			}
+			exchange(t, c, 1024)
+			c.mu.Lock()
+			at := addrPort(c.paths[0].remote)
+			c.mu.Unlock()
+			if at.Port() != 15303 {
+				t.Fatal("retained a port outside the configured set", at)
+			}
+
+			// The resolver still returns the original port. A blocked
+			// dial to the first new port must not hold up the second.
+			cfg.Ports = []uint16{15304, 15302}
+			dial := client.config.DialPath
+			cfg.DialPath = func(ctx context.Context, target netip.AddrPort) (net.PacketConn, net.Addr, error) {
+				if target.Port() == 15304 {
+					<-ctx.Done()
+					return nil, nil, ctx.Err()
+				}
+				return dial(ctx, target)
+			}
+			if err := client.UpdateConfig(ctx, cfg); err != nil {
+				t.Fatal(err)
+			}
+			exchange(t, c, 1024)
+		})
 		t.Run(name, func(t *testing.T) {
 			cfg := Config{Look: look, Also: []netip.AddrPort{
 				netip.MustParseAddrPort("192.0.2.1:15301"),
@@ -318,6 +410,9 @@ func TestReconfigureDuringHandshake(t *testing.T) {
 		connected <- c
 	}()
 	<-started
+	if err := client.UpdateConfig(ctx, Config{Password: testPassword, Ports: []uint16{0}}); err == nil || len(client.starting) == 0 {
+		t.Fatal("invalid ports interrupted the handshake")
+	}
 	if err := client.UpdateConfig(ctx, Config{Password: testPassword, Look: "quic"}); err != nil {
 		t.Fatal(err)
 	}
@@ -791,8 +886,30 @@ func TestPathRebinding(t *testing.T) {
 	if old.receive(s, rx.id, bad, a) || old.receive(s, rx.id, moved, a) || len(s.inbox.waiting) != 2 {
 		t.Fatal("damaged or replayed packet reached the session queue")
 	}
+	// The first of several completed handshakes returns while a reply
+	// is waiting for the writer. The other handshakes have sent no data.
+	s.rememberReturn(1, addrPort(b))
+	for i := 1; i < maxStandby; i++ {
+		s.rememberReturn(1, netip.AddrPortFrom(addrPort(b).Addr(), uint16(100+i)))
+	}
+	s.rememberReturn(1, netip.AddrPortFrom(addrPort(b).Addr(), 101))
+	s.mu.Lock()
+	s.paths[1].tx.measured = true
+	s.queueFrame(s.paths[1], outboundFrame{data: []byte{frameKeepalive}})
 	s.processPackets()
-	if s.paths[1].conn != b || s.paths[1].remote != b {
+	s.mu.Unlock()
+	select {
+	case <-b.packets:
+	case <-a.packets:
+		t.Error("sent a queued reply to the previous address")
+	case <-time.After(time.Second):
+		t.Error("lost a queued reply on return")
+	}
+	s.mu.Lock()
+	s.stopWriters()
+	s.mu.Unlock()
+	s.writers.Wait()
+	if s.paths[1].conn != b || s.paths[1].remote != b || !s.paths[1].tx.measured {
 		t.Fatal("late packet changed the return address")
 	}
 	if !old.receive(s, rx.id, send(), a) {
@@ -873,6 +990,26 @@ func TestStreamReports(t *testing.T) {
 		t.Fatal("saturated delay changed the clock")
 	}
 
+	// The first packet after a return asks about the previous flow.
+	// Its bitmap may arrive behind a later, ordinary path report.
+	other := s.paths[1]
+	other.budget = flowBudget{first: 1}
+	other.prior = &flowTest{sent: []uint64{0}}
+	q.sent(1, 128, now.Sub(s.epoch), now, false, true)
+	rx.add(1<<packetNumberBits|1, 128, now)
+	rx.probed = true
+	delayed := rx.appendReport(nil, 1, now, DefaultMTU, s.wire.caps)
+	q.sent(2, 512, now.Sub(s.epoch), now, true, false)
+	rx.add(1<<packetNumberBits|2, 512, now)
+	s.fields(rx.appendReport(nil, 1, now, DefaultMTU, s.wire.caps), now)
+	if other.prior == nil || !other.budget.settled {
+		t.Fatal("ordinary report discarded the pending probe")
+	}
+	s.fields(delayed, now)
+	if other.prior != nil || q.last.number != 2 {
+		t.Fatal("lost a delayed bitmap or rolled back the delivery sample")
+	}
+
 	s.wire.caps &^= capShortReport
 	last := q.last
 	s.fields(rx.appendReport(nil, 1, rx.highestAt, DefaultMTU, capShortReport), now)
@@ -928,6 +1065,50 @@ func TestPortDeclarations(t *testing.T) {
 	}
 	if !server.declarations[fieldPorts].retry.IsZero() || len(client.plan.ports) != 2 || client.plan.ports[0] != 4 {
 		t.Fatal("port version rolled back")
+	}
+
+	// Credit travels in the other direction and covers all paths at once.
+	client.wire.client = true
+	client.wire.caps = capCredit
+	client.setCredit(0, 20)
+	client.setCredit(1, trialCredit)
+	_, credit, _ := splitFrame(client.attachFields([]byte{frameKeepalive}, client.paths[0], 0, now))
+	server.fields(credit, now)
+	if server.credits[0] != 0 {
+		t.Fatal("accepted credit without negotiation")
+	}
+	server.wire.caps = capCredit
+	server.fields(credit, now)
+	_, seen, _ := splitFrame(server.attachFields([]byte{frameNone}, server.paths[0], 0, now))
+	client.fields(seen, now)
+	server.installPath(newPath(1, nil, cfg.MTU, now), now)
+	if !client.declarations[fieldCredit].retry.IsZero() || server.credits != client.credits || !server.paths[1].spent() {
+		t.Fatal("credit was not acknowledged or applied to a new path")
+	}
+	p := server.paths[0]
+	p.tx.next = 7
+	if p.spent() {
+		t.Fatal("blocked the final packet in the flow's share")
+	}
+	p.writes.pending++
+	if !p.spent() {
+		t.Fatal("did not reserve credit for queued packets")
+	}
+	p.budget.credit = minFlowPackets - 1
+	p.tx.next, p.writes.pending = 1, 0
+	if p.spent() {
+		t.Fatal("greeting left no room for data")
+	}
+	p.budget.active = true
+	if !p.spent() {
+		t.Fatal("exceeded a single-packet share")
+	}
+	client.setCredit(0, 0)
+	_, reset, _ := splitFrame(client.attachFields([]byte{frameKeepalive}, client.paths[0], 0, now))
+	server.fields(reset, now)
+	server.fields(credit, now)
+	if p.spent() || !server.paths[1].spent() {
+		t.Fatal("old credit overrode a newer declaration")
 	}
 }
 
@@ -1076,6 +1257,27 @@ func TestPathMTU(t *testing.T) {
 	if s.wireSize() != DefaultMTU || p.tx.limit != 0 {
 		t.Fatal("failed to lift size restriction")
 	}
+	// A report that no longer covers the first probe warrants one
+	// repeat, not a permanent reduction to the smallest size.
+	p.mtu = pathMTU{limit: limit, low: limit, high: DefaultMTU, final: true, confirmed: limit}
+	for i := range p.mtu.probes {
+		p.mtu.sent(uint64(i+1), limit)
+	}
+	s.checkMTU(p, reportBitmapBits+1, nil, now)
+	if !p.mtu.repeated || p.mtu.waiting || p.mtu.due != now {
+		t.Fatal("lost probe report did not trigger a retry")
+	}
+	p.tx.all = delivery{sent: 100, received: 75}
+	round(limit)
+	if p.mtu.rest != mtuRetry || p.mtu.due != now.Add(mtuRetry) {
+		t.Fatal("congested path retained a long MTU timeout")
+	}
+	now = p.mtu.due
+	round(DefaultMTU)
+	if s.wireSize() != DefaultMTU || p.mtu.guesses != 0 {
+		t.Fatal("MTU did not recover after transient loss")
+	}
+	p.tx.all = delivery{}
 
 	s.wire.caps = capShort
 	p.tx.drops = 1376
@@ -1115,34 +1317,47 @@ func TestPathMTU(t *testing.T) {
 }
 
 func TestReconnectLiveStreams(t *testing.T) {
-	var calls atomic.Int32
-	client := testPair(t, Config{}, func(network, address string, c *Conn) {
-		calls.Add(1)
-		echoHandler(network, address, c)
-	}, func(c net.PacketConn, _ net.Addr) net.PacketConn { return &silentPath{PacketConn: c} })
-	tcp, err := client.DialContext(context.Background(), "tcp", "example.org:443")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tcp.Close()
-	udp, err := client.DialContext(context.Background(), "udp", "example.org:53")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer udp.Close()
-	exchange(t, tcp, 32<<10)
-	exchange(t, udp, 512)
-	tcp.mu.Lock()
-	old := tcp.paths[0].conn.(*silentPath)
-	old.silent.Store(true)
-	tcp.mu.Unlock()
-	exchange(t, tcp, 64<<10)
-	exchange(t, udp, 1024)
-	tcp.mu.Lock()
-	changed := tcp.paths[0].conn != old
-	tcp.mu.Unlock()
-	if !changed || calls.Load() != 2 {
-		t.Fatal("did not resume both destinations on a fresh link", calls.Load())
+	for name, cfg := range map[string]Config{
+		"raw":           {},
+		"quic":          {Look: "quic"},
+		"quic-no-renew": {Look: "quic", DisableRenewFlows: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			client := testPair(t, cfg, func(network, address string, c *Conn) {
+				calls.Add(1)
+				echoHandler(network, address, c)
+			}, func(c net.PacketConn, _ net.Addr) net.PacketConn { return &silentPath{PacketConn: c} })
+			tcp, err := client.DialContext(context.Background(), "tcp", "example.org:443")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tcp.Close()
+			udp, err := client.DialContext(context.Background(), "udp", "example.org:53")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer udp.Close()
+			exchange(t, tcp, 32<<10)
+			exchange(t, udp, 512)
+			tcp.mu.Lock()
+			link := tcp.wire
+			old := tcp.paths[0].conn.(*silentPath)
+			old.silent.Store(true)
+			tcp.mu.Unlock()
+			exchange(t, tcp, 64<<10)
+			exchange(t, udp, 1024)
+			tcp.mu.Lock()
+			changed := tcp.paths[0].conn != old
+			resumed := tcp.wire == link
+			tcp.mu.Unlock()
+			if !changed || calls.Load() != 2 {
+				t.Fatal("did not resume both destinations on a fresh link", calls.Load())
+			}
+			if resumed != (cfg.Look == "quic" && !cfg.DisableRenewFlows) {
+				t.Fatal("unexpected session reuse", resumed)
+			}
+		})
 	}
 }
 

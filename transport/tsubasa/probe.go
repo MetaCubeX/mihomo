@@ -81,13 +81,7 @@ func (s *session) answerWait(p *udpPath) time.Duration {
 func (s *session) asked(p *udpPath, now time.Time) {
 	a := &p.probing
 	if a.asked == 0 {
-		var out, in direction
-		for _, q := range s.paths {
-			if q != nil {
-				out.add(p == q, q.tx.all)
-				in.add(p == q, q.rx.loss.delivery)
-			}
-		}
+		out, in := s.directions(p)
 		a.need = questions(out, in, 1e-6)
 		if !s.lastRead.IsZero() && now.Round(0).Sub(s.lastRead.Round(0)) > time.Minute {
 			a.need = min(2, a.need)
@@ -104,6 +98,16 @@ func (s *session) asked(p *udpPath, now time.Time) {
 	a.asked++
 	a.askedAt = now
 	s.reschedule()
+}
+
+func (s *session) directions(p *udpPath) (out, in direction) {
+	for _, q := range s.paths {
+		if q != nil {
+			out.add(p == q, q.tx.all)
+			in.add(p == q, q.rx.loss.delivery)
+		}
+	}
+	return
 }
 
 func worthReporting(since, every time.Duration, bytes uint64) bool {
@@ -235,6 +239,13 @@ func (s *session) silent(now time.Time) bool {
 
 func earlier(a, b time.Time) time.Time {
 	if !b.IsZero() && b.Before(a) {
+		return b
+	}
+	return a
+}
+
+func later(a, b time.Time) time.Time {
+	if b.After(a) {
 		return b
 	}
 	return a
@@ -418,12 +429,15 @@ func (s *session) maintainPaths(now, next time.Time) time.Time {
 			}
 			next = earlier(next, due)
 		}
-		if multi && !rest && !p.dead && s.doubt&(1<<i) == 0 {
+		if multi && !rest && !p.dead && s.doubt&(1<<i) == 0 && !p.saveCredit() {
 			next = s.samplePath(p, now, next, busy)
 		}
 	}
 	if s.plan != nil {
 		next = s.keepOpen(now, next)
+		if s.canRenewFlows() {
+			next = s.renewFlows(now, next)
+		}
 		next = s.renewLink(now, next)
 		next = s.explore(now, next, busy)
 	}

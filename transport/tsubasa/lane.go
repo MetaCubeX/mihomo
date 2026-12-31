@@ -183,6 +183,8 @@ func (l *lane) reportWait(now time.Time) (wait, late time.Duration) {
 
 func (l *lane) outstanding() int { return l.tx.flight() + l.writes.bytes }
 
+func (l *lane) full() bool { return l.udpPath.full() || l.spent() }
+
 func (l *lane) fits(size, windows int) bool {
 	if l.tx.rate.mode == probeRTT {
 		windows = 1
@@ -372,9 +374,15 @@ func (l *lane) demand(n int, now time.Time) {
 	l.tx.offer(n)
 }
 
+const maxLoad = 1 << 30
+
 // An idle lane with room for more data is application limited. Only offer
 // it the whole backlog if it can help finish that backlog sooner.
 func (m *mux) offer(first *lane, waiting, backlog, size int, now time.Time) {
+	if !m.longSince.IsZero() && m.mask&(m.mask-1) == 0 {
+		// A writer keeping its share full has more to give this path.
+		waiting = maxLoad
+	}
 	first.demand(waiting, now)
 	empty := m.tx.backlog == 0 && m.tx.inFlight > 0
 	for paths := m.mask; paths != 0; paths &= paths - 1 {

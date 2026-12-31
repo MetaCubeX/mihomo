@@ -155,6 +155,24 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 				"password": password,
 				"udp":      true,
 			}
+			if ports := query.Get("ports"); ports != "" {
+				list := strings.Split(ports, ",")
+				if len(list) > 8 {
+					continue
+				}
+				seen := make(map[uint64]bool)
+				for _, item := range list {
+					port, err := strconv.ParseUint(strings.TrimSpace(item), 10, 16)
+					if err != nil || port == 0 || seen[port] {
+						break
+					}
+					seen[port] = true
+				}
+				if len(seen) != len(list) {
+					continue
+				}
+				tsubasa["ports"] = ports
+			}
 			switch strings.ToLower(query.Get("obfs")) {
 			case "", "none":
 			case "tls":

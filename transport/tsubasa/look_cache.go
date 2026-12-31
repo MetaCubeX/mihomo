@@ -16,15 +16,16 @@ type lookCache struct {
 	servers map[netip.AddrPort]lookServer
 	cut     map[string]time.Time
 	thirds  map[netip.Addr]netip.Addr // server IP to the local IP that worked
+	flows   map[ipRoute]*flowHistory
 }
 
-func (c *lookCache) useThirds(route nativeRoute) bool {
+func (c *lookCache) useThirds(route ipRoute) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return route.local.IsValid() && c.thirds[route.server] == route.local
 }
 
-func (c *lookCache) setThirds(route nativeRoute, passed bool) {
+func (c *lookCache) setThirds(route ipRoute, passed bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !passed {

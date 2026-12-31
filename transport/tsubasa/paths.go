@@ -4,6 +4,7 @@ import (
 	"math"
 	"math/bits"
 	"net"
+	"net/netip"
 	"time"
 )
 
@@ -18,12 +19,15 @@ const (
 )
 
 type udpPath struct {
-	kept    bool
+	heldFor netip.AddrPort // configured endpoint represented by this path, even if its flow changes ports
 	greeted bool
 	warmup  uint8 // large packets remaining at the initial QUIC size
 	flow    [quicCIDSize]byte
 	flowAt  time.Time
-	site    string
+	budget  flowBudget
+	renew   *flowRenewal
+	prior   *flowTest
+	choice  flowChoice
 	writes  pathWriter
 	id      byte
 	conn    net.PacketConn
@@ -92,6 +96,7 @@ func (s *session) replacePath(p, old *udpPath, now time.Time, moved bool) {
 	p.rx.reportedBytes = p.rx.bytes
 	p.rx.epoch = s.epoch
 	p.tx.rtt, p.tx.deviation = s.handshakeRTT, s.handshakeRTT/2
+	s.beginFlow(p)
 	p.probing.reportedAt = now
 	s.paths[p.id] = p
 	s.doubt &^= bit
@@ -144,6 +149,11 @@ func (s *session) openPaths() (mask uint16) {
 // individual report would bypass the common evaluation interval.
 func (s *session) selectPaths() {
 	mask := s.openPaths()
+	for i, n := range s.credits {
+		if n == trialCredit {
+			mask &^= 1 << i
+		}
+	}
 	s.activePaths &= mask
 	if s.activePaths == 0 {
 		live := mask
@@ -234,7 +244,7 @@ func (s *session) choosePaths(penalty float64) uint16 {
 	n := 0
 	var live, held uint16
 	for i, p := range s.paths {
-		if p == nil || p.dead {
+		if p == nil || p.dead || p.budget.credit == trialCredit {
 			continue
 		}
 		live |= 1 << i
@@ -321,6 +331,9 @@ func (s *session) choosePaths(penalty float64) uint16 {
 }
 
 func (s *session) chooseSteady(penalty float64) byte {
+	if s.activePaths == 0 {
+		return 0
+	}
 	current := s.paths[s.steady]
 	if s.activePaths&(1<<s.steady) == 0 {
 		current = nil
@@ -397,13 +410,24 @@ func (s *session) evaluate(now time.Time) {
 // The handshake confirms the primary. On a secondary, incoming traffic
 // alone does not prove that the peer can receive our packets.
 func (p *udpPath) canSend() bool {
-	return !p.dead && !p.mute && (p.id == 0 || p.tx.reported)
+	return !p.dead && !p.mute && !p.spent() && (p.id == 0 || p.tx.reported)
 }
 
 // A full queue is temporary. Only switch away from the entire lane
 // after a report interval without progress. A socket that has answered
 // can take over even before it has accumulated enough timing samples.
 func (s *session) writablePaths(mask uint16) uint16 {
+	if mask != 0 && s.paths[s.steady] != nil && s.paths[s.steady].spent() {
+		var ready uint16
+		for i, p := range s.paths {
+			if p != nil && p.canSend() && (s.stalled|s.doubt)&(1<<i) == 0 {
+				ready |= 1 << i
+			}
+		}
+		if ready != 0 && mask&ready == 0 {
+			return ready & -ready
+		}
+	}
 	if mask&s.stalled == 0 {
 		return mask
 	}
@@ -422,7 +446,7 @@ func (s *session) datagramPaths() uint16 {
 	mask := s.writablePaths(s.activePaths)
 	for bitsLeft := mask; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
 		id := bits.TrailingZeros16(bitsLeft)
-		if s.paths[id].full() {
+		if p := s.paths[id]; p.full() || p.spent() {
 			mask &^= 1 << id
 		}
 	}
@@ -451,7 +475,7 @@ func (s *session) pickPath() *udpPath {
 	if mask&^s.doubt != 0 {
 		return s.paths[bits.TrailingZeros16(mask&^s.doubt)]
 	}
-	if p := s.paths[s.held]; p != nil && !p.full() && s.stalled&(1<<p.id) == 0 {
+	if p := s.paths[s.held]; p != nil && !p.full() && !p.spent() && s.stalled&(1<<p.id) == 0 {
 		return p
 	}
 	if mask&(1<<s.steady) != 0 {
@@ -471,7 +495,7 @@ func (s *session) streamPaths(now time.Time) (mask, doubt uint16, spread int) {
 		}
 		doubt = s.doubt
 		for i, p := range s.paths {
-			if p != nil && p.tx.measured {
+			if p != nil && p.tx.measured && p.budget.credit != trialCredit {
 				timed |= 1 << i
 				if !p.dead {
 					mask |= 1 << i
@@ -482,7 +506,7 @@ func (s *session) streamPaths(now time.Time) (mask, doubt uint16, spread int) {
 	steady := s.paths[s.steady]
 	if mask == 0 || bits.OnesCount16(timed) < 2 || !steady.dead && !steady.tx.measured {
 		mask = 1 << steady.id
-		if mask&doubt != 0 && s.paths[s.held] != nil {
+		if mask&doubt != 0 && s.paths[s.held] != nil && s.credits[s.held] != trialCredit {
 			mask = 1 << s.held
 		}
 	}

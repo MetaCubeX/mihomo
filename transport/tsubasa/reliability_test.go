@@ -126,6 +126,9 @@ func TestStreamCredit(t *testing.T) {
 	if m.sent != 0 || a.sendable() != 100 || b.sendable() != 100 {
 		t.Fatal("queued data spent credit before a path was selected")
 	}
+	if m.sendAllowance(m.tx.writers) != streamWindow/2 || m.sendAllowance(maxStreams) != 32<<10 {
+		t.Fatal("default send budget did not follow queued TCP streams")
+	}
 	ready, blocked := a.writeSignal().wait(), b.writeSignal().wait()
 	a.appendStream(nil, 1000, &memberFlags{})
 	select {
@@ -153,6 +156,14 @@ func TestStreamCredit(t *testing.T) {
 	b.receive(0, []byte("abc"), false, nil)
 	if b.contiguous != 6 || b.progress() != 0 {
 		t.Fatal("unread contiguous data advanced the receive window")
+	}
+	b.Reset(resetRejected)
+	if m.tx.writers != 1 || m.sendAllowance(m.tx.writers) != streamWindow || m.tx.backlog != a.output.Len() {
+		t.Fatal("reset kept a share of the send buffer")
+	}
+	m.resize(Config{StreamSendBuffer: 4096}.limits())
+	if m.sendAllowance(2) != 4096 {
+		t.Fatal("explicit per-stream buffer changed with the stream count")
 	}
 }
 

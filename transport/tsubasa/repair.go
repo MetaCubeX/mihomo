@@ -19,7 +19,7 @@ func (g *outputStripe) settled() bool {
 }
 
 func (t *sender) supply(g *outputStripe, target float64) {
-	if t.disableTailRepair || g.done || g.received >= len(g.sources) {
+	if t.disableTailRepair || g.done || g.received >= len(g.sources) || g.on != nil && g.on.budget.credit != 0 {
 		return
 	}
 	g.target, g.ahead = max(g.target, target), true

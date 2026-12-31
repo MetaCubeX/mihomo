@@ -20,7 +20,7 @@ const fallbackDelay = 200 * time.Millisecond
 func (c *Client) firstSession(ctx context.Context) (*session, *clientPeer, error) {
 	for backoff := fallbackDelay; ; backoff = min(2*backoff, 3200*time.Millisecond) {
 		start := c.index
-		result, _ := raceDials(ctx, len(c.peers), func(ctx context.Context, i int) (*session, error) {
+		result, _ := raceDials(ctx, len(c.peers), 1, func(ctx context.Context, i int) (*session, error) {
 			return c.peers[(start+i)%len(c.peers)].establish(ctx, nil)
 		}, (*session).discard)
 		if result.err == nil {
@@ -46,10 +46,10 @@ type dialResult[T any] struct {
 	err   error
 }
 
-// Give each candidate a head start. The second result counts the attempts
-// that took ownership of their sockets. Wait for the losers to stop before
-// the next dial can reuse their peer state.
-func raceDials[T any](ctx context.Context, n int, dial func(context.Context, int) (T, error), discard func(T)) (dialResult[T], int) {
+// Start the first group together, then stagger the remaining candidates.
+// The second result counts the attempts that took ownership of a socket.
+// Wait for the losers to stop before the next dial can reuse their peer state.
+func raceDials[T any](ctx context.Context, n, first int, dial func(context.Context, int) (T, error), discard func(T)) (dialResult[T], int) {
 	if n == 1 {
 		s, err := dial(ctx, 0)
 		return dialResult[T]{s, 0, err}, 1
@@ -74,13 +74,13 @@ func raceDials[T any](ctx context.Context, n int, dial func(context.Context, int
 		case <-ctx.Done():
 			return dialResult[T]{err: ctx.Err()}, started
 		case <-timer.C:
-			i := started
-			started++
-			pending++
-			go func() {
-				s, err := dial(ctx, i)
-				replies <- dialResult[T]{s, i, err}
-			}()
+			for end := min(n, max(started+1, first)); started < end; started++ {
+				pending++
+				go func(i int) {
+					s, err := dial(ctx, i)
+					replies <- dialResult[T]{s, i, err}
+				}(started)
+			}
 			if started < n {
 				timer.Reset(fallbackDelay)
 			}
@@ -267,7 +267,7 @@ func (c *Client) switchLink(ctx context.Context, peer *clientPeer) error {
 		old.mu.Lock()
 		began := addrPort(old.remote)
 		old.mu.Unlock()
-		if began.IsValid() && !slices.Contains(also, began) {
+		if began.IsValid() && (len(peer.config.Ports) == 0 || slices.Contains(peer.config.Ports, began.Port())) && !slices.Contains(also, began) {
 			peer.config.Also = append([]netip.AddrPort{began}, also...)
 		}
 	}

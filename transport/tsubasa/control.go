@@ -18,7 +18,8 @@ const (
 	fieldPorts          = 0x13
 	fieldPlace          = 0x16
 	fieldReportInterval = 0x17
-	lastDeclaration     = 0x19
+	fieldCredit         = 0x1a
+	lastDeclaration     = fieldCredit
 
 	carryPathMask = 0x3f
 	carryFew      = 0x40 // Limit paths even when alternate addresses share a port.
@@ -172,15 +173,27 @@ func (s *session) readReport(tag byte, v []byte, now time.Time) {
 		a.arrived = time.Duration(r.u64()) * time.Microsecond
 		a.hold = time.Duration(r.u32()) * time.Microsecond
 	}
-	if a.number < q.first || a.number >= q.next || a.packets == 0 || a.packets > a.number+1 ||
-		a.bytes > (a.number+1)*maxPacketSize || a.bytes < q.last.bytes ||
-		a.number < q.last.number || a.packets < q.last.packets {
+	if a.number < max(q.first, p.budget.first) || a.number >= q.next || a.packets == 0 ||
+		a.packets > a.number+1 || a.bytes > (a.number+1)*maxPacketSize {
 		return
 	}
-	if tag == fieldShortReport && a.hold < maxReportHold {
-		s.peerOffset = a.arrived + a.hold - now.Sub(s.epoch)
+	settled := p.budget.settled
+	if a.number >= q.last.number && a.packets >= q.last.packets && a.bytes >= q.last.bytes {
+		if tag == fieldShortReport && a.hold < maxReportHold {
+			s.peerOffset = a.arrived + a.hold - now.Sub(s.epoch)
+		}
+		s.feedback(p, a, r.b, now)
 	}
-	s.feedback(p, a, r.b, now)
+	// An ordinary report can overtake the one carrying the probe bitmap.
+	// That bitmap still answers the question about the previous flow.
+	if p.prior != nil && p.budget.settled {
+		s.confirmFlow(p, a.number, r.b)
+		// Lift the provisional limit on the first report even if its
+		// bitmap was lost. A late bitmap may refine the estimate.
+		if !settled || p.prior == nil {
+			s.setCredit(id, p.choice.credit)
+		}
+	}
 }
 
 // Declarations are versioned independently. A lost acknowledgement must
@@ -429,6 +442,9 @@ func (s *session) fields(fields []byte, now time.Time) (fresh, repeated bool) {
 		if tag < fieldFEC || tag > lastDeclaration || len(v) < declarationVersionSize {
 			continue
 		}
+		if tag == fieldCredit && (s.wire.client || s.wire.caps&capCredit == 0 || (len(v)-declarationVersionSize)%creditEntrySize != 0) {
+			continue
+		}
 		s.seen |= 1 << (tag - fieldFEC)
 		version := be.Uint16(v)
 		if previous, known := s.declared[tag]; known && int16(version-previous) <= 0 {
@@ -456,6 +472,14 @@ func (s *session) fields(fields []byte, now time.Time) (fresh, repeated bool) {
 			}
 		case fieldPlace:
 			s.movedFrom(v)
+		case fieldCredit:
+			var credits [maxPaths]uint16
+			for ; len(v) != 0; v = v[creditEntrySize:] {
+				if v[0] < maxPaths {
+					credits[v[0]] = be.Uint16(v[1:])
+				}
+			}
+			s.applyCredits(credits)
 		case fieldReportInterval:
 			if len(v) == 4 {
 				s.reportInterval = time.Duration(be.Uint32(v)) * time.Microsecond

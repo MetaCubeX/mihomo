@@ -11,10 +11,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+
+	"golang.org/x/exp/slices"
 )
 
 const (
 	DefaultMTU       = 1452
+	MaxClientPorts   = 8
 	handshakeTimeout = 5 * time.Second
 	keepAlive        = 15 * time.Second
 	idleTimeout      = 2 * time.Minute
@@ -52,7 +56,7 @@ type Config struct {
 	MaxRate           int64         // aggregate stream send rate in bits/s including headers (zero is unlimited)
 	ConnWindow        uint64        // connection receive window in bytes (default 32 MiB on clients, 64 MiB on servers)
 	StreamWindow      uint64        // per-stream receive window in bytes (default 1/4 of ConnWindow, growing up to 1/2)
-	StreamSendBuffer  int           // send buffer in bytes per stream (default 8 MiB)
+	StreamSendBuffer  int           // per-stream send buffer in bytes (zero shares 8 MiB across writing TCP streams)
 	DisableTailRepair bool          // disable proactive repairs at the end of a stream burst
 	DisableReorder    bool          // skip datagram reordering except on clients with Paths > 1
 	ReorderHold       time.Duration // maximum wait for a missing datagram (default 40ms)
@@ -72,15 +76,17 @@ type Config struct {
 	// Client only.
 	KeepAlive          time.Duration    // keepalive interval (default 15s, or 27s for QUIC, negative disables it)
 	Look               string           // "quic" selects the QUIC wire format and excludes Obfs
-	LookName           string           // preferred QUIC server name (empty selects from the built-in list)
+	LookName           string           // preferred QUIC names separated by commas or whitespace (empty uses built-ins)
 	TwoKeys            bool             // try distinct X25519 keys in the first QUIC ClientHello
 	Rests              bool             // pause keepalives on idle QUIC sessions with no open streams
+	DisableRenewFlows  bool             // reconnect the session instead of renewing a stalled QUIC flow
 	Hop                time.Duration    // path rotation interval (default 15m for QUIC, otherwise off, negative disables it)
 	Autotune           time.Duration    // how long to keep the lower-loss obfs prefix before retesting (zero disables tuning)
 	DisableCalibration bool             // skip probes for UDP payload sizes that the path drops
 	DisablePMTU        bool             // skip the maximum payload size search during calibration
 	Calibration        Calibration      // probe sizes, repetitions and timing for packet size calibration
 	Paths              int              // limit on paths carrying traffic per direction (1 to 16, default 1)
+	Ports              []uint16         // restrict server ports to this list in place of the default and advertised ports
 	Also               []netip.AddrPort // other IPs of this server (port zero follows the configured or advertised ports)
 	// DialPath returns a dedicated UDP socket and its destination for a known server IP and port.
 	// Without it, the client uses only ServerDialer.Dial.
@@ -99,7 +105,8 @@ type Config struct {
 	// leaves the refusal policy in effect without reporting it.
 	OnRefuse func(from net.Addr, username, reason string)
 
-	low, high int // drop window derived from Window, in UDP payload bytes
+	low, high int      // drop window derived from Window, in UDP payload bytes
+	names     []string // preferred server names derived from LookName
 }
 
 func (c *Config) Validate() error {
@@ -144,6 +151,14 @@ func (c *Config) Validate() error {
 	if c.Paths < 1 || c.Paths > maxPaths {
 		return fmt.Errorf("tsubasa: paths must be between 1 and %d", maxPaths)
 	}
+	if len(c.Ports) > MaxClientPorts {
+		return fmt.Errorf("tsubasa: at most %d ports are allowed", MaxClientPorts)
+	}
+	for i, port := range c.Ports {
+		if port == 0 || slices.Contains(c.Ports[:i], port) {
+			return fmt.Errorf("tsubasa: invalid or duplicate port %d", port)
+		}
+	}
 	for _, addr := range c.Also {
 		if !addr.IsValid() || addr.Addr().IsUnspecified() || addr.Addr().IsMulticast() {
 			return fmt.Errorf("tsubasa: invalid additional address %v", addr)
@@ -158,6 +173,7 @@ func (c *Config) Validate() error {
 	if c.ObfsPrefix != "" && !c.Obfs {
 		return errors.New("tsubasa: obfs-prefix requires obfs")
 	}
+	c.names = nil
 	switch c.Look {
 	case "":
 		if c.Rests {
@@ -170,8 +186,14 @@ func (c *Config) Validate() error {
 		if c.Obfs {
 			return errors.New("tsubasa: look and obfs are mutually exclusive")
 		}
-		if c.LookName != "" && !validServerName(c.LookName) {
+		c.names = strings.FieldsFunc(c.LookName, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
+		if c.LookName != "" && len(c.names) == 0 {
 			return errors.New("tsubasa: invalid look-name")
+		}
+		for _, name := range c.names {
+			if !validServerName(name) {
+				return fmt.Errorf("tsubasa: invalid look-name %q", name)
+			}
 		}
 	default:
 		return fmt.Errorf("tsubasa: unsupported look %q", c.Look)
