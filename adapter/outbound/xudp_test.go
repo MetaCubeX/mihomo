@@ -6,21 +6,31 @@ import (
 	"testing"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/stretchr/testify/require"
 )
 
 func TestXUDPGlobalID(t *testing.T) {
-	source := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 51823}
+	source := netip.MustParseAddrPort("192.0.2.1:51823")
 	flow := func(kind C.Type, raw net.Addr) *C.Metadata {
-		return &C.Metadata{Type: kind, SrcIP: netip.MustParseAddr("192.0.2.1"), SrcPort: 51823, RawSrcAddr: raw}
+		return &C.Metadata{Type: kind, SrcIP: source.Addr(), SrcPort: source.Port(), RawSrcAddr: raw}
 	}
-	first := flow(C.TUNNEL, N.NewCustomAddr("Tunnel", "127.0.0.1:1|192.0.2.1:51823", source))
-	second := flow(C.TUNNEL, N.NewCustomAddr("Tunnel", "127.0.0.1:2|192.0.2.1:51823", source))
-	require.Equal(t, xudpGlobalID(first), xudpGlobalID(first))
-	require.NotEqual(t, xudpGlobalID(first), xudpGlobalID(second))
-	// any other inbound keeps the ID of the client address
-	require.Equal(t, xudpGlobalID(flow(C.SOCKS5, source)), xudpGlobalID(flow(C.TPROXY, first.RawSrcAddr)))
-	require.Zero(t, xudpGlobalID(&C.Metadata{Type: C.TUNNEL, RawSrcAddr: source}))
+	tunnelFlow := func(listener string) *C.Metadata {
+		key := listener + "|" + source.String()
+		return flow(C.TUNNEL, N.NewCustomAddr(C.TUNNEL.String(), key, net.UDPAddrFromAddrPort(source)))
+	}
+
+	first := tunnelFlow("127.0.0.1:51820")
+	id := xudpGlobalID(first)
+	require.Equal(t, utils.GlobalID(first.RawSrcAddr.String()), id)
+	require.Equal(t, id, xudpGlobalID(tunnelFlow("127.0.0.1:51820")))
+	require.NotEqual(t, id, xudpGlobalID(tunnelFlow("127.0.0.1:51821")))
+
+	sourceID := utils.GlobalID(source.String())
+	require.Equal(t, sourceID, xudpGlobalID(flow(C.TUNNEL, nil)))
+	require.Equal(t, sourceID, xudpGlobalID(flow(C.SOCKS5, net.UDPAddrFromAddrPort(source))))
+	require.Equal(t, sourceID, xudpGlobalID(flow(C.TPROXY, first.RawSrcAddr)))
+	require.Zero(t, xudpGlobalID(&C.Metadata{Type: C.TUNNEL, RawSrcAddr: first.RawSrcAddr}))
 }

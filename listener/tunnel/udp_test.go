@@ -38,6 +38,9 @@ func TestHandleUDPUsesListenerAddressInSessionKey(t *testing.T) {
 		if got := packet.Metadata().SourceAddress(); got != source.String() {
 			t.Errorf("packet %d source = %q, want %q", i, got, source)
 		}
+		if raw := packet.Metadata().RawSrcAddr; raw == nil || raw.String() != packet.Key() {
+			t.Errorf("packet %d raw source = %v, want session key %q", i, raw, packet.Key())
+		}
 	}
 	if got := capture.packets[0].Metadata().InPort; got != 51820 {
 		t.Errorf("first packet inbound port = %d, want 51820", got)
