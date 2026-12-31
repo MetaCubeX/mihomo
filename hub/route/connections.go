@@ -28,10 +28,11 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	conn, _, err := wsUpgrade(r, w)
+	conn, err := wsUpgrade(r, w)
 	if err != nil {
 		return
 	}
+	defer conn.Close()
 
 	intervalStr := r.URL.Query().Get("interval")
 	interval := 1000
@@ -54,7 +55,7 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 
-		return wsWriteServerText(conn, buf.Bytes())
+		return conn.WriteText(buf.Bytes())
 	}
 
 	if err := sendSnapshot(); err != nil {
@@ -63,9 +64,14 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 
 	tick := time.NewTicker(time.Millisecond * time.Duration(interval))
 	defer tick.Stop()
-	for range tick.C {
-		if err := sendSnapshot(); err != nil {
-			break
+	for {
+		select {
+		case <-conn.Done():
+			return
+		case <-tick.C:
+			if err := sendSnapshot(); err != nil {
+				return
+			}
 		}
 	}
 }
