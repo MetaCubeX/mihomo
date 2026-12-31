@@ -11,11 +11,6 @@ import (
 	"go4.org/netipx"
 )
 
-const (
-	offsetKey = "key-offset-fake-ip"
-	cycleKey  = "key-cycle-fake-ip"
-)
-
 type store interface {
 	GetByHost(host string) (netip.Addr, bool)
 	PutByHost(host string, ip netip.Addr)
@@ -50,9 +45,7 @@ func (p *Pool) Lookup(host string) netip.Addr {
 		return ip
 	}
 
-	ip := p.get(host)
-	p.store.PutByHost(host, ip)
-	return ip
+	return p.get(host)
 }
 
 // LookBack return host with the fake ip
@@ -110,15 +103,24 @@ func (p *Pool) get(host string) netip.Addr {
 		p.offset = p.first
 	}
 
+	if s, ok := p.store.(*cachefileStore); ok {
+		s.cache.PutAllocation(p.offset, host, p.cycle)
+		return p.offset
+	}
+
 	if p.cycle || p.store.Exist(p.offset) {
 		p.store.DelByIP(p.offset)
 	}
 
 	p.store.PutByIP(p.offset, host)
+	p.store.PutByHost(host, p.offset)
 	return p.offset
 }
 
 func (p *Pool) FlushFakeIP() error {
+	p.mux.Lock()
+	defer p.mux.Unlock()
+
 	err := p.store.FlushFakeIP()
 	if err == nil {
 		p.cycle = false
@@ -128,21 +130,19 @@ func (p *Pool) FlushFakeIP() error {
 }
 
 func (p *Pool) StoreState() {
+	p.mux.Lock()
+	defer p.mux.Unlock()
+
 	if s, ok := p.store.(*cachefileStore); ok {
-		s.PutByHost(offsetKey, p.offset)
-		if p.cycle {
-			s.PutByHost(cycleKey, p.offset)
-		}
+		s.cache.StoreState(p.offset, p.cycle)
 	}
 }
 
 func (p *Pool) restoreState() {
 	if s, ok := p.store.(*cachefileStore); ok {
-		if _, exist := s.GetByHost(cycleKey); exist {
-			p.cycle = true
-		}
-
-		if offset, exist := s.GetByHost(offsetKey); exist {
+		offset, cycle := s.cache.LoadState()
+		p.cycle = cycle
+		if offset.IsValid() {
 			if p.ipnet.Contains(offset) {
 				p.offset = offset
 			} else {
