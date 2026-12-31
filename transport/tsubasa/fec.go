@@ -69,9 +69,17 @@ func encodeRepair(packets [][]byte, seed uint32, legacy bool) []byte {
 func (p *fecParity) encode(out []byte, packets [][]byte, seed uint32, legacy bool) {
 	f := fecTables()
 	var row [maxFECGroup]byte
-	for i, c := range coefficients(seed, row[:len(packets)], legacy) {
-		f.addSymbol(p, out, packets[i], c)
+	f.accumulate(p, out, packets, coefficients(seed, row[:len(packets)], legacy))
+}
+
+func (f *fecCode) accumulate(p *fecParity, out []byte, packets [][]byte, row []byte) {
+	sum := f.startSum(p, out, len(out)-symbolLengthSize)
+	for i, src := range packets {
+		if len(src) > 0 {
+			sum.add(src, len(src), row[i])
+		}
 	}
+	sum.finish()
 }
 
 // Handshake pieces and legacy datagram groups need no stripe workspace.
@@ -102,8 +110,10 @@ func solveSymbols(src [][]byte, repairs []repair, legacy bool, work *stripeFEC) 
 		return false
 	}
 	var parity *fecParity
+	var scratch *[]byte
 	if work != nil {
 		parity = &work.parity
+		scratch = &work.partial
 	} else {
 		parity = new(fecParity)
 	}
@@ -135,11 +145,7 @@ func solveSymbols(src [][]byte, repairs []repair, legacy bool, work *stripeFEC) 
 			row = make([]byte, n+width)
 			cs = coefficients(r.seed, coeff[:len(src)], legacy)
 			copy(row[n:], r.data)
-			for i, p := range src {
-				if p != nil {
-					f.addSymbol(parity, row[n:], p, cs[i])
-				}
-			}
+			f.accumulate(parity, row[n:], src, cs)
 		}
 		for i, pos := range missing {
 			row[i] = cs[pos]
@@ -152,7 +158,7 @@ func solveSymbols(src [][]byte, repairs []repair, legacy bool, work *stripeFEC) 
 				f.addScaled(parity, row[i:], basis[i][i:], v)
 				continue
 			}
-			f.scale(row[i:], f.inverse[v])
+			f.scale(parity, row[i:], f.inverse[v], scratch)
 			basis[i] = row
 			rank++
 			break

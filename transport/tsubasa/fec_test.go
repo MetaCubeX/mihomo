@@ -185,6 +185,7 @@ func TestFEC(t *testing.T) {
 	product, inverse := referenceTables()
 	f := fecTables()
 	var parity fecParity
+	var scratch []byte
 	rng := rand.New(rand.NewSource(1))
 	src := make([]byte, DefaultMTU)
 	rng.Read(src)
@@ -193,7 +194,7 @@ func TestFEC(t *testing.T) {
 		if f.product[i] != product[i] || f.inverse[i] != inverse[i] {
 			t.Fatalf("field mismatch for coefficient %d", i)
 		}
-		for _, n := range []int{0, 1, 31, 32, 33, 63, 64, 65, 700, 1400} {
+		for _, n := range []int{0, 1, 31, 32, 33, 63, 64, 65, minScaleBytes - 1, minScaleBytes, 700, 1400} {
 			copy(got, src)
 			copy(want, src)
 			f.addScaled(&parity, got[1:], src[3:3+n], byte(i))
@@ -207,7 +208,7 @@ func TestFEC(t *testing.T) {
 			if !bytes.Equal(got, want) {
 				t.Fatalf("repeated coefficient %d, length %d", i, n)
 			}
-			f.scale(got[1:1+n], byte(i))
+			f.scale(&parity, got[1:1+n], byte(i), &scratch)
 			for j, v := range want[1 : 1+n] {
 				want[1+j] = product[i][v]
 			}
@@ -254,16 +255,19 @@ func TestFEC(t *testing.T) {
 	for _, tc := range []struct {
 		size, first, lost int
 		whole             bool
+		spare             int
 	}{
-		{1400, 0, 2, true},
-		{1410, 4, 3, true},
-		{1400, 8, 4, false},
-		{1425, 0, 6, false},
+		{1400, 0, 2, true, repairAlignment},
+		{1410, 4, 3, true, 0},
+		{1400, 8, 4, false, 0},
+		{1425, 0, 6, false, repairAlignment},
 	} {
 		src := packets[:maxStripeSize]
 		for i := range src {
-			src[i] = make([]byte, tc.size)
+			// Spare capacity in a retained packet need not be zero.
+			src[i] = make([]byte, tc.size+tc.spare)
 			rng.Read(src[i])
+			src[i] = src[i][:tc.size]
 		}
 		src[1] = src[1][:tc.size/2]
 		src[2] = src[2][:tc.size-4]
@@ -274,6 +278,9 @@ func TestFEC(t *testing.T) {
 		for i := range repairs {
 			seed := repairSeed(0, tc.first+i)
 			repairs[i] = repair{seed, referenceEncodeRepair(src, seed, false)}
+			if !bytes.Equal(encodeRepair(src, seed, false), repairs[i].data) {
+				t.Fatalf("single repair %d for %+v", i, tc)
+			}
 		}
 		width := len(src[0]) + symbolLengthSize
 		count := min(repairBatchSize, tc.lost)

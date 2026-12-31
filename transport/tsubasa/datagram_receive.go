@@ -7,6 +7,7 @@ import (
 
 type datagramDecoder struct {
 	sourceWindow
+	scratch        []byte
 	gaps           []arrivalMark
 	rows           []*datagramRow
 	low            uint64
@@ -48,7 +49,9 @@ func (r *datagramRow) subtract(x *codedSource, scale byte) {
 		r.symbol = extendSymbol(r.symbol, size)
 	}
 	r.symbol = r.symbol[:width]
-	fecTables().addSource(&r.parity, r.symbol[:cap(r.symbol)], x, scale)
+	f := fecTables()
+	f.addLength(r.symbol, len(x.body), scale)
+	f.addScaled(&r.parity, r.symbol[symbolLengthSize:cap(r.symbol)], x.body[:cap(x.body)], scale)
 }
 
 func (d *datagramDecoder) insert(r *datagramRow) {
@@ -68,7 +71,7 @@ func (d *datagramDecoder) insert(r *datagramRow) {
 		for n, x := range r.unknown {
 			r.unknown[n] = mul[x]
 		}
-		f.scale(r.symbol, factor)
+		f.scale(&r.parity, r.symbol, factor, &d.scratch)
 	}
 	for _, prev := range d.rows {
 		prev.remove(r)
@@ -201,21 +204,24 @@ func (d *datagramDecoder) repair(last, code uint16, b []byte, now time.Time) [][
 		return nil
 	}
 	size := symbolLengthSize + sourceCapacity(len(b)-symbolLengthSize)
-	r := &datagramRow{unknown: make(map[uint64]byte), symbol: make([]byte, len(b), size)}
+	r := &datagramRow{unknown: make(map[uint64]byte), symbol: make([]byte, size)}
 	copy(r.symbol, b)
 	valid := true
+	sum := fecTables().startSum(&r.parity, r.symbol, len(b)-symbolLengthSize)
 	selectSources(last, code, func(back uint64, scale byte) {
 		id := n - back
 		x := d.get(id)
 		switch {
 		case x == nil || x.body == nil && id < d.low:
 			valid = false
-		case x.body != nil:
-			r.subtract(x, scale)
-		default:
+		case x.body == nil:
 			r.unknown[id] = scale
+		default:
+			r.symbol = sum.addSource(r.symbol, 0, x, scale)
 		}
 	})
+	sum.finish()
+	r.symbol = r.symbol[:symbolLengthSize+sum.width]
 	if !valid {
 		return nil
 	}

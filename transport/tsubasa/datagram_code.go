@@ -43,9 +43,16 @@ func cloneSource(b []byte) []byte {
 	return p
 }
 
-func (f *fecCode) addSource(p *fecParity, dst []byte, x *codedSource, scale byte) {
-	f.addLength(dst, len(x.body), scale)
-	f.addScaled(p, dst[symbolLengthSize:], x.body[:cap(x.body)], scale)
+// A window can contain sources wider than the current symbol. Finish the
+// old length contribution before growing the backing buffer and rebinding it.
+func (s *symbolSum) addSource(b []byte, header int, x *codedSource, scale byte) []byte {
+	if len(x.body) > s.width {
+		s.finish()
+		b = extendSymbol(b, header+symbolLengthSize+cap(x.body))
+		*s = s.code.startSum(s.parity, b[header:], len(x.body))
+	}
+	s.add(x.body[:cap(x.body)], len(x.body), scale)
+	return b
 }
 
 // The sender and receiver retain numbered slots for the same amount of
@@ -141,9 +148,14 @@ func selectSources(last, code uint16, visit func(back uint64, scale byte)) {
 	shift := (code >> seedBits) & maxStrideShift
 	span := sourceCount(code)
 	recent := min(recentSources, span)
+	if shift == 0 {
+		// Every group has one member. No random draws are needed to select it.
+		recent = span
+	}
 	groups := (span - recent) >> shift
-	// A pattern covers at most 960 sources and needs at most two draws each.
-	var row [2 * maxFECGroup]byte
+	// Each extra draw selects from at least two sources, so the
+	// coefficients and draws together fit in span bytes.
+	var row [maxFECGroup]byte
 	c := coefficients(repairSeed(uint32(last), int(code)), row[:recent+2*groups], false)
 	for i, x := range c[:recent] {
 		visit(uint64(i), x)

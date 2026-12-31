@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	gfSize       = 1 << 8
-	fecBlockSize = 32 // bytes per block for shard multiplication
+	gfSize        = 1 << 8
+	fecBlockSize  = 32  // bytes per block for shard multiplication
+	minScaleBytes = 256 // avoid clearing and copying scratch for short pivot rows
 )
 
 type fecCode struct {
@@ -71,14 +72,18 @@ func (f *fecCode) addScaled(p *fecParity, dst, src []byte, c byte) {
 		return
 	}
 
-	// Each step is a separate two-term sum. The current dst is the partial
-	// parity for column 0 (coefficient 1). Adding column c-1 once gives
-	// dst XOR (c * src), even when successive packets use the same c.
 	p[0] = dst
+	f.addColumn(p, src, c)
+	p[0] = nil
+}
+
+// Each step is a two-term sum. The current parity is the contribution
+// of column 0 (coefficient 1). Adding column c-1 gives dst XOR (c * src),
+// even when successive packets use the same nonzero coefficient.
+func (f *fecCode) addColumn(p *fecParity, src []byte, c byte) {
 	if err := f.encoder.EncodeIdx(src, int(c)-1, p[:]); err != nil {
 		panic(err)
 	}
-	p[0] = nil
 }
 
 func (f *fecCode) addShort(dst, src []byte, c byte) {
@@ -99,12 +104,53 @@ func (f *fecCode) addSymbol(p *fecParity, dst, src []byte, c byte) {
 	f.addScaled(p, dst[symbolLengthSize:], src, c)
 }
 
-func (f *fecCode) scale(b []byte, c byte) {
+// EncodeIdx needs separate input and output. Reuse the scratch buffer
+// for long pivot rows and keep small or one-off solves in place.
+func (f *fecCode) scale(p *fecParity, b []byte, c byte, scratch *[]byte) {
 	if c == 1 {
+		return
+	}
+	if scratch != nil && len(b) >= minScaleBytes {
+		*scratch = extendSymbol((*scratch)[:0], len(b))
+		f.addScaled(p, *scratch, b, c)
+		copy(b, *scratch)
 		return
 	}
 	mul := &f.product[c]
 	for i, v := range b {
 		b[i] = mul[v]
 	}
+}
+
+// Full-width inputs share the same EncodeIdx output and contribute
+// their length once, multiplied by the sum of their coefficients.
+// UDP shards include zero padding, so width is the unpadded length.
+type symbolSum struct {
+	code   *fecCode
+	parity *fecParity
+	dst    []byte
+	width  int
+	sum    byte
+}
+
+func (f *fecCode) startSum(p *fecParity, dst []byte, width int) symbolSum {
+	return symbolSum{code: f, parity: p, dst: dst, width: width}
+}
+
+func (s *symbolSum) add(src []byte, n int, c byte) {
+	if n == s.width && n >= fecBlockSize {
+		if s.parity[0] == nil {
+			s.parity[0] = s.dst[symbolLengthSize:]
+		}
+		s.sum ^= c
+		s.code.addColumn(s.parity, src, c)
+		return
+	}
+	s.code.addLength(s.dst, n, c)
+	s.code.addScaled(s.parity, s.dst[symbolLengthSize:], src, c)
+}
+
+func (s *symbolSum) finish() {
+	s.code.addLength(s.dst, s.width, s.sum)
+	s.parity[0] = nil
 }

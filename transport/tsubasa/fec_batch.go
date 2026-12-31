@@ -15,7 +15,8 @@ const (
 	repairBatchSize  = 4
 	repairBlockSize  = gfSize - repairBatchSize
 	repairBlocks     = 2 * maxStripeSize / repairBlockSize
-	repairBatchLimit = 16  // cache the first four batches, regardless of stripe count
+	repairBatchLimit = 16 // cache the first four batches, regardless of stripe count
+	repairAlignment  = 2 * fecBlockSize
 	minBatchBytes    = 256 // smaller shards rarely repay the matrix setup
 )
 
@@ -32,35 +33,41 @@ var repairRows = once.OnceValue(func() *[repairBatchLimit][2 * maxStripeSize]byt
 type repairMatrix struct {
 	once    sync.Once
 	encoder reedsolomon.Encoder
+	sum     [repairBatchSize]byte // XOR of the coefficients in each row
 }
 
 // Indexed by group of four seeds, number of outputs (2..4) and input block.
 // A peer cannot cause arbitrary matrices to be cached.
 var repairMatrices [repairBatchLimit / repairBatchSize][repairBatchSize - 1][repairBlocks]repairMatrix
 
-func encodeRepairBlock(shards [][]byte, first, offset int) {
-	count := len(shards) - repairBlockSize
+func matrixForBlock(first, offset, count int) *repairMatrix {
 	m := &repairMatrices[first/repairBatchSize][count-2][offset/repairBlockSize]
 	m.once.Do(func() {
 		rows := make([][]byte, count)
 		for j := range rows {
 			rows[j] = repairRows()[first+j][offset : offset+repairBlockSize]
+			for _, c := range rows[j] {
+				m.sum[j] ^= c
+			}
 		}
 		m.encoder = newFECEncoder(rows)
 	})
+	return m
+}
+
+func (m *repairMatrix) encode(shards [][]byte) {
 	// A long scalar tail costs more than a second Encode. Encode overwrites
 	// parity, so the last two blocks can safely overlap the aligned prefix.
-	const blockSize = 2 * fecBlockSize
 	n := len(shards[0])
 	if n%fecBlockSize >= fecBlockSize/2 {
 		for i, p := range shards {
-			shards[i] = p[:n&^(blockSize-1)]
+			shards[i] = p[:n&^(repairAlignment-1)]
 		}
 		if err := m.encoder.Encode(shards); err != nil {
 			panic(err)
 		}
 		for i, p := range shards {
-			shards[i] = p[n-blockSize : n]
+			shards[i] = p[n-repairAlignment : n]
 		}
 	}
 	if err := m.encoder.Encode(shards); err != nil {
@@ -103,27 +110,36 @@ func clearSymbols(src [][]byte) {
 	}
 }
 
-// Pick the common prefix of the full packets or their two halves. If
-// many packets are short, adding them individually costs less.
-func batchPrefix(src [][]byte, width int) int {
+// Pick the common prefix of the full packets or their two halves, and
+// the possibly larger input span that Encode can read from each buffer.
+func batchPrefix(src [][]byte, width int) (size, span int) {
 	if len(src) < repairBlockSize || len(src) > 2*maxStripeSize || width < minBatchBytes {
-		return 0
+		return 0, 0
 	}
 	// Odd halves and variable-length packet headers can shift the end
 	// of a full packet by a few bytes. Code those bytes separately.
 	const maxTail = 4
-	size, full := width, 0
+	size = width
+	full, capacity := 0, maxPacketSize
 	for _, p := range src {
 		if len(p) >= width-maxTail {
 			size = min(size, len(p))
+			capacity = min(capacity, cap(p))
 			full++
 		}
 	}
 	// Fall back when more than a quarter of the columns need separate work.
 	if full*4 < len(src)*3 {
-		return 0
+		return 0, 0
 	}
-	return size
+	// Stripe buffers are retained under the session lock. Encode works
+	// byte by byte, so bytes beyond size can be read without zeroing
+	// them as long as we discard the corresponding output.
+	span = (size + repairAlignment - 1) &^ (repairAlignment - 1)
+	if span <= capacity {
+		return size, span
+	}
+	return size, size
 }
 
 func matchingRepairs(rs []repair) (int, int) {
@@ -146,7 +162,7 @@ func matchingRepairs(rs []repair) (int, int) {
 // encodeBatch forms consecutive repair symbols. On receive, reserve space for
 // the missing coefficients before each symbol so it can be solved in place.
 func (w *stripeFEC) encodeBatch(buf []byte, src [][]byte, first, count, width, missing int) []byte {
-	size := batchPrefix(src, width-symbolLengthSize)
+	size, span := batchPrefix(src, width-symbolLengthSize)
 	if size == 0 {
 		return nil
 	}
@@ -158,71 +174,75 @@ func (w *stripeFEC) encodeBatch(buf []byte, src [][]byte, first, count, width, m
 		dst[i] = buf[i*stride+missing : (i+1)*stride]
 	}
 
-	cols := w.encodeBlocks(src, dst, first, size)
 	f := fecTables()
 	coeff := repairRows()
-	for j, d := range dst {
-		row := &coeff[first+j]
-		var sum byte
-		for i, p := range src {
-			c := row[i]
-			switch {
-			case i >= cols || len(p) < size:
-				if len(p) > 0 {
-					f.addSymbol(&w.parity, d, p, c)
-				}
-			case len(p) == size:
-				// Combine the coefficients before coding a repeated length.
-				sum ^= c
-			default:
-				f.addLength(d, len(p), c)
+	cols := w.encodeBlocks(src, dst, first, size, span)
+	// Each matrix row already includes size times its coefficient sum.
+	// XOR the difference for every other length, including missing inputs.
+	for i, p := range src {
+		if i < cols && len(p) == size {
+			continue
+		}
+		for j, d := range dst {
+			c := coeff[first+j][i]
+			if i >= cols {
+				f.addSymbol(&w.parity, d, p, c)
+				continue
+			}
+			f.addLength(d, size^len(p), c)
+			if len(p) < size {
+				f.addScaled(&w.parity, d[symbolLengthSize:], p, c)
+			} else {
 				f.addShort(d[symbolLengthSize+size:], p[size:], c)
 			}
 		}
-		f.addLength(d, size, sum)
 	}
 	return buf
 }
 
-// Encode overwrites parity. For split packets a second input block
-// contributes to the same symbols, so accumulate its results with XOR.
-// Short and missing columns are represented by a shared zero shard.
-func (w *stripeFEC) encodeBlocks(src, dst [][]byte, first, size int) int {
+// A short or missing input contributes zero to the matrix. Each call
+// to Encode overwrites parity, so combine its valid prefix with XOR.
+func (w *stripeFEC) encodeBlocks(src, dst [][]byte, first, size, span int) int {
 	if w.shards == nil {
 		w.shards = make([][]byte, repairBlockSize+repairBatchSize)
 	}
 	shards := w.shards[:repairBlockSize+len(dst)]
 	cols := len(src) / repairBlockSize * repairBlockSize
-	space := size
-	if cols > repairBlockSize {
-		space += size * len(dst)
+	space := span
+	if span != size || cols > repairBlockSize {
+		space += len(dst) * span
 	}
-	if len(w.partial) < space {
+	if cap(w.partial) < space {
 		w.partial = make([]byte, space)
 	}
-	zero := w.partial[:size]
+	w.partial = w.partial[:space]
+	zero := w.partial[:span]
 	for i := range zero {
 		zero[i] = 0
 	}
+	f := fecTables()
 	for off := 0; off < cols; off += repairBlockSize {
 		for i, p := range src[off : off+repairBlockSize] {
 			if len(p) < size {
 				p = zero
 			}
-			shards[i] = p[:size]
+			shards[i] = p[:span]
 		}
+		direct := off == 0 && size == span
 		for i, d := range dst {
-			if off == 0 {
+			if direct {
 				shards[repairBlockSize+i] = d[symbolLengthSize:][:size]
 			} else {
-				shards[repairBlockSize+i] = w.partial[(i+1)*size : (i+2)*size]
+				shards[repairBlockSize+i] = w.partial[(i+1)*span : (i+2)*span]
 			}
 		}
-		encodeRepairBlock(shards, first, off)
-		if off != 0 {
-			for i, d := range dst {
+		matrix := matrixForBlock(first, off, len(dst))
+		matrix.encode(shards)
+		for i, d := range dst {
+			f.addLength(d, size, matrix.sum[i])
+			if !direct {
 				body := d[symbolLengthSize:][:size]
-				subtle.XORBytes(body, body, w.partial[(i+1)*size:(i+2)*size])
+				subtle.XORBytes(body, body, w.partial[(i+1)*span:][:size])
 			}
 		}
 	}

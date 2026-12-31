@@ -79,15 +79,13 @@ func (e *datagramEncoder) encode(last uint64, count int, share, reads float64) [
 	b := make([]byte, 1, repairHeaderSize+symbolLengthSize+cap(latest.body))
 	b[0] = frameRepair
 	b = be.AppendUint16(be.AppendUint16(b, uint16(last)), code)
-	width := len(latest.body)
-	f := fecTables()
+	b = b[:cap(b)]
+	sum := fecTables().startSum(&e.parity, b[repairHeaderSize:], len(latest.body))
 	selectSources(uint16(last), code, func(back uint64, scale byte) {
-		x := e.get(last - back)
-		width = max(width, len(x.body))
-		b = extendSymbol(b, repairHeaderSize+symbolLengthSize+cap(x.body))
-		f.addSource(&e.parity, b[repairHeaderSize:], x, scale)
+		b = sum.addSource(b, repairHeaderSize, e.get(last-back), scale)
 	})
-	return b[:repairHeaderSize+symbolLengthSize+width]
+	sum.finish()
+	return b[:repairHeaderSize+symbolLengthSize+sum.width]
 }
 
 func (e *datagramEncoder) emitRepair(s *session, last uint64, count int, share, reads float64, now time.Time) bool {

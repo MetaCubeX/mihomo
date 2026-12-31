@@ -148,9 +148,19 @@ func TestDatagramRepair(t *testing.T) {
 	// The newest source is short. Older packets grow the repair and a late
 	// original exercises the same vector multiply as the sender.
 	// The second source has nonzero bytes beyond its original length.
-	src := [][]byte{[]byte("one"), bytes.Repeat([]byte{2}, 704)[:700], bytes.Repeat([]byte{3}, 1400), []byte("four")}
+	src := [][]byte{
+		[]byte("one"), bytes.Repeat([]byte{2}, 704)[:700],
+		bytes.Repeat([]byte{3}, 1400), []byte("four"),
+		// These three payloads share a padded size but only two lengths.
+		bytes.Repeat([]byte{5}, 1400), bytes.Repeat([]byte{6}, 1399), bytes.Repeat([]byte{7}, 1399),
+		[]byte("last"),
+	}
 	for _, b := range src {
 		enc.push(b, now)
+	}
+	for i := 4; i < len(src); i++ {
+		n := uint32(enc.first+uint64(i)) & 0xffffff
+		dec.source(n, src[i], now)
 	}
 	var found [][]byte
 	product, _ := referenceTables()
