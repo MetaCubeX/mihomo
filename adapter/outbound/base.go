@@ -377,9 +377,13 @@ type autoCloseProxyAdapter struct {
 }
 
 func (p *autoCloseProxyAdapter) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+	ctx, trace := proxydialer.WithTrace(ctx, p.ProxyInfo().DialerProxy)
 	c, err := p.ProxyAdapter.DialContext(ctx, metadata)
 	if err != nil {
 		return nil, err
+	}
+	if trace != nil {
+		metadata.DialerChains = trace.Chains(c)
 	}
 	if c, ok := c.(AddRef); ok {
 		c.AddRef(p)
@@ -388,9 +392,13 @@ func (p *autoCloseProxyAdapter) DialContext(ctx context.Context, metadata *C.Met
 }
 
 func (p *autoCloseProxyAdapter) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
+	ctx, trace := proxydialer.WithTrace(ctx, p.ProxyInfo().DialerProxy)
 	pc, err := p.ProxyAdapter.ListenPacketContext(ctx, metadata)
 	if err != nil {
 		return nil, err
+	}
+	if trace != nil {
+		metadata.DialerChains = trace.Chains(pc)
 	}
 	if pc, ok := pc.(AddRef); ok {
 		pc.AddRef(p)

@@ -196,6 +196,14 @@ func (t Type) MarshalJSON() ([]byte, error) {
 	return json.Marshal(t.String())
 }
 
+// DialerHop describes one established dialer-proxy connection. ID links it
+// to the corresponding Inner entry in /connections.
+type DialerHop struct {
+	ID             string `json:"id"`
+	Chains         Chain  `json:"chains"`
+	ProviderChains Chain  `json:"providerChains"`
+}
+
 // Metadata is used to store connection address
 type Metadata struct {
 	NetWork      NetWork    `json:"network"`
@@ -227,6 +235,9 @@ type Metadata struct {
 	RawDstAddr net.Addr `json:"-"`
 	// Only domain rule
 	SniffHost string `json:"sniffHost"`
+
+	// DialerChains lists observed dialer-proxy hops from the entry towards the exit.
+	DialerChains []DialerHop `json:"dialerChains,omitempty"`
 }
 
 func (m *Metadata) RemoteAddress() string {

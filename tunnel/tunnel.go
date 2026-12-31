@@ -474,12 +474,16 @@ func handleUDPConn(packet C.PacketAdapter) {
 			ctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)
 			defer cancel()
 			rawPc, err := retry(ctx, func(ctx context.Context) (C.PacketConn, error) {
+				dialMetadata.DialerChains = nil
 				return proxy.ListenPacketContext(ctx, dialMetadata)
 			}, func(err error) {
 				logMetadataErr(metadata, rule, proxy, err)
 			})
 			if err != nil {
 				return nil, nil, err
+			}
+			if dialMetadata != metadata {
+				metadata.DialerChains = dialMetadata.DialerChains
 			}
 			logMetadata(metadata, rule, rawPc)
 
@@ -581,6 +585,8 @@ func handleTCPConn(connCtx C.ConnContext) {
 	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
 	defer cancel()
 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
+		// A failed early handshake can retry through a different group member.
+		dialMetadata.DialerChains = nil
 		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
 		if err != nil {
 			return
@@ -616,6 +622,9 @@ func handleTCPConn(connCtx C.ConnContext) {
 	})
 	if err != nil {
 		return
+	}
+	if dialMetadata != metadata {
+		metadata.DialerChains = dialMetadata.DialerChains
 	}
 	logMetadata(metadata, rule, remoteConn)
 
