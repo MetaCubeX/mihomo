@@ -263,13 +263,17 @@ func (m *mux) appendRepairSymbol(b []byte, g *outputStripe, width int) []byte {
 			src = m.tx.fec.symbols(src, len(src), false)
 			defer clearSymbols(src)
 		}
-		if g.parity < repairBatchLimit && g.parity%repairBatchSize == 0 && len(src) >= repairBlockSize {
+		if g.parity < repairBatchLimit && g.parity%repairBatchStep == 0 && len(src) >= minBatchColumns {
 			count := 1
-			for count < repairBatchSize && m.needsRepair(g, count) {
+			for count < batchCapacity(g.parity) && m.needsRepair(g, count) {
 				count++
 			}
 			if count > 1 {
-				g.ready = m.tx.fec.encodeBatch(g.ready, src, g.parity, count, width, 0)
+				g.ready = m.tx.fec.encodeBatch(m.tx.repairBuf, src, g.parity, count, width, 0)
+				if g.ready != nil {
+					m.tx.repairBuf = nil
+					g.readyAt = 0
+				}
 			}
 		}
 		if len(g.ready) == 0 {
@@ -279,12 +283,12 @@ func (m *mux) appendRepairSymbol(b []byte, g *outputStripe, width int) []byte {
 			return b
 		}
 	}
-	// Every batch starts at a multiple of repairBatchSize. Reuse its
-	// storage if this stripe needs another batch before it is released.
-	start := g.parity % repairBatchSize * width
-	b = append(b, g.ready[start:start+width]...)
-	if start+width == len(g.ready) {
-		g.ready = g.ready[:0]
+	// Other stripes can send between these repairs. Return the buffer
+	// only after copying the last symbol into its own packet.
+	b = append(b, g.ready[g.readyAt:g.readyAt+width]...)
+	g.readyAt += width
+	if g.readyAt == len(g.ready) {
+		m.tx.repairBuf, g.ready = g.ready[:0], nil
 	}
 	return b
 }

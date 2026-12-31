@@ -37,6 +37,7 @@ type outputStripe struct {
 	sent, quiet, rideBy               time.Time
 	sources                           [][]byte
 	ready                             []byte // consecutive repair symbols awaiting transmission
+	readyAt                           int    // offset of the next symbol in ready
 	buffers                           []*packetBuffer
 	numbers                           []uint64
 	flying                            []repairFlight

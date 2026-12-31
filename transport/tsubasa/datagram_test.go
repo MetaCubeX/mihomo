@@ -145,8 +145,8 @@ func TestDatagramRepair(t *testing.T) {
 	// Cross both the 24-bit source and 16-bit repair number boundaries.
 	enc.next = 1<<24 - 2
 	dec.next = enc.next
-	// The newest source is short. Older packets grow the repair and a late
-	// original exercises the same vector multiply as the sender.
+	// The newest source is short. An older packet sets the repair width
+	// and a late original exercises the same vector multiply as the sender.
 	// The second source has nonzero bytes beyond its original length.
 	src := [][]byte{
 		[]byte("one"), bytes.Repeat([]byte{2}, 704)[:700],
@@ -167,9 +167,10 @@ func TestDatagramRepair(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		frame := enc.encode(enc.next-1, len(src), .5, 32)
 		want := make([]byte, symbolLengthSize+len(src[2]))
-		selectSources(be.Uint16(frame[1:]), be.Uint16(frame[3:]), func(back uint64, scale byte) {
-			referenceAddSymbol(want, src[len(src)-1-int(back)], &product[scale])
-		})
+		seed := repairSeed(uint32(be.Uint16(frame[1:])), int(be.Uint16(frame[3:])))
+		for back, scale := range referenceCoefficients(seed, len(src), false) {
+			referenceAddSymbol(want, src[len(src)-1-back], &product[scale])
+		}
 		if !bytes.Equal(frame[repairHeaderSize:], want) {
 			t.Fatal("datagram repair includes extra padding")
 		}
@@ -188,6 +189,72 @@ func TestDatagramRepair(t *testing.T) {
 	}
 	if first, _ := dec.source(1, src[3], now); first {
 		t.Fatal("delivered the recovered datagram twice")
+	}
+
+	// Sample one of each pair of older packets. The only gap is the
+	// unselected packet in the first pair. A dense repair can fill it.
+	const count = 2 * recentSources
+	last := enc.next + count - 1
+	code := sourcePattern(count, count, 1, recentSources/2)
+	var row [count]byte
+	selected := chooseSources(uint16(last), code, row[:])
+	skip := int(selected.back(recentSources)) ^ 1
+	for back := count - 1; back >= 0; back-- {
+		if back == skip {
+			enc.push(src[2], now)
+			continue
+		}
+		n := enc.push(src[0], now)
+		dec.source(uint32(n)&0xffffff, src[0], now)
+	}
+	frame := enc.encode(last, count, 1, recentSources/2)
+	got := dec.repair(uint16(last), be.Uint16(frame[3:]), frame[repairHeaderSize:], now)
+	if len(frame) != repairHeaderSize+symbolLengthSize+len(src[0]) || len(got) != 0 || len(dec.rows) != 0 || len(dec.gaps) != 1 {
+		t.Fatal("unselected source affected a sparse repair")
+	}
+	frame = enc.encode(last, count, 0, 0)
+	got = dec.repair(uint16(last), be.Uint16(frame[3:]), frame[repairHeaderSize:], now)
+	if len(got) != 1 || !bytes.Equal(got[0], src[2]) || len(dec.gaps) != 0 {
+		t.Fatal("dense repair did not fill the remaining gap")
+	}
+
+	// The second pair introduces a new column into the first equation.
+	// Expire an older gap, then use a late original to solve both pairs.
+	expired := enc.push(src[3], now)
+	enc.push(src[0], now)
+	for _, b := range src[1:3] {
+		last = enc.push(b, now)
+		frame = enc.encode(last, 2, 0, 0)
+		got = dec.repair(uint16(last), be.Uint16(frame[3:]), frame[repairHeaderSize:], now)
+		if len(got) != 0 {
+			t.Fatal("solved an incomplete pair")
+		}
+	}
+	dec.discard(expired + 1)
+	first, got := dec.source(uint32(last)&0xffffff, src[2], now)
+	if !first || len(got) != 2 || !bytes.Equal(got[0], src[0]) || !bytes.Equal(got[1], src[1]) || len(dec.gaps) != 0 {
+		t.Fatal("incorrect recovery after the gap list changed")
+	}
+
+	// Turn the window over. Neither the padding nor the unused part
+	// of a larger slot may contribute to the next repair.
+	full := bytes.Repeat([]byte{1}, 2*fecBlockSize)
+	now = now.Add(sourceLifetime)
+	for range dec.slots {
+		n := enc.push(full, now)
+		dec.source(uint32(n)&0xffffff, full, now)
+	}
+	now = now.Add(sourceLifetime)
+	for _, size := range []int{len(full) - 1, fecBlockSize - 1} {
+		short := full[:size:size]
+		enc.push(full, now)
+		last = enc.push(short, now)
+		dec.source(uint32(last)&0xffffff, short, now)
+		frame = enc.encode(last, 2, 0, 0)
+		got = dec.repair(uint16(last), be.Uint16(frame[3:]), frame[repairHeaderSize:], now)
+		if len(got) != 1 || !bytes.Equal(got[0], full) {
+			t.Fatal("reused source slot changed the repair", size)
+		}
 	}
 }
 

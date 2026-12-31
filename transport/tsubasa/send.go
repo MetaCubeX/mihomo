@@ -27,6 +27,7 @@ type sender struct {
 	progress                             ackProgress
 	odds                                 repairOdds
 	fec                                  stripeFEC
+	repairBuf                            []byte // spare output from a fully sent batch
 	lastMember, peerMark                 uint64
 	markAt, lastDatagram, crowded        time.Time
 	datagramGap                          time.Duration

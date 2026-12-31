@@ -31,8 +31,10 @@ type fecCode struct {
 }
 
 func newFECEncoder(rows [][]byte) reedsolomon.Encoder {
+	// Parallelism is across sessions. Even a full packet fits in one
+	// shard, including when EncodeIdx updates several outputs at once.
 	enc, err := reedsolomon.New(len(rows[0]), len(rows), reedsolomon.WithCustomMatrix(rows),
-		reedsolomon.WithInversionCache(false), reedsolomon.WithMinSplitSize(maxPacketSize))
+		reedsolomon.WithInversionCache(false), reedsolomon.WithMinSplitSize(maxPacketSize), reedsolomon.WithMaxGoroutines(1))
 	if err != nil {
 		panic(err)
 	}
@@ -129,37 +131,4 @@ func (f *fecCode) scale(p *fecParity, b []byte, c byte, scratch *[]byte) {
 	for i, v := range b {
 		b[i] = mul[v]
 	}
-}
-
-// Full-width inputs share the same EncodeIdx output and contribute
-// their length once, multiplied by the sum of their coefficients.
-// Width is the original length even when a shard spans a full final block.
-type symbolSum struct {
-	code   *fecCode
-	parity *fecParity
-	dst    []byte
-	width  int
-	sum    byte
-}
-
-func (f *fecCode) startSum(p *fecParity, dst []byte, width int) symbolSum {
-	return symbolSum{code: f, parity: p, dst: dst, width: width}
-}
-
-func (s *symbolSum) add(src []byte, n int, c byte) {
-	if n == s.width && n >= fecBlockSize {
-		if s.parity[0] == nil {
-			s.parity[0] = s.dst[symbolLengthSize:]
-		}
-		s.sum ^= c
-		s.code.addColumn(s.parity, src[:len(s.parity[0])], c)
-		return
-	}
-	s.code.addLength(s.dst, n, c)
-	s.code.addScaled(s.parity, s.dst[symbolLengthSize:], src, c)
-}
-
-func (s *symbolSum) finish() {
-	s.code.addLength(s.dst, s.width, s.sum)
-	s.parity[0] = nil
 }

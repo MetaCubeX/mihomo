@@ -15,29 +15,40 @@ func repairSeed(generation uint32, index int) uint32 {
 }
 
 func coefficients(seed uint32, row []byte, legacy bool) []byte {
-	const step = 0x9e3779b97f4a7c15
-	state := uint64(seed) * step
 	if legacy {
-		state = uint64(seed)*2 + 1
-	}
-	var word uint64
-	for i := range row {
-		if legacy {
+		state := uint64(seed)*2 + 1
+		for i := range row {
 			state ^= state << 13
 			state ^= state >> 7
 			state ^= state << 17
-			word = state
-		} else if i%8 == 0 {
-			state += step
-			word = (state ^ (state >> 30)) * 0xbf58476d1ce4e5b9
-			word = (word ^ (word >> 27)) * 0x94d049bb133111eb
-			word ^= word >> 31
+			row[i] = byte(state)
+			if row[i] == 0 {
+				row[i] = 1
+			}
 		}
-		row[i] = byte(word)
-		if row[i] == 0 {
-			row[i] = 1
+		return row
+	}
+
+	// SplitMix64 supplies eight coefficients in little-endian order.
+	const step = 0x9e3779b97f4a7c15
+	const ones = ^uint64(0) / 0xff
+	state := uint64(seed) * step
+	for p := row; len(p) != 0; {
+		state += step
+		word := (state ^ (state >> 30)) * 0xbf58476d1ce4e5b9
+		word = (word ^ (word >> 27)) * 0x94d049bb133111eb
+		word ^= word >> 31
+		// Set zero bytes to one. A borrow can also flag a byte equal
+		// to one, in which case setting its low bit is harmless.
+		word |= ((word - ones) &^ word & (ones << 7)) >> 7
+		if len(p) < 8 {
+			var tail [8]byte
+			binary.LittleEndian.PutUint64(tail[:], word)
+			copy(p, tail[:])
+			break
 		}
-		word >>= 8
+		binary.LittleEndian.PutUint64(p, word)
+		p = p[8:]
 	}
 	return row
 }
@@ -67,25 +78,56 @@ func encodeRepair(packets [][]byte, seed uint32, legacy bool) []byte {
 }
 
 // A repair starts with zeroes on send and the received symbol on recovery.
-// Keep any extra bytes computed by EncodeIdx in the stripe workspace.
+// Keep the length out of the EncodeIdx workspace so the payload can
+// start at the beginning of the scratch buffer.
 func (f *fecCode) accumulate(p *fecParity, out []byte, packets [][]byte, row []byte, scratch *[]byte) {
-	width := len(out) - symbolLengthSize
-	dst := out
-	if scratch != nil {
-		if span := columnSpan(packets, width); span > width {
-			*scratch = extendSymbol((*scratch)[:0], symbolLengthSize+span)
-			dst = *scratch
+	body := out[symbolLengthSize:]
+	width := len(body)
+	useScratch := scratch != nil && width >= minBatchBytes && width%fecBlockSize != 0
+	if useScratch {
+		// Keep tiny tails as-is. Rounding them up costs nearly a full
+		// block per column when EncodeIdx uses its scalar implementation.
+		span := width
+		if width%fecBlockSize > shortRepairTail {
+			span = sourceCapacity(width)
 		}
+		*scratch = extendSymbol((*scratch)[:0], span)
+		body = *scratch
 	}
-	sum := f.startSum(p, dst, width)
+
+	// Each retained column can use the aligned workspace independently.
+	// Bytes past width are discarded, even if the input padding is nonzero.
+	var sum byte
+	row = row[:len(packets)]
+	p[0] = body
 	for i, src := range packets {
-		if len(src) > 0 {
-			sum.add(src, len(src), row[i])
+		c := row[i]
+		if len(src) == width && width >= fecBlockSize {
+			sum ^= c
+			if cap(src) >= len(body) {
+				src = src[:len(body)]
+			}
+			p[0] = p[0][:len(src)]
+			f.addColumn(p, src, c)
+		} else if len(src) > 0 {
+			f.addLength(out, len(src), c)
+			if scratch != nil && width >= minBatchBytes && width-len(src) <= shortRepairTail && cap(src) >= len(body) {
+				// Unequal halves can still use full blocks. Cancel the
+				// extra bytes that fall inside the transmitted symbol.
+				p[0] = body
+				f.addColumn(p, src[:len(body)], c)
+				f.addShort(body[len(src):width], src[len(src):width], c)
+			} else {
+				f.addScaled(p, body, src, c)
+				p[0] = body
+			}
 		}
 	}
-	sum.finish()
-	if len(dst) > len(out) {
-		subtle.XORBytes(out, out, dst)
+	p[0] = nil
+	f.addLength(out, width, sum)
+	if useScratch {
+		dst := out[symbolLengthSize:]
+		subtle.XORBytes(dst, dst, body)
 	}
 }
 
@@ -136,7 +178,7 @@ func solveSymbols(src [][]byte, repairs []repair, legacy bool, work *stripeFEC) 
 		}
 		// Compute the known columns together, leaving elimination in the
 		// original arrival order even if a row turns out to be dependent.
-		if work != nil && !legacy && len(src) >= repairBlockSize && len(ready) == 0 {
+		if work != nil && !legacy && len(src) >= minBatchColumns && len(ready) == 0 {
 			if start, count := matchingRepairs(repairs[j : j+n-rank]); count >= 2 {
 				first = start
 				ready = work.encodeBatch(nil, src, start, count, width, n)

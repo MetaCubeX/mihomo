@@ -12,7 +12,6 @@ const (
 
 type datagramEncoder struct {
 	sourceWindow
-	parity               fecParity
 	starts               [3]uint64
 	last, calculated     time.Time
 	gap                  time.Duration
@@ -63,11 +62,7 @@ func (e *datagramEncoder) budget(m lossModel, long float64) {
 }
 
 func (e *datagramEncoder) encode(last uint64, count int, share, reads float64) []byte {
-	if count < 1 {
-		return nil
-	}
-	latest := e.get(last)
-	if latest == nil {
+	if count < 1 || e.get(last) == nil {
 		return nil
 	}
 	if last != e.coded {
@@ -75,17 +70,18 @@ func (e *datagramEncoder) encode(last uint64, count int, share, reads float64) [
 	}
 	code := sourcePattern(count, int(last-e.first)+1, share, reads) | e.seed&seedMask
 	e.seed++
-	// The newest packet is always selected. Older ones can still grow the symbol.
-	b := make([]byte, 1, repairHeaderSize+symbolLengthSize+cap(latest.body))
+	var row [maxFECGroup]byte
+	selected := chooseSources(uint16(last), code, row[:])
+	width := 0
+	for i := range selected.scales {
+		width = max(width, len(e.slot(last-selected.back(i)).body))
+	}
+	b := make([]byte, 1, repairHeaderSize+symbolLengthSize+sourceCapacity(width))
 	b[0] = frameRepair
 	b = be.AppendUint16(be.AppendUint16(b, uint16(last)), code)
-	b = b[:cap(b)]
-	sum := fecTables().startSum(&e.parity, b[repairHeaderSize:], len(latest.body))
-	selectSources(uint16(last), code, func(back uint64, scale byte) {
-		b = sum.addSource(b, repairHeaderSize, e.get(last-back), scale)
-	})
-	sum.finish()
-	return b[:repairHeaderSize+symbolLengthSize+sum.width]
+	b = b[:repairHeaderSize+symbolLengthSize+width]
+	e.combine(b[repairHeaderSize:], last, selected)
+	return b
 }
 
 func (e *datagramEncoder) emitRepair(s *session, last uint64, count int, share, reads float64, now time.Time) bool {

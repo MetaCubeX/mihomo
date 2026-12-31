@@ -253,16 +253,24 @@ func TestFEC(t *testing.T) {
 	var work stripeFEC
 	var batch []byte
 	for _, tc := range []struct {
-		size, first, lost int
-		whole             bool
-		spare             int
+		count, size, first, lost int
+		whole                    bool
+		spare, shorter           int
 	}{
-		{1400, 0, 2, true, repairAlignment},
-		{1410, 4, 3, true, 0},
-		{1400, 8, 4, false, 0},
-		{1425, 0, 6, false, repairAlignment},
+		{256, 1400, 0, 2, true, repairAlignment, 0},
+		{256, 1410, 4, 3, true, 0, 0},
+		{256, 1400, 8, 4, false, 0, 0},
+		{256, 1425, 0, 6, false, repairAlignment, 0},
+		{256, 1409, 0, 8, true, repairAlignment, 0},
+		{256, 1425, 0, 8, false, 0, 0},
+		{256, 1408, 12, 4, true, repairAlignment, 0},
+		// Partial first and second blocks, with two common packet sizes.
+		{minBatchColumns, 1408, 0, 4, true, 0, maxRepairTail},
+		{237, 1410, 4, 4, true, repairAlignment, 8},
+		{230, 1425, 0, 6, false, repairAlignment, 16},
+		{256, 1425, 0, 6, false, 0, 16},
 	} {
-		src := packets[:maxStripeSize]
+		src := packets[:tc.count]
 		for i := range src {
 			// Spare capacity in a retained packet need not be zero.
 			src[i] = make([]byte, tc.size+tc.spare)
@@ -270,7 +278,12 @@ func TestFEC(t *testing.T) {
 			src[i] = src[i][:tc.size]
 		}
 		src[1] = src[1][:tc.size/2]
-		src[2] = src[2][:tc.size-4]
+		for i := 1; i <= shortRepairTail; i++ {
+			src[i+1] = src[i+1][:tc.size-i]
+		}
+		for i := len(src) / 2; i < len(src); i++ {
+			src[i] = src[i][:tc.size-tc.shorter]
+		}
 		if !tc.whole {
 			src = halves(src)
 		}
@@ -296,7 +309,7 @@ func TestFEC(t *testing.T) {
 				t.Fatalf("stream repair %d for %+v", index, tc)
 			}
 		}
-		count := min(repairBatchSize, tc.lost)
+		count := min(batchCapacity(tc.first), tc.lost)
 		batch = work.encodeBatch(batch, src, tc.first, count, width, 0)
 		for i, r := range repairs[:count] {
 			if len(batch) != count*width || !bytes.Equal(batch[i*width:(i+1)*width], r.data) {
@@ -324,18 +337,27 @@ func TestFEC(t *testing.T) {
 
 func BenchmarkFEC(b *testing.B) {
 	for _, tc := range []struct {
-		count, size, missing int
+		count, size, missing, shorter int
 	}{
-		{16, 64, 1},
-		{16, 1400, 1},
-		{256, 1400, 3},
-		{512, 700, 6},
+		{16, 64, 1, 0},
+		{16, 1400, 1, 0},
+		{192, 1410, 4, 0},
+		{256, 1400, 3, 0},
+		{512, 700, 6, 0},
+		{512, 713, 6, 8},
 	} {
 		rng := rand.New(rand.NewSource(1))
+		shape := fmt.Sprintf("%dx%d", tc.count, tc.size)
+		if tc.shorter > 0 {
+			shape += fmt.Sprintf("-%d", tc.size-tc.shorter)
+		}
 		packets := make([][]byte, tc.count)
 		for i := range packets {
 			packets[i] = make([]byte, tc.size)
 			rng.Read(packets[i])
+			if i >= tc.count/2 {
+				packets[i] = packets[i][:tc.size-tc.shorter]
+			}
 		}
 		repairs := make([]repair, tc.missing)
 		for i := range repairs {
@@ -353,22 +375,24 @@ func BenchmarkFEC(b *testing.B) {
 				return solveSymbols(src, rs, legacy, &work)
 			}},
 		} {
-			name := fmt.Sprintf("%dx%d/%s", tc.count, tc.size, impl.name)
+			name := shape + "/" + impl.name
 			b.Run("encode/"+name, func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
 					impl.encode(packets, repairSeed(0, i), false)
 				}
 			})
-			if tc.count >= repairBlockSize {
-				b.Run(fmt.Sprintf("encode%d/%s", repairBatchSize, name), func(b *testing.B) {
-					b.ReportAllocs()
-					for i := 0; i < b.N; i++ {
-						for j := 0; j < repairBatchSize; j++ {
-							impl.encode(packets, repairSeed(0, j), false)
+			if tc.count >= minBatchColumns {
+				for _, count := range []int{repairBatchStep, repairBatchSize} {
+					b.Run(fmt.Sprintf("encode%d/%s", count, name), func(b *testing.B) {
+						b.ReportAllocs()
+						for i := 0; i < b.N; i++ {
+							for j := 0; j < count; j++ {
+								impl.encode(packets, repairSeed(0, j), false)
+							}
 						}
-					}
-				})
+					})
+				}
 			}
 			b.Run("recover/"+name, func(b *testing.B) {
 				src := append([][]byte(nil), packets...)
@@ -384,15 +408,18 @@ func BenchmarkFEC(b *testing.B) {
 				}
 			})
 		}
-		if tc.count >= repairBlockSize {
-			b.Run(fmt.Sprintf("encode%d/%dx%d/batch", repairBatchSize, tc.count, tc.size), func(b *testing.B) {
-				b.ReportAllocs()
-				for i := 0; i < b.N; i++ {
-					work.encodeBatch(nil, packets, 0, repairBatchSize, tc.size+symbolLengthSize, 0)
-				}
-			})
+		if tc.count >= minBatchColumns {
+			for _, count := range []int{repairBatchStep, repairBatchSize} {
+				b.Run(fmt.Sprintf("encode%d/%s/batch", count, shape), func(b *testing.B) {
+					var buf []byte
+					b.ReportAllocs()
+					for i := 0; i < b.N; i++ {
+						buf = work.encodeBatch(buf, packets, 0, count, tc.size+symbolLengthSize, 0)
+					}
+				})
+			}
 		}
-		b.Run(fmt.Sprintf("encode/%dx%d/stream", tc.count, tc.size), func(b *testing.B) {
+		b.Run("encode/"+shape+"/stream", func(b *testing.B) {
 			// A stream retains its input buffers and writes a single repair
 			// directly into a reserved packet.
 			src := make([][]byte, len(packets))

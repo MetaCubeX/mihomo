@@ -3,6 +3,8 @@ package tsubasa
 import (
 	"sort"
 	"time"
+
+	"golang.org/x/exp/slices"
 )
 
 type datagramDecoder struct {
@@ -17,64 +19,65 @@ type datagramDecoder struct {
 	request        repairRequest
 }
 
-// A row only keeps coefficients of missing packets. The pivot is the
-// smallest packet number in the row and its coefficient is always one.
+// Columns follow d.gaps in packet order. Gaps added after a row arrived
+// have implicit zero coefficients. The first nonzero entry is the pivot.
 type datagramRow struct {
-	pivot   uint64
-	unknown map[uint64]byte
+	pivot   int
+	unknown []byte
 	symbol  []byte
-	parity  fecParity
 }
 
-func (r *datagramRow) remove(other *datagramRow) {
-	scale := r.unknown[other.pivot]
-	if scale == 0 {
+func (r *datagramRow) remove(other *datagramRow, p *fecParity) {
+	i := other.pivot
+	if i >= len(r.unknown) || r.unknown[i] == 0 {
 		return
 	}
+	scale := r.unknown[i]
 	f := fecTables()
-	mul := &f.product[scale]
-	for n, c := range other.unknown {
-		r.unknown[n] ^= mul[c]
-		if r.unknown[n] == 0 {
-			delete(r.unknown, n)
-		}
-	}
+	r.unknown = extendSymbol(r.unknown, len(other.unknown))
+	f.addScaled(p, r.unknown[i:], other.unknown[i:], scale)
 	r.symbol = extendSymbol(r.symbol, len(other.symbol))
-	f.addScaled(&r.parity, r.symbol, other.symbol, scale)
+	f.addScaled(p, r.symbol, other.symbol, scale)
 }
 
-func (r *datagramRow) subtract(x *codedSource, scale byte) {
-	width := max(len(r.symbol), len(x.body)+symbolLengthSize)
-	if size := cap(x.body) + symbolLengthSize; size > cap(r.symbol) {
+func (r *datagramRow) solved() bool {
+	for _, c := range r.unknown[r.pivot+1:] {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *datagramRow) subtract(src []byte, scale byte, p *fecParity) {
+	width := max(len(r.symbol), len(src)+symbolLengthSize)
+	if size := cap(src) + symbolLengthSize; size > cap(r.symbol) {
 		r.symbol = extendSymbol(r.symbol, size)
 	}
 	r.symbol = r.symbol[:width]
 	f := fecTables()
-	f.addLength(r.symbol, len(x.body), scale)
-	f.addScaled(&r.parity, r.symbol[symbolLengthSize:cap(r.symbol)], x.body[:cap(x.body)], scale)
+	f.addLength(r.symbol, len(src), scale)
+	f.addScaled(p, r.symbol[symbolLengthSize:cap(r.symbol)], src[:cap(src)], scale)
 }
 
 func (d *datagramDecoder) insert(r *datagramRow) {
 	for _, prev := range d.rows {
-		r.remove(prev)
+		r.remove(prev, &d.parity)
 	}
-	if len(r.unknown) == 0 {
+	r.pivot = 0
+	for r.pivot < len(r.unknown) && r.unknown[r.pivot] == 0 {
+		r.pivot++
+	}
+	if r.pivot == len(r.unknown) {
 		return
-	}
-	r.pivot = ^uint64(0)
-	for n := range r.unknown {
-		r.pivot = min(r.pivot, n)
 	}
 	f := fecTables()
 	if factor := f.inverse[r.unknown[r.pivot]]; factor != 1 {
-		mul := &f.product[factor]
-		for n, x := range r.unknown {
-			r.unknown[n] = mul[x]
-		}
-		f.scale(&r.parity, r.symbol, factor, &d.scratch)
+		f.scale(&d.parity, r.unknown[r.pivot:], factor, &d.scratch)
+		f.scale(&d.parity, r.symbol, factor, &d.scratch)
 	}
 	for _, prev := range d.rows {
-		prev.remove(r)
+		prev.remove(r, &d.parity)
 	}
 	d.rows = append(d.rows, r)
 }
@@ -85,11 +88,16 @@ func (d *datagramDecoder) gapIndex(n uint64) int {
 
 func (d *datagramDecoder) discard(before uint64) {
 	d.low = max(d.low, before)
-	d.gaps = d.gaps[d.gapIndex(before):]
+	n := d.gapIndex(before)
+	d.gaps = d.gaps[n:]
 	for i := len(d.rows) - 1; i >= 0; i-- {
-		if d.rows[i].pivot < before {
+		r := d.rows[i]
+		if r.pivot < n {
 			d.dropRow(i)
+			continue
 		}
+		r.pivot -= n
+		r.unknown = r.unknown[n:]
 	}
 }
 
@@ -109,7 +117,9 @@ func (d *datagramDecoder) skipTo(n uint64, now time.Time) {
 		d.discard(d.next)
 	}
 	for d.next < n {
-		d.gaps = append(d.gaps, arrivalMark{d.push(nil, now), now})
+		d.gaps = append(d.gaps, arrivalMark{d.next, now})
+		x := d.advance(now)
+		x.body = x.body[:0]
 	}
 	if len(d.gaps) > maxGaps {
 		d.discard(d.gaps[len(d.gaps)-maxGaps].number)
@@ -118,55 +128,92 @@ func (d *datagramDecoder) skipTo(n uint64, now time.Time) {
 
 func (d *datagramDecoder) fill(n uint64, b []byte) time.Time {
 	if x := d.get(n); x != nil {
-		x.body = cloneSource(b)
+		b = x.keep(b)
 	}
-	i := d.gapIndex(n)
-	if i == len(d.gaps) || d.gaps[i].number != n {
+	col := d.gapIndex(n)
+	if col == len(d.gaps) || d.gaps[col].number != n {
 		return time.Time{}
 	}
-	since := d.gaps[i].at
-	d.gaps = append(d.gaps[:i], d.gaps[i+1:]...)
-	return since
-}
-
-func (d *datagramDecoder) recovered() (out [][]byte) {
-	var solved []*datagramRow
+	since := d.gaps[col].at
+	d.gaps = append(d.gaps[:col], d.gaps[col+1:]...)
+	// Delete the same column from every row. For a late original, first
+	// subtract its contribution and reinsert the row that lost its pivot.
+	var moved *datagramRow
 	for i := len(d.rows) - 1; i >= 0; i-- {
-		if len(d.rows[i].unknown) == 1 {
-			solved = append(solved, d.rows[i])
+		r := d.rows[i]
+		if col >= len(r.unknown) {
+			continue
+		}
+		if c := r.unknown[col]; c != 0 {
+			r.subtract(b, c, &d.parity)
+		}
+		r.unknown = append(r.unknown[:col], r.unknown[col+1:]...)
+		switch {
+		case r.pivot > col:
+			r.pivot--
+		case r.pivot == col:
+			moved = r
 			d.dropRow(i)
 		}
 	}
-	if len(solved) > 1 {
-		sort.Slice(solved, func(i, j int) bool { return solved[i].pivot < solved[j].pivot })
+	if moved != nil {
+		d.insert(moved)
 	}
-	for _, r := range solved {
-		size := int(be.Uint16(r.symbol))
-		if size == 0 || size > len(r.symbol)-symbolLengthSize {
-			continue
-		}
-		b := r.symbol[symbolLengthSize:]
-		b = b[:size:size]
-		d.fill(r.pivot, b)
-		out = append(out, b)
-	}
-	return
+	return since
 }
 
-// On receipt of a late original, substitute it into the reduced rows.
-// Only the row that used it as a pivot needs a new pivot.
+func (d *datagramDecoder) recovered() [][]byte {
+	// Keep the solved rows in the vacated tail until we have delivered
+	// them in packet order. Only the unsolved prefix needs column updates.
+	keep := len(d.rows)
+	for i := keep - 1; i >= 0; i-- {
+		if d.rows[i].solved() {
+			keep--
+			d.rows[i], d.rows[keep] = d.rows[keep], d.rows[i]
+		}
+	}
+	if keep == len(d.rows) {
+		return nil
+	}
+	solved := d.rows[keep:]
+	d.rows = d.rows[:keep]
+	slices.SortFunc(solved, func(a, b *datagramRow) int { return a.pivot - b.pivot })
+	out := make([][]byte, 0, len(solved))
+	for i, r := range solved {
+		solved[i] = nil
+		// Each packet already delivered removed one earlier column.
+		n := d.gaps[r.pivot-len(out)].number
+		out = d.appendRecovered(out, n, r.symbol)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (d *datagramDecoder) appendRecovered(out [][]byte, n uint64, symbol []byte) [][]byte {
+	size := int(be.Uint16(symbol))
+	if size == 0 || size > len(symbol)-symbolLengthSize {
+		return out
+	}
+	b := symbol[symbolLengthSize:]
+	b = b[:size:size]
+	d.fill(n, b)
+	return append(out, b)
+}
+
 func (d *datagramDecoder) source(seq uint32, b []byte, now time.Time) (bool, [][]byte) {
 	n := nearest(uint64(seq), d.next-1, 24)
 	if n >= d.next {
 		d.skipTo(n, now)
-		d.push(cloneSource(b), now)
+		d.advance(now).keep(b)
 		return true, nil
 	}
 	x := d.get(n)
 	if x == nil {
 		return true, nil
 	}
-	if x.body != nil {
+	if len(x.body) != 0 {
 		return false, nil
 	}
 	since := d.fill(n, b)
@@ -174,21 +221,6 @@ func (d *datagramDecoder) source(seq uint32, b []byte, now time.Time) (bool, [][
 		return true, nil
 	}
 	d.late = max(d.late, now.Sub(since))
-	var moved *datagramRow
-	for i := len(d.rows) - 1; i >= 0; i-- {
-		r := d.rows[i]
-		if scale := r.unknown[n]; scale != 0 {
-			r.subtract(x, scale)
-			delete(r.unknown, n)
-			if r.pivot == n {
-				moved = r
-				d.dropRow(i)
-			}
-		}
-	}
-	if moved != nil {
-		d.insert(moved)
-	}
 	return true, d.recovered()
 }
 
@@ -203,29 +235,54 @@ func (d *datagramDecoder) repair(last, code uint16, b []byte, now time.Time) [][
 	if i == len(d.gaps) || d.gaps[i].number > n {
 		return nil
 	}
-	size := symbolLengthSize + sourceCapacity(len(b)-symbolLengthSize)
-	r := &datagramRow{unknown: make(map[uint64]byte), symbol: make([]byte, size)}
-	copy(r.symbol, b)
-	valid := true
-	sum := fecTables().startSum(&r.parity, r.symbol, len(b)-symbolLengthSize)
-	selectSources(last, code, func(back uint64, scale byte) {
-		id := n - back
+	// A gap in the covered interval may fall between sampled sources.
+	var row [maxFECGroup]byte
+	selected := chooseSources(last, code, row[:])
+	width := len(b) - symbolLengthSize
+	var missing [maxGaps]byte
+	var count int
+	col := len(d.gaps) - 1
+	for j, scale := range selected.scales {
+		id := n - selected.back(j)
 		x := d.get(id)
 		switch {
-		case x == nil || x.body == nil && id < d.low:
-			valid = false
-		case x.body == nil:
-			r.unknown[id] = scale
+		case x == nil || len(x.body) == 0 && id < d.low:
+			return nil
+		case len(x.body) == 0:
+			// Samples run newest first, so visit each gap at most once.
+			for col > i && d.gaps[col].number > id {
+				col--
+			}
+			if d.gaps[col].number != id {
+				return nil
+			}
+			missing[col] = scale
+			count++
 		default:
-			r.symbol = sum.addSource(r.symbol, 0, x, scale)
+			width = max(width, len(x.body))
 		}
-	})
-	sum.finish()
-	r.symbol = r.symbol[:symbolLengthSize+sum.width]
-	if !valid {
+	}
+	if count == 0 {
 		return nil
 	}
-	d.insert(r)
+	// Keep the coefficients after the padded symbol. An isolated gap
+	// needs only its own coefficient and never enters the row set.
+	cols := len(d.gaps)
+	if count == 1 && len(d.rows) == 0 {
+		cols = 0
+	}
+	size := symbolLengthSize + sourceCapacity(width)
+	buf := make([]byte, size+cols)
+	symbol := buf[: symbolLengthSize+width : size]
+	copy(symbol, b)
+	d.combine(symbol, n, selected)
+	if cols == 0 {
+		f := fecTables()
+		f.scale(&d.parity, symbol, f.inverse[missing[col]], &d.scratch)
+		return d.appendRecovered(nil, d.gaps[col].number, symbol)
+	}
+	copy(buf[size:], missing[:cols])
+	d.insert(&datagramRow{unknown: buf[size:], symbol: symbol})
 	return d.recovered()
 }
 
