@@ -119,7 +119,9 @@ func selectSources(last, code uint16, visit func(back uint64, scale byte)) {
 	span := sourceCount(code)
 	recent := min(recentSources, span)
 	groups := (span - recent) >> shift
-	c := coefficients(repairSeed(uint32(last), int(code)), recent+2*groups, false)
+	// A pattern covers at most 960 sources and needs at most two draws each.
+	var row [2 * maxFECGroup]byte
+	c := coefficients(repairSeed(uint32(last), int(code)), row[:recent+2*groups], false)
 	for i, x := range c[:recent] {
 		visit(uint64(i), x)
 	}

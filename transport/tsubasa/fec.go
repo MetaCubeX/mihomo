@@ -1,42 +1,6 @@
 package tsubasa
 
-import (
-	"encoding/binary"
-
-	"github.com/metacubex/mihomo/common/once"
-)
-
-const gfSize = 1 << 8
-
-// The v2 handshake and stream stripes use the same systematic erasure code.
-// Each symbol includes its original length, followed by implicit zero padding.
-// The multiplication table is for the public GF(256) code (polynomial 0x11d).
-var fecTables = once.OnceValues(func() (*[gfSize][gfSize]byte, *[gfSize]byte) {
-	product := new([gfSize][gfSize]byte)
-	reciprocal := new([gfSize]byte)
-	for a := 1; a < gfSize; a++ {
-		v := a
-		for bit := 1; bit < gfSize; bit <<= 1 {
-			for b := 0; b < bit; b++ {
-				product[a][bit+b] = product[a][b] ^ byte(v)
-				if product[a][bit+b] == 1 {
-					reciprocal[a] = byte(bit + b)
-				}
-			}
-			v <<= 1
-			if v >= gfSize {
-				v ^= 0x11d
-			}
-		}
-	}
-	return product, reciprocal
-})
-
-func addScaled(dst, src []byte, mul *[gfSize]byte) {
-	for i, v := range src {
-		dst[i] ^= mul[v]
-	}
-}
+import "encoding/binary"
 
 // Section 5.11 defines the short repair number. Handshake pieces and
 // stream stripes use generation zero.
@@ -47,8 +11,7 @@ func repairSeed(generation uint32, index int) uint32 {
 	return uint32(v ^ (v >> 33))
 }
 
-func coefficients(seed uint32, count int, legacy bool) []byte {
-	row := make([]byte, count)
+func coefficients(seed uint32, row []byte, legacy bool) []byte {
 	const step = 0x9e3779b97f4a7c15
 	state := uint64(seed) * step
 	if legacy {
@@ -76,18 +39,14 @@ func coefficients(seed uint32, count int, legacy bool) []byte {
 	return row
 }
 
-// A repair symbol includes the original packet length as a uint16.
+// The v2 handshake and stream stripes use the same systematic erasure code.
+// Each symbol includes its original length as a uint16, followed by the data
+// and implicit zero padding.
 const symbolLengthSize = 2
 
 type repair struct {
 	seed uint32
 	data []byte
-}
-
-func addSymbol(dst, src []byte, mul *[gfSize]byte) {
-	dst[0] ^= mul[byte(len(src)>>8)]
-	dst[1] ^= mul[byte(len(src))]
-	addScaled(dst[symbolLengthSize:], src, mul)
 }
 
 func encodeRepair(packets [][]byte, seed uint32, legacy bool) []byte {
@@ -98,9 +57,11 @@ func encodeRepair(packets [][]byte, seed uint32, legacy bool) []byte {
 		}
 	}
 	out := make([]byte, width+symbolLengthSize)
-	product, _ := fecTables()
-	for i, c := range coefficients(seed, len(packets), legacy) {
-		addSymbol(out, packets[i], &product[c])
+	f := fecTables()
+	var parity fecParity
+	var row [maxFECGroup]byte
+	for i, c := range coefficients(seed, row[:len(packets)], legacy) {
+		f.addSymbol(&parity, out, packets[i], c)
 	}
 	return out
 }
@@ -126,7 +87,9 @@ func recoverSymbols(src [][]byte, repairs []repair, legacy bool) bool {
 	if width < symbolLengthSize {
 		return false
 	}
-	product, reciprocal := fecTables()
+	var parity fecParity
+	var coeff [maxFECGroup]byte
+	f := fecTables()
 	rank := 0
 	for _, r := range repairs {
 		if len(r.data) != width {
@@ -134,13 +97,13 @@ func recoverSymbols(src [][]byte, repairs []repair, legacy bool) bool {
 		}
 		row := make([]byte, n+width)
 		copy(row[n:], r.data)
-		cs := coefficients(r.seed, len(src), legacy)
+		cs := coefficients(r.seed, coeff[:len(src)], legacy)
 		for i, p := range src {
 			if len(p)+symbolLengthSize > width {
 				return false
 			}
 			if p != nil {
-				addSymbol(row[n:], p, &product[cs[i]])
+				f.addSymbol(&parity, row[n:], p, cs[i])
 			}
 		}
 		for i, pos := range missing {
@@ -151,13 +114,10 @@ func recoverSymbols(src [][]byte, repairs []repair, legacy bool) bool {
 				continue
 			}
 			if basis[i] != nil {
-				addScaled(row[i:], basis[i][i:], &product[v])
+				f.addScaled(&parity, row[i:], basis[i][i:], v)
 				continue
 			}
-			mul := &product[reciprocal[v]]
-			for j := i; j < len(row); j++ {
-				row[j] = mul[row[j]]
-			}
+			f.scale(row[i:], f.inverse[v])
 			basis[i] = row
 			rank++
 			break
@@ -172,7 +132,7 @@ func recoverSymbols(src [][]byte, repairs []repair, legacy bool) bool {
 	for i := n - 1; i >= 0; i-- {
 		for j := 0; j < i; j++ {
 			if c := basis[j][i]; c != 0 {
-				addScaled(basis[j][n:], basis[i][n:], &product[c])
+				f.addScaled(&parity, basis[j][n:], basis[i][n:], c)
 			}
 		}
 		if int(binary.BigEndian.Uint16(basis[i][n:])) > width-symbolLengthSize {

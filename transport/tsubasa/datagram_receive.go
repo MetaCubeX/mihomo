@@ -23,6 +23,7 @@ type datagramRow struct {
 	pivot   uint64
 	unknown map[uint64]byte
 	symbol  []byte
+	parity  fecParity
 }
 
 func (r *datagramRow) remove(other *datagramRow) {
@@ -30,8 +31,8 @@ func (r *datagramRow) remove(other *datagramRow) {
 	if scale == 0 {
 		return
 	}
-	product, _ := fecTables()
-	mul := &product[scale]
+	f := fecTables()
+	mul := &f.product[scale]
 	for n, c := range other.unknown {
 		r.unknown[n] ^= mul[c]
 		if r.unknown[n] == 0 {
@@ -39,13 +40,12 @@ func (r *datagramRow) remove(other *datagramRow) {
 		}
 	}
 	r.symbol = extendSymbol(r.symbol, len(other.symbol))
-	addScaled(r.symbol, other.symbol, mul)
+	f.addScaled(&r.parity, r.symbol, other.symbol, scale)
 }
 
 func (r *datagramRow) subtract(b []byte, scale byte) {
-	product, _ := fecTables()
 	r.symbol = extendSymbol(r.symbol, len(b)+symbolLengthSize)
-	addSymbol(r.symbol, b, &product[scale])
+	fecTables().addSymbol(&r.parity, r.symbol, b, scale)
 }
 
 func (d *datagramDecoder) insert(r *datagramRow) {
@@ -59,15 +59,13 @@ func (d *datagramDecoder) insert(r *datagramRow) {
 	for n := range r.unknown {
 		r.pivot = min(r.pivot, n)
 	}
-	product, reciprocal := fecTables()
-	if factor := reciprocal[r.unknown[r.pivot]]; factor != 1 {
-		mul := &product[factor]
+	f := fecTables()
+	if factor := f.inverse[r.unknown[r.pivot]]; factor != 1 {
+		mul := &f.product[factor]
 		for n, x := range r.unknown {
 			r.unknown[n] = mul[x]
 		}
-		for i, x := range r.symbol {
-			r.symbol[i] = mul[x]
-		}
+		f.scale(r.symbol, factor)
 	}
 	for _, prev := range d.rows {
 		prev.remove(r)

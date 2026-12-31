@@ -145,7 +145,9 @@ func TestDatagramRepair(t *testing.T) {
 	// Cross both the 24-bit source and 16-bit repair number boundaries.
 	enc.next = 1<<24 - 2
 	dec.next = enc.next
-	src := [][]byte{[]byte("one"), []byte("two"), []byte("three"), []byte("four")}
+	// The newest source is short. Older packets grow the repair and a late
+	// original exercises the same vector multiply as the sender.
+	src := [][]byte{[]byte("one"), bytes.Repeat([]byte{2}, 700), bytes.Repeat([]byte{3}, 1400), []byte("four")}
 	for _, b := range src {
 		enc.push(b, now)
 	}
