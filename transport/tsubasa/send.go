@@ -26,6 +26,7 @@ type sender struct {
 	short                                *outputStripe
 	progress                             ackProgress
 	odds                                 repairOdds
+	fec                                  stripeFEC
 	lastMember, peerMark                 uint64
 	markAt, lastDatagram, crowded        time.Time
 	datagramGap                          time.Duration

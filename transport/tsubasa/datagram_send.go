@@ -76,16 +76,18 @@ func (e *datagramEncoder) encode(last uint64, count int, share, reads float64) [
 	code := sourcePattern(count, int(last-e.first)+1, share, reads) | e.seed&seedMask
 	e.seed++
 	// The newest packet is always selected. Older ones can still grow the symbol.
-	b := make([]byte, 1, repairHeaderSize+symbolLengthSize+len(latest.body))
+	b := make([]byte, 1, repairHeaderSize+symbolLengthSize+cap(latest.body))
 	b[0] = frameRepair
 	b = be.AppendUint16(be.AppendUint16(b, uint16(last)), code)
+	width := len(latest.body)
 	f := fecTables()
 	selectSources(uint16(last), code, func(back uint64, scale byte) {
-		data := e.get(last - back).body
-		b = extendSymbol(b, repairHeaderSize+symbolLengthSize+len(data))
-		f.addSymbol(&e.parity, b[repairHeaderSize:], data, scale)
+		x := e.get(last - back)
+		width = max(width, len(x.body))
+		b = extendSymbol(b, repairHeaderSize+symbolLengthSize+cap(x.body))
+		f.addSource(&e.parity, b[repairHeaderSize:], x, scale)
 	})
-	return b
+	return b[:repairHeaderSize+symbolLengthSize+width]
 }
 
 func (e *datagramEncoder) emitRepair(s *session, last uint64, count int, share, reads float64, now time.Time) bool {

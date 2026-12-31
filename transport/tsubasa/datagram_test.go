@@ -147,13 +147,22 @@ func TestDatagramRepair(t *testing.T) {
 	dec.next = enc.next
 	// The newest source is short. Older packets grow the repair and a late
 	// original exercises the same vector multiply as the sender.
-	src := [][]byte{[]byte("one"), bytes.Repeat([]byte{2}, 700), bytes.Repeat([]byte{3}, 1400), []byte("four")}
+	// The second source has nonzero bytes beyond its original length.
+	src := [][]byte{[]byte("one"), bytes.Repeat([]byte{2}, 704)[:700], bytes.Repeat([]byte{3}, 1400), []byte("four")}
 	for _, b := range src {
 		enc.push(b, now)
 	}
 	var found [][]byte
+	product, _ := referenceTables()
 	for i := 0; i < 2; i++ {
 		frame := enc.encode(enc.next-1, len(src), .5, 32)
+		want := make([]byte, symbolLengthSize+len(src[2]))
+		selectSources(be.Uint16(frame[1:]), be.Uint16(frame[3:]), func(back uint64, scale byte) {
+			referenceAddSymbol(want, src[len(src)-1-int(back)], &product[scale])
+		})
+		if !bytes.Equal(frame[repairHeaderSize:], want) {
+			t.Fatal("datagram repair includes extra padding")
+		}
 		found = append(found, dec.repair(be.Uint16(frame[1:]), be.Uint16(frame[3:]), frame[repairHeaderSize:], now)...)
 	}
 	for _, i := range []int{2, 0} {

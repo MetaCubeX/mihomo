@@ -527,8 +527,7 @@ func (turn *sendTurn) nextFrame(now time.Time, next *time.Time) outboundFrame {
 		space := reportPacketSize(report)
 		fits := head+space+need <= room
 		if g := p.repair; g != nil {
-			symbol := (g.longest+g.cost()-1)/g.cost() + symbolLengthSize
-			fits = head+space+repairHeader+symbol <= size-memberRoom
+			fits = head+space+repairHeader+g.symbolSize() <= size-memberRoom
 		}
 		if !fits {
 			if due {

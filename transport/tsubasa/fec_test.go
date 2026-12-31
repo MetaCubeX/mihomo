@@ -74,6 +74,15 @@ func referenceAddSymbol(dst, src []byte, mul *[gfSize]byte) {
 	referenceAddScaled(dst[symbolLengthSize:], src, mul)
 }
 
+func halves(packets [][]byte) [][]byte {
+	out := make([][]byte, 0, 2*len(packets))
+	for _, p := range packets {
+		mid := (len(p) + 1) / 2
+		out = append(out, p[:mid], p[mid:])
+	}
+	return out
+}
+
 func referenceEncodeRepair(packets [][]byte, seed uint32, legacy bool) []byte {
 	width := 0
 	for _, p := range packets {
@@ -238,6 +247,55 @@ func TestFEC(t *testing.T) {
 			}
 		}
 	}
+
+	// Reuse the output across different widths, including unequal halves.
+	var work stripeFEC
+	var batch []byte
+	for _, tc := range []struct {
+		size, first, lost int
+		whole             bool
+	}{
+		{1400, 0, 2, true},
+		{1410, 4, 3, true},
+		{1400, 8, 4, false},
+		{1425, 0, 6, false},
+	} {
+		src := packets[:maxStripeSize]
+		for i := range src {
+			src[i] = make([]byte, tc.size)
+			rng.Read(src[i])
+		}
+		src[1] = src[1][:tc.size/2]
+		src[2] = src[2][:tc.size-4]
+		if !tc.whole {
+			src = halves(src)
+		}
+		repairs := make([]repair, tc.lost)
+		for i := range repairs {
+			seed := repairSeed(0, tc.first+i)
+			repairs[i] = repair{seed, referenceEncodeRepair(src, seed, false)}
+		}
+		width := len(src[0]) + symbolLengthSize
+		count := min(repairBatchSize, tc.lost)
+		batch = work.encodeBatch(batch, src, tc.first, count, width, 0)
+		for i, r := range repairs[:count] {
+			if len(batch) != count*width || !bytes.Equal(batch[i*width:(i+1)*width], r.data) {
+				t.Fatalf("batch repair %d for %+v", i, tc)
+			}
+		}
+		got := append([][]byte(nil), src...)
+		for i := range repairs {
+			got[i*(len(src)-1)/(tc.lost-1)] = nil
+		}
+		if !solveSymbols(got, repairs, false, &work) {
+			t.Fatalf("batch recovery failed for %+v", tc)
+		}
+		for i := range got {
+			if !bytes.Equal(got[i], src[i]) {
+				t.Fatalf("batch source %d for %+v", i, tc)
+			}
+		}
+	}
 }
 
 func BenchmarkFEC(b *testing.B) {
@@ -260,13 +318,16 @@ func BenchmarkFEC(b *testing.B) {
 			seed := repairSeed(0, i)
 			repairs[i] = repair{seed, referenceEncodeRepair(packets, seed, false)}
 		}
+		var work stripeFEC
 		for _, impl := range []struct {
 			name    string
 			encode  func([][]byte, uint32, bool) []byte
 			recover func([][]byte, []repair, bool) bool
 		}{
 			{"table", referenceEncodeRepair, referenceRecoverSymbols},
-			{"reedsolomon", encodeRepair, recoverSymbols},
+			{"reedsolomon", encodeRepair, func(src [][]byte, rs []repair, legacy bool) bool {
+				return solveSymbols(src, rs, legacy, &work)
+			}},
 		} {
 			name := fmt.Sprintf("%dx%d/%s", tc.count, tc.size, impl.name)
 			b.Run("encode/"+name, func(b *testing.B) {
@@ -275,6 +336,16 @@ func BenchmarkFEC(b *testing.B) {
 					impl.encode(packets, repairSeed(0, i), false)
 				}
 			})
+			if tc.count >= repairBlockSize {
+				b.Run(fmt.Sprintf("encode%d/%s", repairBatchSize, name), func(b *testing.B) {
+					b.ReportAllocs()
+					for i := 0; i < b.N; i++ {
+						for j := 0; j < repairBatchSize; j++ {
+							impl.encode(packets, repairSeed(0, j), false)
+						}
+					}
+				})
+			}
 			b.Run("recover/"+name, func(b *testing.B) {
 				src := append([][]byte(nil), packets...)
 				b.ReportAllocs()
@@ -286,6 +357,14 @@ func BenchmarkFEC(b *testing.B) {
 					if !impl.recover(src, repairs, false) {
 						b.Fatal("recovery failed")
 					}
+				}
+			})
+		}
+		if tc.count >= repairBlockSize {
+			b.Run(fmt.Sprintf("encode%d/%dx%d/batch", repairBatchSize, tc.count, tc.size), func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					work.encodeBatch(nil, packets, 0, repairBatchSize, tc.size+symbolLengthSize, 0)
 				}
 			})
 		}

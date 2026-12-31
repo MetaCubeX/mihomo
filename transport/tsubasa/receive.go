@@ -90,26 +90,14 @@ func (g *inputStripe) addRepair(p *streamParity) {
 	g.size += len(p.data)
 }
 
-func halves(packets [][]byte) [][]byte {
-	out := make([][]byte, 0, 2*len(packets))
-	for _, p := range packets {
-		mid := (len(p) + 1) / 2
-		out = append(out, p[:mid], p[mid:])
-	}
-	return out
-}
-
-func (g *inputStripe) rebuild() []streamPacket {
+func (g *inputStripe) rebuild(fec *stripeFEC) []streamPacket {
 	missing := g.count - g.held
 	if missing <= 0 || len(g.repairs) < missing || !g.whole && len(g.repairs) < 2*missing {
 		return nil
 	}
-	src := make([][]byte, g.count)
-	copy(src, g.sources)
-	if !g.whole {
-		src = halves(src)
-	}
-	if !recoverSymbols(src, g.repairs, false) {
+	src := fec.symbols(g.sources, g.count, g.whole)
+	defer clearSymbols(src)
+	if !solveSymbols(src, g.repairs, false, fec) {
 		return nil
 	}
 	rebuilt := make([]streamPacket, 0, missing)
@@ -143,6 +131,7 @@ const (
 // next accounts for every packet, including rebuilt ones. base is the
 // sender's release point: older packets can no longer be needed for repairs.
 type receiver struct {
+	fec    stripeFEC
 	window uint64
 	arrivals
 	base, next      uint64
@@ -394,7 +383,7 @@ func (r *receiver) accept(p streamPacket, now time.Time) []streamFrame {
 
 func (r *receiver) rebuild(frames []streamFrame, g *inputStripe) []streamFrame {
 	before := g.held
-	for _, p := range g.rebuild() {
+	for _, p := range g.rebuild(&r.fec) {
 		if r.mark(p.number) {
 			g.add(p.index, p.body, nil)
 			frames = append(frames, p.frames...)

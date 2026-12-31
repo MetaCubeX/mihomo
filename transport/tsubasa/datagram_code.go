@@ -25,7 +25,27 @@ type slidingFEC struct {
 
 type codedSource struct {
 	at   time.Time
-	body []byte
+	body []byte // original length, zero-padded through cap
+}
+
+// A window entry can contribute to many repairs. Pad once so EncodeIdx
+// can process full blocks without extending the symbol on the wire.
+func sourceCapacity(n int) int {
+	if n < fecBlockSize {
+		return n
+	}
+	return (n + fecBlockSize - 1) &^ (fecBlockSize - 1)
+}
+
+func cloneSource(b []byte) []byte {
+	p := make([]byte, len(b), sourceCapacity(len(b)))
+	copy(p, b)
+	return p
+}
+
+func (f *fecCode) addSource(p *fecParity, dst []byte, x *codedSource, scale byte) {
+	f.addLength(dst, len(x.body), scale)
+	f.addScaled(p, dst[symbolLengthSize:], x.body[:cap(x.body)], scale)
 }
 
 // The sender and receiver retain numbered slots for the same amount of
@@ -42,6 +62,7 @@ func (w *sourceWindow) get(n uint64) *codedSource {
 	return &w.slots[n%uint64(len(w.slots))]
 }
 
+// push takes ownership of body, including any room for padding.
 func (w *sourceWindow) push(body []byte, now time.Time) uint64 {
 	n := w.next
 	if len(w.slots) == 0 {
@@ -58,6 +79,8 @@ func (w *sourceWindow) push(body []byte, now time.Time) uint64 {
 		}
 	}
 	w.next++
+	size := sourceCapacity(len(body))
+	body = extendSymbol(body, size)[:len(body):size]
 	*w.get(n) = codedSource{now, body}
 	return n
 }

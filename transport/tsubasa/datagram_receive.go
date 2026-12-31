@@ -1,7 +1,6 @@
 package tsubasa
 
 import (
-	"bytes"
 	"sort"
 	"time"
 )
@@ -43,9 +42,13 @@ func (r *datagramRow) remove(other *datagramRow) {
 	f.addScaled(&r.parity, r.symbol, other.symbol, scale)
 }
 
-func (r *datagramRow) subtract(b []byte, scale byte) {
-	r.symbol = extendSymbol(r.symbol, len(b)+symbolLengthSize)
-	fecTables().addSymbol(&r.parity, r.symbol, b, scale)
+func (r *datagramRow) subtract(x *codedSource, scale byte) {
+	width := max(len(r.symbol), len(x.body)+symbolLengthSize)
+	if size := cap(x.body) + symbolLengthSize; size > cap(r.symbol) {
+		r.symbol = extendSymbol(r.symbol, size)
+	}
+	r.symbol = r.symbol[:width]
+	fecTables().addSource(&r.parity, r.symbol[:cap(r.symbol)], x, scale)
 }
 
 func (d *datagramDecoder) insert(r *datagramRow) {
@@ -112,7 +115,7 @@ func (d *datagramDecoder) skipTo(n uint64, now time.Time) {
 
 func (d *datagramDecoder) fill(n uint64, b []byte) time.Time {
 	if x := d.get(n); x != nil {
-		x.body = bytes.Clone(b)
+		x.body = cloneSource(b)
 	}
 	i := d.gapIndex(n)
 	if i == len(d.gaps) || d.gaps[i].number != n {
@@ -153,7 +156,7 @@ func (d *datagramDecoder) source(seq uint32, b []byte, now time.Time) (bool, [][
 	n := nearest(uint64(seq), d.next-1, 24)
 	if n >= d.next {
 		d.skipTo(n, now)
-		d.push(bytes.Clone(b), now)
+		d.push(cloneSource(b), now)
 		return true, nil
 	}
 	x := d.get(n)
@@ -172,7 +175,7 @@ func (d *datagramDecoder) source(seq uint32, b []byte, now time.Time) (bool, [][
 	for i := len(d.rows) - 1; i >= 0; i-- {
 		r := d.rows[i]
 		if scale := r.unknown[n]; scale != 0 {
-			r.subtract(b, scale)
+			r.subtract(x, scale)
 			delete(r.unknown, n)
 			if r.pivot == n {
 				moved = r
@@ -197,7 +200,9 @@ func (d *datagramDecoder) repair(last, code uint16, b []byte, now time.Time) [][
 	if i == len(d.gaps) || d.gaps[i].number > n {
 		return nil
 	}
-	r := &datagramRow{unknown: make(map[uint64]byte), symbol: bytes.Clone(b)}
+	size := symbolLengthSize + sourceCapacity(len(b)-symbolLengthSize)
+	r := &datagramRow{unknown: make(map[uint64]byte), symbol: make([]byte, len(b), size)}
+	copy(r.symbol, b)
 	valid := true
 	selectSources(last, code, func(back uint64, scale byte) {
 		id := n - back
@@ -206,7 +211,7 @@ func (d *datagramDecoder) repair(last, code uint16, b []byte, now time.Time) [][
 		case x == nil || x.body == nil && id < d.low:
 			valid = false
 		case x.body != nil:
-			r.subtract(x.body, scale)
+			r.subtract(x, scale)
 		default:
 			r.unknown[id] = scale
 		}

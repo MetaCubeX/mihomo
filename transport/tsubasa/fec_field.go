@@ -9,7 +9,10 @@ import (
 	"github.com/klauspost/reedsolomon"
 )
 
-const gfSize = 1 << 8
+const (
+	gfSize       = 1 << 8
+	fecBlockSize = 32 // bytes per block for shard multiplication
+)
 
 type fecCode struct {
 	encoder reedsolomon.Encoder
@@ -17,28 +20,31 @@ type fecCode struct {
 	inverse [gfSize]byte
 }
 
+func newFECEncoder(rows [][]byte) reedsolomon.Encoder {
+	enc, err := reedsolomon.New(len(rows[0]), len(rows), reedsolomon.WithCustomMatrix(rows),
+		reedsolomon.WithInversionCache(false), reedsolomon.WithMinSplitSize(maxPacketSize))
+	if err != nil {
+		panic(err)
+	}
+	return enc
+}
+
 // A single parity row [1, 2, ..., 255] covers every nonzero coefficient
-// in Tsubasa's GF(256). Each column selects a multiplier, so even a group
-// of more than 255 packets needs just this one encoder.
+// in Tsubasa's GF(256). Each column selects a multiplier, independent of
+// the number of sources in a group.
 var fecTables = once.OnceValue(func() *fecCode {
 	f := new(fecCode)
 	for i := range f.product[1] {
 		f.product[1][i] = byte(i)
 	}
 	f.inverse[1] = 1
-	enc, err := reedsolomon.New(gfSize-1, 1,
-		reedsolomon.WithCustomMatrix([][]byte{f.product[1][1:]}),
-		reedsolomon.WithInversionCache(false))
-	if err != nil {
-		panic(err)
-	}
-	f.encoder = enc
+	f.encoder = newFECEncoder([][]byte{f.product[1][1:]})
 
 	// Encode all byte values once for lengths, sparse rows and short inputs.
 	var parity [1][]byte
 	for i := 2; i < gfSize; i++ {
 		parity[0] = f.product[i][:]
-		if err := enc.EncodeIdx(f.product[1][:], i-1, parity[:]); err != nil {
+		if err := f.encoder.EncodeIdx(f.product[1][:], i-1, parity[:]); err != nil {
 			panic(err)
 		}
 		f.inverse[i] = byte(bytes.IndexByte(parity[0], 1))
@@ -60,12 +66,8 @@ func (f *fecCode) addScaled(p *fecParity, dst, src []byte, c byte) {
 	}
 	dst = dst[:len(src)]
 	// Tiny symbols cost less to look up than to submit as a shard.
-	const minShardSize = 32
-	if len(src) < minShardSize {
-		mul := &f.product[c]
-		for i, v := range src {
-			dst[i] ^= mul[v]
-		}
+	if len(src) < fecBlockSize {
+		f.addShort(dst, src, c)
 		return
 	}
 
@@ -79,10 +81,21 @@ func (f *fecCode) addScaled(p *fecParity, dst, src []byte, c byte) {
 	p[0] = nil
 }
 
-func (f *fecCode) addSymbol(p *fecParity, dst, src []byte, c byte) {
+func (f *fecCode) addShort(dst, src []byte, c byte) {
 	mul := &f.product[c]
-	dst[0] ^= mul[byte(len(src)>>8)]
-	dst[1] ^= mul[byte(len(src))]
+	for i, v := range src {
+		dst[i] ^= mul[v]
+	}
+}
+
+func (f *fecCode) addLength(dst []byte, n int, c byte) {
+	mul := &f.product[c]
+	dst[0] ^= mul[byte(n>>8)]
+	dst[1] ^= mul[byte(n)]
+}
+
+func (f *fecCode) addSymbol(p *fecParity, dst, src []byte, c byte) {
+	f.addLength(dst, len(src), c)
 	f.addScaled(p, dst[symbolLengthSize:], src, c)
 }
 

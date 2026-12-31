@@ -251,7 +251,11 @@ func (s *session) sendDatagramFrames(header, b []byte, frameHeader, chunk int) {
 			buf = s.buffers.get(frameHeader + n)
 			p = buf.data
 		} else {
-			p = make([]byte, 0, frameHeader+n)
+			size := frameHeader + n
+			if s.along != nil {
+				size = sourceCapacity(size)
+			}
+			p = make([]byte, 0, size)
 		}
 		switch frameHeader {
 		case shortDataHeaderSize:

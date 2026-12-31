@@ -1,6 +1,9 @@
 package tsubasa
 
-import "encoding/binary"
+import (
+	"crypto/subtle"
+	"encoding/binary"
+)
 
 // Section 5.11 defines the short repair number. Handshake pieces and
 // stream stripes use generation zero.
@@ -57,23 +60,35 @@ func encodeRepair(packets [][]byte, seed uint32, legacy bool) []byte {
 		}
 	}
 	out := make([]byte, width+symbolLengthSize)
-	f := fecTables()
 	var parity fecParity
-	var row [maxFECGroup]byte
-	for i, c := range coefficients(seed, row[:len(packets)], legacy) {
-		f.addSymbol(&parity, out, packets[i], c)
-	}
+	parity.encode(out, packets, seed, legacy)
 	return out
 }
 
-// recoverSymbols eliminates known columns before solving for the erasures.
-// A dependent row is harmless. Only commit the result when all lengths fit.
+// The caller supplies a zeroed symbol, which can be part of a send buffer.
+func (p *fecParity) encode(out []byte, packets [][]byte, seed uint32, legacy bool) {
+	f := fecTables()
+	var row [maxFECGroup]byte
+	for i, c := range coefficients(seed, row[:len(packets)], legacy) {
+		f.addSymbol(p, out, packets[i], c)
+	}
+}
+
+// Handshake pieces and legacy datagram groups need no stripe workspace.
 func recoverSymbols(src [][]byte, repairs []repair, legacy bool) bool {
+	return solveSymbols(src, repairs, legacy, nil)
+}
+
+// Eliminate known columns before solving for the erasures. A dependent
+// row is harmless. Only commit the result when all lengths fit.
+func solveSymbols(src [][]byte, repairs []repair, legacy bool, work *stripeFEC) bool {
 	missing := make([]int, 0, len(repairs))
+	longest := 0
 	for i, p := range src {
 		if p == nil {
 			missing = append(missing, i)
 		}
+		longest = max(longest, len(p))
 	}
 	n := len(missing)
 	if n == 0 {
@@ -82,28 +97,48 @@ func recoverSymbols(src [][]byte, repairs []repair, legacy bool) bool {
 	if len(repairs) < n {
 		return false
 	}
-	basis := make([][]byte, n)
 	width := len(repairs[0].data)
-	if width < symbolLengthSize {
+	if width < longest+symbolLengthSize {
 		return false
 	}
-	var parity fecParity
+	var parity *fecParity
+	if work != nil {
+		parity = &work.parity
+	} else {
+		parity = new(fecParity)
+	}
+	basis := make([][]byte, n)
 	var coeff [maxFECGroup]byte
 	f := fecTables()
 	rank := 0
-	for _, r := range repairs {
-		if len(r.data) != width {
+	var ready []byte
+	var first int
+	for j, r := range repairs {
+		if len(r.data) != width || n-rank > len(repairs)-j {
 			return false
 		}
-		row := make([]byte, n+width)
-		copy(row[n:], r.data)
-		cs := coefficients(r.seed, coeff[:len(src)], legacy)
-		for i, p := range src {
-			if len(p)+symbolLengthSize > width {
-				return false
+		// Compute the known columns together, leaving elimination in the
+		// original arrival order even if a row turns out to be dependent.
+		if work != nil && !legacy && len(src) >= repairBlockSize && len(ready) == 0 {
+			if start, count := matchingRepairs(repairs[j : j+n-rank]); count >= 2 {
+				first = start
+				ready = work.encodeBatch(nil, src, start, count, width, n)
 			}
-			if p != nil {
-				f.addSymbol(&parity, row[n:], p, cs[i])
+		}
+		var row, cs []byte
+		if len(ready) > 0 {
+			row, ready = ready[:n+width], ready[n+width:]
+			cs = repairRows()[first][:len(src)]
+			first++
+			subtle.XORBytes(row[n:], row[n:], r.data)
+		} else {
+			row = make([]byte, n+width)
+			cs = coefficients(r.seed, coeff[:len(src)], legacy)
+			copy(row[n:], r.data)
+			for i, p := range src {
+				if p != nil {
+					f.addSymbol(parity, row[n:], p, cs[i])
+				}
 			}
 		}
 		for i, pos := range missing {
@@ -114,7 +149,7 @@ func recoverSymbols(src [][]byte, repairs []repair, legacy bool) bool {
 				continue
 			}
 			if basis[i] != nil {
-				f.addScaled(&parity, row[i:], basis[i][i:], v)
+				f.addScaled(parity, row[i:], basis[i][i:], v)
 				continue
 			}
 			f.scale(row[i:], f.inverse[v])
@@ -132,7 +167,7 @@ func recoverSymbols(src [][]byte, repairs []repair, legacy bool) bool {
 	for i := n - 1; i >= 0; i-- {
 		for j := 0; j < i; j++ {
 			if c := basis[j][i]; c != 0 {
-				f.addScaled(&parity, basis[j][n:], basis[i][n:], c)
+				f.addScaled(parity, basis[j][n:], basis[i][n:], c)
 			}
 		}
 		if int(binary.BigEndian.Uint16(basis[i][n:])) > width-symbolLengthSize {

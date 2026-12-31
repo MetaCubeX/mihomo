@@ -36,6 +36,7 @@ type outputStripe struct {
 	on                                *lane
 	sent, quiet, rideBy               time.Time
 	sources                           [][]byte
+	ready                             []byte // consecutive repair symbols awaiting transmission
 	buffers                           []*packetBuffer
 	numbers                           []uint64
 	flying                            []repairFlight
@@ -54,6 +55,10 @@ func (g *outputStripe) cost() int {
 		return 1
 	}
 	return 2
+}
+
+func (g *outputStripe) symbolSize() int {
+	return (g.longest+g.cost()-1)/g.cost() + symbolLengthSize
 }
 
 func (g *outputStripe) missing() int {
@@ -373,6 +378,7 @@ func (m *mux) releaseStripes(now time.Time) {
 			b.release()
 		}
 		g.buffers = nil
+		g.ready = nil
 		g.sources, g.numbers, g.flying = nil, nil, nil
 	}
 	if len(left) == len(t.pending) {
