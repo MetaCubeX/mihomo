@@ -18,9 +18,19 @@ const (
 	IPV6_RECVORIGDSTADDR = 0x4a
 )
 
+func (o UDPOptions) setReplyHopLimit(fd, family int) error {
+	if o.ReplyHopLimit == 0 {
+		return nil
+	}
+	if family == syscall.AF_INET6 {
+		return syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_UNICAST_HOPS, int(o.ReplyHopLimit))
+	}
+	return syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_TTL, int(o.ReplyHopLimit))
+}
+
 // dialUDP acts like net.DialUDP for transparent proxy.
 // It binds to a non-local address(`lAddr`).
-func dialUDP(network string, lAddr, rAddr netip.AddrPort) (uc *net.UDPConn, err error) {
+func (o UDPOptions) dialUDP(network string, lAddr, rAddr netip.AddrPort) (uc *net.UDPConn, err error) {
 	rSockAddr, err := udpAddrToSockAddr(rAddr)
 	if err != nil {
 		return nil, err
@@ -31,7 +41,8 @@ func dialUDP(network string, lAddr, rAddr netip.AddrPort) (uc *net.UDPConn, err 
 		return nil, err
 	}
 
-	fd, err := syscall.Socket(udpAddrFamily(network, lAddr, rAddr), syscall.SOCK_DGRAM, 0)
+	family := udpAddrFamily(network, lAddr, rAddr)
+	fd, err := syscall.Socket(family, syscall.SOCK_DGRAM, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -47,6 +58,10 @@ func dialUDP(network string, lAddr, rAddr netip.AddrPort) (uc *net.UDPConn, err 
 	}
 
 	if err = syscall.SetsockoptInt(fd, syscall.SOL_IP, syscall.IP_TRANSPARENT, 1); err != nil {
+		return nil, err
+	}
+
+	if err = o.setReplyHopLimit(fd, family); err != nil {
 		return nil, err
 	}
 

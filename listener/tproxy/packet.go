@@ -13,11 +13,20 @@ import (
 )
 
 type packet struct {
+	options   UDPOptions
+	sourceKey string
 	pc        net.PacketConn
 	lAddr     netip.AddrPort
 	buf       []byte
 	tunnel    C.Tunnel
 	additions []inbound.Addition
+}
+
+func (c *packet) localKey() string {
+	if c.sourceKey != "" {
+		return c.sourceKey
+	}
+	return c.lAddr.String()
 }
 
 func (c *packet) Data() []byte {
@@ -27,7 +36,7 @@ func (c *packet) Data() []byte {
 // WriteBack opens a new socket binding `addr` to write UDP packet back
 func (c *packet) WriteBack(b []byte, addr net.Addr) (n int, err error) {
 	rAddr := addr.(*net.UDPAddr).AddrPort() // tunnel's handleUDPToLocal will ensure addr is *net.UDPAddr
-	tc, err := createOrGetLocalConn(rAddr, c.lAddr, c.tunnel, c.additions...)
+	tc, err := c.createOrGetLocalConn(rAddr)
 	if err != nil {
 		return
 	}
@@ -52,10 +61,10 @@ func (c *packet) InAddr() net.Addr {
 // this function listen at rAddr and write to lAddr
 // for here, rAddr is the ip/port client want to access
 // lAddr is the ip/port client opened
-func createOrGetLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, additions ...inbound.Addition) (*net.UDPConn, error) {
+func (c *packet) createOrGetLocalConn(rAddr netip.AddrPort) (*net.UDPConn, error) {
 	remote := rAddr.String()
-	local := lAddr.String()
-	natTable := tunnel.NatTable()
+	local := c.localKey()
+	natTable := c.tunnel.NatTable()
 	localConn := natTable.GetForLocalConn(local, remote)
 	// localConn not exist
 	if localConn == nil {
@@ -77,9 +86,9 @@ func createOrGetLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, addition
 				natTable.DeleteLockForLocalConn(local, remote)
 				cond.Broadcast()
 			}()
-			conn, err := listenLocalConn(rAddr, lAddr, tunnel, additions...)
+			conn, err := c.options.listenLocalConn(rAddr, c.lAddr, c.tunnel, c.additions...)
 			if err != nil {
-				log.Errorln("listenLocalConn failed with error: %s, packet loss (rAddr[%T]=%s lAddr[%T]=%s)", err.Error(), rAddr, remote, lAddr, local)
+				log.Errorln("listenLocalConn failed with error: %s, packet loss (rAddr[%T]=%s lAddr[%T]=%s)", err.Error(), rAddr, remote, c.lAddr, c.lAddr)
 				return nil, err
 			}
 			natTable.AddForLocalConn(local, remote, conn)
@@ -91,8 +100,8 @@ func createOrGetLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, addition
 
 // this function listen at rAddr
 // and send what received to program itself, then send to real remote
-func listenLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, additions ...inbound.Addition) (*net.UDPConn, error) {
-	lc, err := dialUDP("udp", rAddr, lAddr)
+func (o UDPOptions) listenLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, additions ...inbound.Addition) (*net.UDPConn, error) {
+	lc, err := o.dialUDP("udp", rAddr, lAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +119,7 @@ func listenLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, additions ...
 			}
 			// since following localPackets are pass through this socket which listen rAddr
 			// I choose current listener as packet's packet conn
-			handlePacketConn(lc, tunnel, buf[:br], lAddr, rAddr, additions...)
+			o.handlePacketConn(lc, tunnel, buf[:br], lAddr, rAddr, additions...)
 		}
 	}()
 	return lc, nil
