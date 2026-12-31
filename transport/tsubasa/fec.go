@@ -61,25 +61,32 @@ func encodeRepair(packets [][]byte, seed uint32, legacy bool) []byte {
 	}
 	out := make([]byte, width+symbolLengthSize)
 	var parity fecParity
-	parity.encode(out, packets, seed, legacy)
+	var row [maxFECGroup]byte
+	fecTables().accumulate(&parity, out, packets, coefficients(seed, row[:len(packets)], legacy), nil)
 	return out
 }
 
-// The caller supplies a zeroed symbol, which can be part of a send buffer.
-func (p *fecParity) encode(out []byte, packets [][]byte, seed uint32, legacy bool) {
-	f := fecTables()
-	var row [maxFECGroup]byte
-	f.accumulate(p, out, packets, coefficients(seed, row[:len(packets)], legacy))
-}
-
-func (f *fecCode) accumulate(p *fecParity, out []byte, packets [][]byte, row []byte) {
-	sum := f.startSum(p, out, len(out)-symbolLengthSize)
+// A repair starts with zeroes on send and the received symbol on recovery.
+// Keep any extra bytes computed by EncodeIdx in the stripe workspace.
+func (f *fecCode) accumulate(p *fecParity, out []byte, packets [][]byte, row []byte, scratch *[]byte) {
+	width := len(out) - symbolLengthSize
+	dst := out
+	if scratch != nil {
+		if span := columnSpan(packets, width); span > width {
+			*scratch = extendSymbol((*scratch)[:0], symbolLengthSize+span)
+			dst = *scratch
+		}
+	}
+	sum := f.startSum(p, dst, width)
 	for i, src := range packets {
 		if len(src) > 0 {
 			sum.add(src, len(src), row[i])
 		}
 	}
 	sum.finish()
+	if len(dst) > len(out) {
+		subtle.XORBytes(out, out, dst)
+	}
 }
 
 // Handshake pieces and legacy datagram groups need no stripe workspace.
@@ -145,7 +152,7 @@ func solveSymbols(src [][]byte, repairs []repair, legacy bool, work *stripeFEC) 
 			row = make([]byte, n+width)
 			cs = coefficients(r.seed, coeff[:len(src)], legacy)
 			copy(row[n:], r.data)
-			f.accumulate(parity, row[n:], src, cs)
+			f.accumulate(parity, row[n:], src, cs, scratch)
 		}
 		for i, pos := range missing {
 			row[i] = cs[pos]

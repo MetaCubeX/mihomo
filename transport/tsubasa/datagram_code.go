@@ -28,15 +28,6 @@ type codedSource struct {
 	body []byte // original length, zero-padded through cap
 }
 
-// A window entry can contribute to many repairs. Pad once so EncodeIdx
-// can process full blocks without extending the symbol on the wire.
-func sourceCapacity(n int) int {
-	if n < fecBlockSize {
-		return n
-	}
-	return (n + fecBlockSize - 1) &^ (fecBlockSize - 1)
-}
-
 func cloneSource(b []byte) []byte {
 	p := make([]byte, len(b), sourceCapacity(len(b)))
 	copy(p, b)

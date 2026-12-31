@@ -214,7 +214,6 @@ func (m *mux) probeRepair(now time.Time) *outputStripe {
 
 func (m *mux) repairPacket(dst []byte, g *outputStripe, l *lane, ride bool) []byte {
 	index := g.parity
-	seed := repairSeed(0, index)
 	width := g.symbolSize()
 	b := m.tx.header(dst)
 	back, span := m.tx.number-g.first, g.last-g.first
@@ -243,10 +242,10 @@ func (m *mux) repairPacket(dst []byte, g *outputStripe, l *lane, ride bool) []by
 			kind = streamFullRepair
 		}
 		b = appendInts(append(b, kind), g.first, span, uint64(count))
-		b = be.AppendUint32(b, seed)
+		b = be.AppendUint32(b, repairSeed(0, index))
 		b = appendInts(b, uint64(width))
 	}
-	b = m.appendRepairSymbol(b, g, seed, width)
+	b = m.appendRepairSymbol(b, g, width)
 	if g.poke > 0 {
 		g.poke--
 	}
@@ -257,7 +256,7 @@ func (m *mux) repairPacket(dst []byte, g *outputStripe, l *lane, ride bool) []by
 
 // Precompute only the symbols due now. The sender still checks each
 // packet against the latest ACKs, path MTU and congestion window.
-func (m *mux) appendRepairSymbol(b []byte, g *outputStripe, seed uint32, width int) []byte {
+func (m *mux) appendRepairSymbol(b []byte, g *outputStripe, width int) []byte {
 	if len(g.ready) == 0 {
 		src := g.sources
 		if !g.whole {
@@ -276,7 +275,7 @@ func (m *mux) appendRepairSymbol(b []byte, g *outputStripe, seed uint32, width i
 		if len(g.ready) == 0 {
 			start := len(b)
 			b = append(b, make([]byte, width)...)
-			m.tx.fec.parity.encode(b[start:], src, seed, false)
+			m.tx.fec.encodeSingle(b[start:], src, g.parity)
 			return b
 		}
 	}

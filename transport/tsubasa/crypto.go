@@ -470,7 +470,8 @@ func (w *wire) sealOn(dst []byte, path byte, frame []byte) ([]byte, error) {
 // open consumes one UDP payload. Plaintext is only returned for a fresh
 // authenticated packet. The bool indicates a new high watermark on its path.
 func (w *wire) open(b []byte) ([]byte, byte, uint64, bool) {
-	return w.openInto(nil, b)
+	p, path, n, fresh := w.openInto(nil, b)
+	return p[:len(p):len(p)], path, n, fresh
 }
 
 // Leave the ciphertext intact: the listener may need to try another
@@ -541,6 +542,13 @@ func (w *wire) openInto(dst, b []byte) ([]byte, byte, uint64, bool) {
 	}
 	var nonce [gcmNonceSize]byte
 	be.PutUint64(nonce[len(nonce)-8:], uint64(flags)<<packetNumberBits|n)
+	// Stream FEC may split a packet in two. Round large allocations to a
+	// pair of blocks, keeping the extra space below one eighth of the size.
+	// Only stream frames retained by the inbox keep the spare capacity.
+	const alignment = 2 * repairAlignment
+	if size := len(b) - h - gcmTagSize; cap(dst) < size && size >= 8*alignment {
+		dst = make([]byte, 0, (size+alignment-1)&^(alignment-1))
+	}
 	p, err := w.keys.rx.Open(dst[:0], nonce[:], b[h:], header)
 	fresh := n >= window.next
 	if err != nil || !window.accept(n) {

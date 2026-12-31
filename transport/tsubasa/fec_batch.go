@@ -110,9 +110,37 @@ func clearSymbols(src [][]byte) {
 	}
 }
 
+// Only full-width columns share the parity slice. For a short tail,
+// processing it directly costs less than setting up a padded output.
+func columnSpan(src [][]byte, width int) int {
+	if width < minBatchBytes || width%fecBlockSize < fecBlockSize/4 {
+		return width
+	}
+	span := sourceCapacity(width)
+	for _, p := range src {
+		if len(p) == width && cap(p) < span {
+			return width
+		}
+	}
+	return span
+}
+
+// Use the same coefficient rows as a batch, even when only one repair
+// is due. The caller supplies a zeroed symbol in the send buffer.
+func (w *stripeFEC) encodeSingle(out []byte, src [][]byte, index int) {
+	var row []byte
+	if index < repairBatchLimit {
+		row = repairRows()[index][:len(src)]
+	} else {
+		var coeff [2 * maxStripeSize]byte
+		row = coefficients(repairSeed(0, index), coeff[:len(src)], false)
+	}
+	fecTables().accumulate(&w.parity, out, src, row, &w.partial)
+}
+
 // Pick the common prefix of the full packets or their two halves, and
 // the possibly larger input span that Encode can read from each buffer.
-func batchPrefix(src [][]byte, width int) (size, span int) {
+func batchPrefix(src [][]byte, width, count int) (size, span int) {
 	if len(src) < repairBlockSize || len(src) > 2*maxStripeSize || width < minBatchBytes {
 		return 0, 0
 	}
@@ -135,7 +163,13 @@ func batchPrefix(src [][]byte, width int) (size, span int) {
 	// Stripe buffers are retained under the session lock. Encode works
 	// byte by byte, so bytes beyond size can be read without zeroing
 	// them as long as we discard the corresponding output.
-	span = (size + repairAlignment - 1) &^ (repairAlignment - 1)
+	// The AVX2 loops in reedsolomon's Encode process 32 bytes at a time
+	// for four outputs and 64 bytes for two or three outputs.
+	alignment := repairAlignment
+	if count == repairBatchSize {
+		alignment = fecBlockSize
+	}
+	span = (size + alignment - 1) &^ (alignment - 1)
 	if span <= capacity {
 		return size, span
 	}
@@ -162,7 +196,7 @@ func matchingRepairs(rs []repair) (int, int) {
 // encodeBatch forms consecutive repair symbols. On receive, reserve space for
 // the missing coefficients before each symbol so it can be solved in place.
 func (w *stripeFEC) encodeBatch(buf []byte, src [][]byte, first, count, width, missing int) []byte {
-	size, span := batchPrefix(src, width-symbolLengthSize)
+	size, span := batchPrefix(src, width-symbolLengthSize, count)
 	if size == 0 {
 		return nil
 	}

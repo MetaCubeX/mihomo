@@ -15,6 +15,15 @@ const (
 	minScaleBytes = 256 // avoid clearing and copying scratch for short pivot rows
 )
 
+// EncodeIdx can process full blocks without extending the wire symbol.
+// UDP sources have zero padding. Stream repairs discard any extra output.
+func sourceCapacity(n int) int {
+	if n < fecBlockSize {
+		return n
+	}
+	return (n + fecBlockSize - 1) &^ (fecBlockSize - 1)
+}
+
 type fecCode struct {
 	encoder reedsolomon.Encoder
 	product [gfSize][gfSize]byte
@@ -124,7 +133,7 @@ func (f *fecCode) scale(p *fecParity, b []byte, c byte, scratch *[]byte) {
 
 // Full-width inputs share the same EncodeIdx output and contribute
 // their length once, multiplied by the sum of their coefficients.
-// UDP shards include zero padding, so width is the unpadded length.
+// Width is the original length even when a shard spans a full final block.
 type symbolSum struct {
 	code   *fecCode
 	parity *fecParity
@@ -143,7 +152,7 @@ func (s *symbolSum) add(src []byte, n int, c byte) {
 			s.parity[0] = s.dst[symbolLengthSize:]
 		}
 		s.sum ^= c
-		s.code.addColumn(s.parity, src, c)
+		s.code.addColumn(s.parity, src[:len(s.parity[0])], c)
 		return
 	}
 	s.code.addLength(s.dst, n, c)

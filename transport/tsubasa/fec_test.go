@@ -283,6 +283,19 @@ func TestFEC(t *testing.T) {
 			}
 		}
 		width := len(src[0]) + symbolLengthSize
+		for _, index := range []int{tc.first, repairBatchLimit} {
+			// Neither the next field in the send buffer nor the extra bytes
+			// of a retained packet are part of the repair.
+			buf := make([]byte, width+repairAlignment)
+			tail := buf[width:]
+			rng.Read(tail)
+			before := bytes.Clone(tail)
+			work.encodeSingle(buf[:width], src, index)
+			want := referenceEncodeRepair(src, repairSeed(0, index), false)
+			if !bytes.Equal(buf[:width], want) || !bytes.Equal(tail, before) {
+				t.Fatalf("stream repair %d for %+v", index, tc)
+			}
+		}
 		count := min(repairBatchSize, tc.lost)
 		batch = work.encodeBatch(batch, src, tc.first, count, width, 0)
 		for i, r := range repairs[:count] {
@@ -291,6 +304,10 @@ func TestFEC(t *testing.T) {
 			}
 		}
 		got := append([][]byte(nil), src...)
+		got[0] = nil
+		if !solveSymbols(got, repairs[:1], false, &work) || !bytes.Equal(got[0], src[0]) {
+			t.Fatalf("single recovery failed for %+v", tc)
+		}
 		for i := range repairs {
 			got[i*(len(src)-1)/(tc.lost-1)] = nil
 		}
@@ -375,5 +392,19 @@ func BenchmarkFEC(b *testing.B) {
 				}
 			})
 		}
+		b.Run(fmt.Sprintf("encode/%dx%d/stream", tc.count, tc.size), func(b *testing.B) {
+			// A stream retains its input buffers and writes a single repair
+			// directly into a reserved packet.
+			src := make([][]byte, len(packets))
+			for i, p := range packets {
+				src[i] = append(make([]byte, 0, len(p)+repairAlignment), p...)
+			}
+			out := make([]byte, tc.size+symbolLengthSize)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				work.encodeSingle(extendSymbol(out[:0], len(out)), src, 0)
+			}
+		})
 	}
 }
