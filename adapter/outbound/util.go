@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strconv"
 
+	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/socks5"
@@ -69,6 +70,13 @@ func resolveUDPAddr(ctx context.Context, network, address string, prefer C.DNSPr
 	// which is different with net.ResolveUDPAddr maybe return 4in6 address
 	// 4in6 addresses can cause some strange effects on sing-based code
 	return net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, uint16Port)), nil
+}
+
+func xudpGlobalID(metadata *C.Metadata) [8]byte {
+	if !metadata.SourceValid() {
+		return [8]byte{}
+	}
+	return utils.GlobalID(metadata.UDPSourceKey())
 }
 
 func safeConnClose(c net.Conn, err error) {

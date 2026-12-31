@@ -48,6 +48,16 @@ func association(t *testing.T, source, target netip.AddrPort) string {
 		t.Fatal("packet metadata changed")
 	}
 	key := packet.Key()
+	// Dialing uses a copy. Even a change across the port-53 boundary
+	// must leave the outbound association aligned with the sender.
+	dial := packet.Metadata().Clone()
+	dial.DstPort = 53
+	if target.Port() == 53 {
+		dial.DstPort = 443
+	}
+	if dial.Pure().UDPSourceKey() != key {
+		t.Fatal("outbound association changed after destination rewrite")
+	}
 	// A reply may be from a different endpoint. The original sender key
 	// must be used for both lookups, independent of the actual reply port.
 	for _, port := range []uint16{53, 443} {
