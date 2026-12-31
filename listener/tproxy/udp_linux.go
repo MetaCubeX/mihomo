@@ -3,11 +3,10 @@
 package tproxy
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/netip"
-	"os"
-	"strconv"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -18,82 +17,40 @@ const (
 	IPV6_RECVORIGDSTADDR = 0x4a
 )
 
-// dialUDP acts like net.DialUDP for transparent proxy.
-// It binds to a non-local address(`lAddr`).
-func dialUDP(network string, lAddr, rAddr netip.AddrPort) (uc *net.UDPConn, err error) {
-	rSockAddr, err := udpAddrToSockAddr(rAddr)
+// Binding the original destination before connect can capture unrelated
+// packets, e.g. queries to a DNS resolver on the same host. Bind only the
+// port on a special-purpose address and supply the source IP per datagram.
+var (
+	replyAddr4 = netip.MustParseAddr("192.0.0.8") // RFC 7600
+	replyAddr6 = netip.MustParseAddr("100::1")    // RFC 6666
+)
+
+func listenReply(from, to netip.AddrPort) (*net.UDPConn, error) {
+	network, ip := "udp6", replyAddr6
+	if from.Addr().Unmap().Is4() && to.Addr().Unmap().Is4() {
+		network, ip = "udp4", replyAddr4
+	}
+	lc := net.ListenConfig{Control: func(_, addr string, rc syscall.RawConn) error {
+		return setsockopt(rc, addr)
+	}}
+	pc, err := lc.ListenPacket(context.Background(), network, netip.AddrPortFrom(ip, from.Port()).String())
 	if err != nil {
 		return nil, err
 	}
-
-	lSockAddr, err := udpAddrToSockAddr(lAddr)
-	if err != nil {
-		return nil, err
-	}
-
-	fd, err := syscall.Socket(udpAddrFamily(network, lAddr, rAddr), syscall.SOCK_DGRAM, 0)
-	if err != nil {
-		return nil, err
-	}
-
-	defer func() {
-		if err != nil {
-			syscall.Close(fd)
-		}
-	}()
-
-	if err = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); err != nil {
-		return nil, err
-	}
-
-	if err = syscall.SetsockoptInt(fd, syscall.SOL_IP, syscall.IP_TRANSPARENT, 1); err != nil {
-		return nil, err
-	}
-
-	if err = syscall.Bind(fd, lSockAddr); err != nil {
-		return nil, err
-	}
-
-	if err = syscall.Connect(fd, rSockAddr); err != nil {
-		return nil, err
-	}
-
-	fdFile := os.NewFile(uintptr(fd), fmt.Sprintf("net-udp-dial-%s", rAddr.String()))
-	defer fdFile.Close()
-
-	c, err := net.FileConn(fdFile)
-	if err != nil {
-		return nil, err
-	}
-
-	return c.(*net.UDPConn), nil
+	return pc.(*net.UDPConn), nil
 }
 
-func udpAddrToSockAddr(addr netip.AddrPort) (syscall.Sockaddr, error) {
-	if addr.Addr().Is4() {
-		return &syscall.SockaddrInet4{Addr: addr.Addr().As4(), Port: int(addr.Port())}, nil
+// writeReply sends b to rAddr as if from lAddr.
+func writeReply(uc *net.UDPConn, b []byte, lAddr, rAddr netip.AddrPort) (int, error) {
+	from := lAddr.Addr().Unmap()
+	var oob []byte
+	if from.Is4() {
+		oob = unix.PktInfo4(&unix.Inet4Pktinfo{Spec_dst: from.As4()})
+	} else {
+		oob = unix.PktInfo6(&unix.Inet6Pktinfo{Addr: from.As16()})
 	}
-
-	zoneID, err := strconv.ParseUint(addr.Addr().Zone(), 10, 32)
-	if err != nil {
-		zoneID = 0
-	}
-
-	return &syscall.SockaddrInet6{Addr: addr.Addr().As16(), Port: int(addr.Port()), ZoneId: uint32(zoneID)}, nil
-}
-
-func udpAddrFamily(net string, lAddr, rAddr netip.AddrPort) int {
-	switch net[len(net)-1] {
-	case '4':
-		return syscall.AF_INET
-	case '6':
-		return syscall.AF_INET6
-	}
-
-	if lAddr.Addr().Is4() && rAddr.Addr().Is4() {
-		return syscall.AF_INET
-	}
-	return syscall.AF_INET6
+	n, _, err := uc.WriteMsgUDPAddrPort(b, oob, netip.AddrPortFrom(rAddr.Addr().Unmap(), rAddr.Port()))
+	return n, err
 }
 
 func getOrigDst(oob []byte) (netip.AddrPort, error) {
