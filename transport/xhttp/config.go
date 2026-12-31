@@ -33,6 +33,7 @@ type Config struct {
 	Path                 string
 	Mode                 string
 	Headers              map[string]string
+	DefaultUserAgent     string // client only, used when Headers has no User-Agent
 	NoGRPCHeader         bool
 	XPaddingBytes        string
 	XPaddingObfsMode     bool
@@ -109,6 +110,9 @@ func (c *Config) GetRequestHeader() http.Header {
 	h := http.Header{}
 	for k, v := range c.Headers {
 		h.Set(k, v)
+	}
+	if c.DefaultUserAgent != "" && len(h.Values("User-Agent")) == 0 {
+		h.Set("User-Agent", c.DefaultUserAgent)
 	}
 	TryDefaultHeadersWith(h, "fetch")
 	return h
