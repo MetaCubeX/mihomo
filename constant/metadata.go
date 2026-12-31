@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+
+	"github.com/metacubex/mihomo/common/utils"
 )
 
 // SOCKS address types as defined in RFC 1928 section 5.
@@ -225,6 +227,8 @@ type Metadata struct {
 
 	RawSrcAddr net.Addr `json:"-"`
 	RawDstAddr net.Addr `json:"-"`
+	// UDPAssociation identifies concurrent sessions of the same client socket.
+	UDPAssociation string `json:"-"`
 	// Only domain rule
 	SniffHost string `json:"sniffHost"`
 }
@@ -235,6 +239,17 @@ func (m *Metadata) RemoteAddress() string {
 
 func (m *Metadata) SourceAddress() string {
 	return net.JoinHostPort(m.SrcIP.String(), strconv.FormatUint(uint64(m.SrcPort), 10))
+}
+
+// XUDPGlobalID distinguishes concurrent associations at the same server.
+func (m *Metadata) XUDPGlobalID() [8]byte {
+	if !m.SourceValid() {
+		return [8]byte{}
+	}
+	if m.UDPAssociation != "" {
+		return utils.GlobalID(m.UDPAssociation)
+	}
+	return utils.GlobalID(m.SourceAddress())
 }
 
 func (m *Metadata) SourceAddrPort() netip.AddrPort {

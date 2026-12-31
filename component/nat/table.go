@@ -18,6 +18,15 @@ type entry struct {
 	LocalLockMap    xsync.Map[string, *sync.Cond]
 }
 
+// Get returns a live association without creating a new one for a cached route.
+func (t *Table) Get(key string) (C.PacketSender, bool) {
+	entry, ok := t.getEntry(key)
+	if !ok {
+		return nil, false
+	}
+	return entry.PacketSender, true
+}
+
 func (t *Table) GetOrCreate(key string, maker func() C.PacketSender) (C.PacketSender, bool) {
 	item, loaded := t.mapping.LoadOrStoreFn(key, func() *entry {
 		return &entry{
