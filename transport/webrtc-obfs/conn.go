@@ -383,12 +383,15 @@ type ClientPacketConn struct {
 	peerAddr atomic.Value // net.Addr
 	lastTxNs atomic.Int64
 
-	hsMu      sync.Mutex
-	hsDone    chan struct{}
-	dtls      *dtlsLiteClient
-	kaOnce    sync.Once
-	closeOnce sync.Once
-	closeCh   chan struct{}
+	hsMu         sync.Mutex
+	hsDone       chan struct{}
+	dtls         *dtlsLiteClient
+	activeReader atomic.Int32
+	stunRespCh   chan []byte
+	dtlsRxCh     chan []byte
+	kaOnce       sync.Once
+	closeOnce    sync.Once
+	closeCh      chan struct{}
 }
 
 // WrapClientPacketConnWithConfig returns a zero-dep RFC 7983 client wrapper around conn.
@@ -399,6 +402,8 @@ func WrapClientPacketConnWithConfig(conn net.PacketConn, cfg ClientConfig) *Clie
 		PacketConn: conn,
 		secret:     cfg.STUNSecret,
 		iceUser:    hex.EncodeToString(ub[:4]) + ":" + hex.EncodeToString(ub[4:8]),
+		stunRespCh: make(chan []byte, 8),
+		dtlsRxCh:   make(chan []byte, 16),
 		closeCh:    make(chan struct{}),
 	}
 	c.media.init()
@@ -428,6 +433,79 @@ func (c *ClientPacketConn) keepaliveLoop() {
 	}
 }
 
+func pushPacketNonBlocking(ch chan []byte, raw []byte) {
+	cp := make([]byte, len(raw))
+	copy(cp, raw)
+	select {
+	case ch <- cp:
+	default:
+	}
+}
+
+func (c *ClientPacketConn) recvHandshakePacket(wantSTUN bool, wait time.Duration, touchedDeadline *bool) ([]byte, bool, error) {
+	ch := c.dtlsRxCh
+	if wantSTUN {
+		ch = c.stunRespCh
+	}
+
+	// Fast path: packet already demuxed by concurrent ReadFrom.
+	select {
+	case pkt := <-ch:
+		return pkt, true, nil
+	default:
+	}
+
+	// When quic-go (or another reader) is already inside ReadFrom, wait on the
+	// demuxed channel instead of competing on PacketConn.ReadFrom or mutating
+	// its read deadline.
+	if c.activeReader.Load() > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case pkt := <-ch:
+			return pkt, true, nil
+		case <-timer.C:
+			return nil, false, nil
+		case <-c.closeCh:
+			return nil, false, net.ErrClosed
+		}
+	}
+
+	*touchedDeadline = true
+	_ = c.PacketConn.SetReadDeadline(time.Now().Add(wait))
+	var buf [2048]byte
+	n, _, err := c.PacketConn.ReadFrom(buf[:])
+	if err != nil {
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if n == 0 {
+		return nil, false, nil
+	}
+	raw := buf[:n]
+	if isSTUNPacket(raw) {
+		if wantSTUN {
+			cp := make([]byte, n)
+			copy(cp, raw)
+			return cp, true, nil
+		}
+		pushPacketNonBlocking(c.stunRespCh, raw)
+		return nil, false, nil
+	}
+	if isDTLSRecord(raw) {
+		if !wantSTUN {
+			cp := make([]byte, n)
+			copy(cp, raw)
+			return cp, true, nil
+		}
+		pushPacketNonBlocking(c.dtlsRxCh, raw)
+		return nil, false, nil
+	}
+	return nil, false, nil
+}
+
 func (c *ClientPacketConn) ensureConnected(addr net.Addr) error {
 	if c.keys.Load() != nil {
 		return nil
@@ -437,24 +515,32 @@ func (c *ClientPacketConn) ensureConnected(addr net.Addr) error {
 		c.hsMu.Unlock()
 		return nil
 	}
-	// Run STUN + DTLS 1.2 handshake directly with 300ms retry pacing.
+	touchedDeadline := false
+	defer func() {
+		if touchedDeadline {
+			_ = c.PacketConn.SetReadDeadline(time.Time{})
+		}
+	}()
+
+	// Run STUN + DTLS 1.2 handshake with 300ms retry pacing.
 	req, _ := buildSTUNBindingRequest(c.iceUser, c.secret, 2130706431, 0x123456789ABCDEF0)
-	_ = c.PacketConn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-	var buf [2048]byte
 	gotSTUN := false
 	for attempt := 0; attempt < 6 && !gotSTUN; attempt++ {
 		if _, err := c.PacketConn.WriteTo(req, addr); err != nil {
 			c.hsMu.Unlock()
 			return err
 		}
-		n, _, err := c.PacketConn.ReadFrom(buf[:])
-		if err == nil && isSTUNPacket(buf[:n]) {
-			if m, perr := parseSTUN(buf[:n]); perr == nil && m.msgType == stunTypeBindingResponse {
+		pkt, ok, err := c.recvHandshakePacket(true, 300*time.Millisecond, &touchedDeadline)
+		if err != nil {
+			c.hsMu.Unlock()
+			return err
+		}
+		if ok && isSTUNPacket(pkt) {
+			if m, perr := parseSTUN(pkt); perr == nil && m.msgType == stunTypeBindingResponse {
 				gotSTUN = true
 				break
 			}
 		}
-		_ = c.PacketConn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
 	}
 
 	// Browser-like 95..210ms jitter between STUN success and DTLS ClientHello.
@@ -472,20 +558,19 @@ func (c *ClientPacketConn) ensureConnected(addr net.Addr) error {
 
 	deadline := time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
-		_ = c.PacketConn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-		n, _, err := c.PacketConn.ReadFrom(buf[:])
+		pkt, ok, err := c.recvHandshakePacket(false, 300*time.Millisecond, &touchedDeadline)
 		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				_, _ = c.PacketConn.WriteTo(lastFlight, addr)
-				continue
-			}
 			c.hsMu.Unlock()
 			return err
 		}
-		if !isDTLSRecord(buf[:n]) {
+		if !ok {
+			_, _ = c.PacketConn.WriteTo(lastFlight, addr)
 			continue
 		}
-		replies, herr := c.dtls.handle(buf[:n])
+		if !isDTLSRecord(pkt) {
+			continue
+		}
+		replies, herr := c.dtls.handle(pkt)
 		if herr != nil {
 			c.hsMu.Unlock()
 			return herr
@@ -501,13 +586,11 @@ func (c *ClientPacketConn) ensureConnected(addr net.Addr) error {
 			c.keys.Store(c.dtls.keys)
 			c.peerAddr.Store(addr)
 			c.lastTxNs.Store(time.Now().UnixNano())
-			_ = c.PacketConn.SetReadDeadline(time.Time{})
 			c.kaOnce.Do(func() { go c.keepaliveLoop() })
 			c.hsMu.Unlock()
 			return nil
 		}
 	}
-	_ = c.PacketConn.SetReadDeadline(time.Time{})
 	c.hsMu.Unlock()
 	return errDTLSHandshake
 }
@@ -529,6 +612,9 @@ func (c *ClientPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 }
 
 func (c *ClientPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	c.activeReader.Add(1)
+	defer c.activeReader.Add(-1)
+
 	var buf [2048]byte
 	for {
 		n, addr, err := c.PacketConn.ReadFrom(buf[:])
@@ -539,6 +625,14 @@ func (c *ClientPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			continue
 		}
 		raw := buf[:n]
+		if isSTUNPacket(raw) {
+			pushPacketNonBlocking(c.stunRespCh, raw)
+			continue
+		}
+		if isDTLSRecord(raw) {
+			pushPacketNonBlocking(c.dtlsRxCh, raw)
+			continue
+		}
 		if raw[0] >= 0x80 && raw[0] <= 0xBF {
 			kp := c.keys.Load()
 			if kp == nil {

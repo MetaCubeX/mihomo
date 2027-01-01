@@ -404,3 +404,83 @@ func TestClientOpusKeepaliveWhenIdle(t *testing.T) {
 		t.Fatalf("expected idle Opus keepalives (>=2), got %d", got)
 	}
 }
+
+func TestConcurrentReadFromBeforeWriteTo(t *testing.T) {
+	secret := DeriveSTUNSecret("concurrent-repro")
+	srvRaw, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen server: %v", err)
+	}
+	defer srvRaw.Close()
+
+	cliRaw, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen client: %v", err)
+	}
+	defer cliRaw.Close()
+
+	srv := WrapServerPacketConnWithConfig(srvRaw, ServerConfig{
+		Strict:      true,
+		STUNSecrets: []string{secret},
+	})
+	defer srv.Close()
+
+	cli := WrapClientPacketConnWithConfig(cliRaw, ClientConfig{
+		STUNSecret: secret,
+	})
+	defer cli.Close()
+
+	srvErr := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 2048)
+		n, addr, err := srv.ReadFrom(buf)
+		if err != nil {
+			srvErr <- err
+			return
+		}
+		if _, err := srv.WriteTo(buf[:n], addr); err != nil {
+			srvErr <- err
+			return
+		}
+		srvErr <- nil
+	}()
+
+	// Start client ReadFrom BEFORE WriteTo, mirroring quic-go inside mihomo.
+	cliGot := make(chan string, 1)
+	cliErr := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 2048)
+		n, _, err := cli.ReadFrom(buf)
+		if err != nil {
+			cliErr <- err
+			return
+		}
+		cliGot <- string(buf[:n])
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+
+	if _, err := cli.WriteTo([]byte("mihomo-3735"), srvRaw.LocalAddr()); err != nil {
+		t.Fatalf("WriteTo failed: %v", err)
+	}
+
+	select {
+	case err := <-srvErr:
+		if err != nil {
+			t.Fatalf("server error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("server timed out waiting for data")
+	}
+
+	select {
+	case got := <-cliGot:
+		if got != "mihomo-3735" {
+			t.Fatalf("unexpected echo payload: %q", got)
+		}
+	case err := <-cliErr:
+		t.Fatalf("client ReadFrom error: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("client ReadFrom timed out waiting for echo")
+	}
+}
