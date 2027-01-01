@@ -359,12 +359,18 @@ func TestSiteFallback(t *testing.T) {
 	b.register(true)
 	defer a.register(false)
 	defer b.register(false)
+	// Both ports are driven synchronously. A pause while processing one
+	// Initial must not rate-limit the rest of the test flight.
+	handle := func(e *endpoint, p []byte, addr net.Addr) {
+		e.trials.debt[trialInitial] = 0
+		e.handle(p, addr)
+	}
 	visitor := newMemoryPacketConn(2000)
 	defer visitor.Close()
 	dcid := randomBytes(8)
 	keys := initialSecret(dcid, true)
 	large := keys.sealSize(dcid, nil, nil, 0, cryptoFrame(nil, 0, []byte{1}), maxInitialSize+1)
-	a.handle(large, visitor)
+	handle(a, large, visitor)
 	if len(s.initials) != 0 {
 		t.Fatal("retained an oversized incomplete Initial")
 	}
@@ -374,7 +380,7 @@ func TestSiteFallback(t *testing.T) {
 	}
 	// A flight split across two ports still has one eight-datagram limit.
 	for _, p := range flight[:maxInitialHeld] {
-		a.handle(p, visitor)
+		handle(a, p, visitor)
 	}
 	s.mu.RLock()
 	visitors := len(s.visitors)
@@ -382,7 +388,7 @@ func TestSiteFallback(t *testing.T) {
 	if visitors != 0 {
 		t.Fatal("incomplete flight released too early")
 	}
-	b.handle(flight[maxInitialHeld], visitor)
+	handle(b, flight[maxInitialHeld], visitor)
 	site.SetReadDeadline(time.Now().Add(2 * time.Second))
 	buf := make([]byte, 2048)
 	for i, initial := range flight {
@@ -396,8 +402,8 @@ func TestSiteFallback(t *testing.T) {
 	defer other.Close()
 	initial := flight[0]
 	be.PutUint32(initial[1:], quicVersion2)
-	a.handle(initial[:1199], other)
-	a.handle(initial, other)
+	handle(a, initial[:1199], other)
+	handle(a, initial, other)
 	n, _, err := site.ReadFrom(buf)
 	if err != nil || !bytes.Equal(buf[:n], initial) {
 		t.Fatal("unexpected long header fallback", n, err)
