@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/arc"
@@ -44,6 +45,8 @@ type Resolver struct {
 	fallbackDomainFilters []C.DomainMatcher
 	fallbackIPFilters     []C.IpMatcher
 	fallbackLazyQuery     bool
+	resetMu               sync.RWMutex
+	generation            uint64
 	group                 singleflight.Group[*D.Msg]
 	cache                 dnsCache
 	policy                []dnsPolicy
@@ -186,6 +189,8 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
 	q := m.Question[0]
 
+	r.resetMu.RLock()
+	generation := r.generation
 	retryNum := 0
 	retryMax := 3
 	fn := func() (result *D.Msg, err error) {
@@ -202,7 +207,12 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 			}
 
 			if cache {
-				putMsgToCache(r.cache, q, result)
+				// A detached lookup can still finish after a network change.
+				r.resetMu.RLock()
+				if generation == r.generation {
+					putMsgToCache(r.cache, q, result)
+				}
+				r.resetMu.RUnlock()
 			}
 		}()
 
@@ -220,7 +230,9 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 		return
 	}
 
-	ch := r.group.DoChan(q.String(), fn)
+	key := q.String()
+	ch := r.group.DoChan(key, fn)
+	r.resetMu.RUnlock()
 
 	var result singleflight.Result[*D.Msg]
 
@@ -236,7 +248,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 				result := <-ch
 				ret, err, shared := result.Val, result.Err, result.Shared
 				if err != nil && !shared && ret.Opcode < retryMax { // retry
-					r.group.DoChan(q.String(), fn)
+					r.retryLookup(generation, key, fn)
 				}
 			}()
 			return nil, ctx.Err()
@@ -245,7 +257,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 
 	ret, err, shared := result.Val, result.Err, result.Shared
 	if err != nil && !shared && ret.Opcode < retryMax { // retry
-		r.group.DoChan(q.String(), fn)
+		r.retryLookup(generation, key, fn)
 	}
 
 	if err == nil {
@@ -256,6 +268,14 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 	}
 
 	return
+}
+
+func (r *Resolver) retryLookup(generation uint64, key string, fn func() (*D.Msg, error)) {
+	r.resetMu.RLock()
+	if generation == r.generation {
+		r.group.DoChan(key, fn)
+	}
+	r.resetMu.RUnlock()
 }
 
 func (r *Resolver) matchPolicy(m *D.Msg) []dnsClient {
@@ -396,12 +416,21 @@ func (r *Resolver) ClearCache() {
 	}
 }
 
+// Keep generation changes and detaching in-flight calls atomic with respect to
+// lookup registration, retries and cache writes. Never hold resetMu across I/O.
+func (r *Resolver) resetLookups() {
+	r.resetMu.Lock()
+	r.generation++
+	r.group.Reset()
+	r.resetMu.Unlock()
+}
+
 func (r *Resolver) ResetConnection() {
 	if r != nil {
 		// The network changed: lookups still in flight went out on the old network and may never be
 		// answered. Forget them before resetting the clients, which can block (DoH waits for clientMu),
 		// so new requests start a fresh lookup right away instead of joining the old ones.
-		r.group.Reset()
+		r.resetLookups()
 		for _, c := range r.main {
 			c.ResetConnection()
 		}
@@ -413,7 +442,7 @@ func (r *Resolver) ResetConnection() {
 		}
 		// Forget them again after: a lookup that started while the clients were being reset may be using
 		// a connection from before the change, and requests made after ResetConnection must not join it.
-		r.group.Reset()
+		r.resetLookups()
 	}
 }
 
