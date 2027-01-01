@@ -240,6 +240,9 @@ func (c *retryClient) ExchangeContext(_ context.Context, m *D.Msg) (*D.Msg, erro
 
 func TestExchangeRetriesFailedLookupAndCachesRetryResult(t *testing.T) {
 	client := &retryClient{retryStarted: make(chan struct{}), retryRelease: make(chan struct{})}
+	var retryRelease sync.Once
+	releaseRetry := func() { retryRelease.Do(func() { close(client.retryRelease) }) }
+	defer releaseRetry()
 	r := &Resolver{main: []dnsClient{client}, cache: Config{}.newCache()}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -256,12 +259,19 @@ func TestExchangeRetriesFailedLookupAndCachesRetryResult(t *testing.T) {
 
 	result := make(chan *D.Msg, 1)
 	errs := make(chan error, 1)
+	secondCtx := &notifyingContext{Context: ctx, doneCalled: make(chan struct{})}
 	go func() {
-		msg, err := r.ExchangeContext(ctx, m.Copy())
+		msg, err := r.ExchangeContext(secondCtx, m.Copy())
 		result <- msg
 		errs <- err
 	}()
-	close(client.retryRelease)
+	// Done is evaluated after DoChan registration, proving the caller joined the retry.
+	select {
+	case <-secondCtx.doneCalled:
+	case <-ctx.Done():
+		t.Fatal("follow-up did not register with singleflight")
+	}
+	releaseRetry()
 	select {
 	case err := <-errs:
 		if err != nil {
@@ -270,13 +280,18 @@ func TestExchangeRetriesFailedLookupAndCachesRetryResult(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("retry result was not shared or cached")
 	}
-	msg := <-result
-	if len(msg.Answer) != 1 {
-		t.Fatalf("expected one answer, got %#v", msg.Answer)
+	cached, err := r.ExchangeContext(ctx, m.Copy())
+	if err != nil {
+		t.Fatalf("cached lookup failed: %v", err)
 	}
-	a, ok := msg.Answer[0].(*D.A)
-	if !ok || !a.A.Equal(net.IPv4(192, 0, 2, 2)) {
-		t.Fatalf("expected retry answer (192.0.2.2), got %v", msg.Answer)
+	for _, msg := range []*D.Msg{<-result, cached} {
+		if msg == nil || len(msg.Answer) != 1 {
+			t.Fatalf("expected one answer in retry and cached replies, got %#v", msg)
+		}
+		a, ok := msg.Answer[0].(*D.A)
+		if !ok || !a.A.Equal(net.IPv4(192, 0, 2, 2)) {
+			t.Fatalf("expected retry answer (192.0.2.2), got %v", msg.Answer)
+		}
 	}
 	if got := client.calls.Load(); got != 2 {
 		t.Fatalf("got %d client calls, want 2 including one retry", got)
