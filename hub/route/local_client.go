@@ -10,7 +10,8 @@ import (
 	"github.com/metacubex/http/httptest"
 )
 
-const localClientUserAgent = "mihomo-local-client"
+const ctxKeyLocalClient = contextKey("local client")
+const localDoHPath = "/dns-query"
 
 // LocalClient calls the running mihomo core in-process. All clients share the
 // same core. Only give trusted code access, as no controller secret is checked.
@@ -19,9 +20,10 @@ type LocalClient struct {
 }
 
 // NewLocalClient builds the controller API without opening a listener.
+// When DNS is enabled, /dns-query accepts DoH GET and POST requests.
 // Configure SetEmbedMode and Register before creating the client.
 func NewLocalClient() *LocalClient {
-	return &LocalClient{handler: router(false, "", "", Cors{})}
+	return &LocalClient{handler: router(false, "", localDoHPath, Cors{})}
 }
 
 func localRequest(ctx context.Context, method, path string, body []byte) (*http.Request, error) {
@@ -31,14 +33,18 @@ func localRequest(ctx context.Context, method, path string, body []byte) (*http.
 	if method == "" || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.Contains(path, "#") {
 		return nil, errors.New("invalid local API method or path")
 	}
+	ctx = context.WithValue(ctx, ctxKeyLocalClient, true)
 	req, err := http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.RequestURI = req.URL.RequestURI()
-	req.Header.Set("User-Agent", localClientUserAgent)
 	if len(body) > 0 {
-		req.Header.Set("Content-Type", "application/json")
+		if req.URL.Path == localDoHPath {
+			req.Header.Set("Content-Type", "application/dns-message")
+		} else {
+			req.Header.Set("Content-Type", "application/json")
+		}
 	}
 	return req, nil
 }
@@ -97,7 +103,7 @@ func (c *LocalClient) Subscribe(ctx context.Context, method, path string, body [
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(req.Context())
 	go func() {
 		defer cancel()
 		c.serve(req.WithContext(ctx), callback)

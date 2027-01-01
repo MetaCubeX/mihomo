@@ -1,6 +1,6 @@
 package route
 
-var (
+const (
 	CtxKeyProxyName    = contextKey("proxy name")
 	CtxKeyProviderName = contextKey("provider name")
 	CtxKeyProxy        = contextKey("proxy")

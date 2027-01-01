@@ -447,7 +447,7 @@ func memory(w http.ResponseWriter, r *http.Request) {
 		inuse := t.Memory()
 		// make chat.js begin with zero
 		// this is shit var,but we need output 0 for first time
-		if first && r.UserAgent() != localClientUserAgent {
+		if first && r.Context().Value(ctxKeyLocalClient) != true {
 			inuse = 0
 			first = false
 		}
