@@ -46,6 +46,7 @@ const (
 	SHADOWQUIC
 	TSUBASA
 	INNER
+	EBPF
 )
 
 type AddrType byte
@@ -132,6 +133,8 @@ func (t Type) String() string {
 		return "Tsubasa"
 	case INNER:
 		return "Inner"
+	case EBPF:
+		return "EBPF"
 	default:
 		return "Unknown"
 	}
@@ -186,6 +189,8 @@ func ParseType(t string) (*Type, error) {
 		res = TSUBASA
 	case "INNER":
 		res = INNER
+	case "EBPF":
+		res = EBPF
 	default:
 		return nil, fmt.Errorf("unknown type: %s", t)
 	}
