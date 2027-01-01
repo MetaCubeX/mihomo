@@ -5,8 +5,10 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter/inbound"
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/resolver"
+	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 
 	tun "github.com/metacubex/sing-tun"
@@ -14,6 +16,21 @@ import (
 	M "github.com/metacubex/sing/common/metadata"
 	N "github.com/metacubex/sing/common/network"
 )
+
+// RejectTCPConnection implements the optional System and Mixed TCP SYN hook.
+func (h *ListenerHandler) RejectTCPConnection(source, destination M.Socksaddr) bool {
+	if !destination.Addr.Is6() || h.ShouldHijackDns(destination.AddrPort()) {
+		return false
+	}
+	tunnel, ok := h.Tunnel.(interface{ RejectTCPConnection(*C.Metadata) bool })
+	if !ok {
+		return false
+	}
+	metadata := &C.Metadata{NetWork: C.TCP, Type: C.TUN}
+	inbound.ApplyAdditions(metadata, inbound.WithSrcAddr(source), inbound.WithDstAddr(destination))
+	inbound.ApplyAdditions(metadata, h.Additions...)
+	return tunnel.RejectTCPConnection(metadata)
+}
 
 func (h *ListenerHandler) PrepareConnection(network string, source M.Socksaddr, destination M.Socksaddr, routeContext tun.DirectRouteContext, timeout time.Duration) (tun.DirectRouteDestination, error) {
 	switch network {

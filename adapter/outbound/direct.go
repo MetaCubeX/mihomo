@@ -36,6 +36,10 @@ func (d *Direct) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn,
 	return d.loopBack.NewConn(NewConn(c, d)), nil
 }
 
+func (d *Direct) IPv6RouteUnavailable(destination netip.Addr) bool {
+	return dialer.IPv6RouteUnavailable(destination, d.DialOptions()...)
+}
+
 // ListenPacketContext implements C.ProxyAdapter
 func (d *Direct) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
 	if err := d.loopBack.CheckPacketConn(metadata); err != nil {

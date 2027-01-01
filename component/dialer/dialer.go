@@ -160,14 +160,7 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 	if DefaultSocketHook != nil { // ignore interfaceName, routingMark and tfo when DefaultSocketHook not null (in CMFA)
 		socketHookToToDialer(dialer)
 	} else {
-		if opt.interfaceName == "" {
-			opt.interfaceName = DefaultInterface.Load()
-		}
-		if opt.interfaceName == "" {
-			if finder := DefaultInterfaceFinder.Load(); finder != nil {
-				opt.interfaceName = finder.FindInterfaceName(destination)
-			}
-		}
+		opt.interfaceName = outboundInterfaceName(opt.interfaceName, destination)
 		if opt.interfaceName != "" {
 			bind := bindIfaceToDialer
 			if opt.fallbackBind {
@@ -189,6 +182,18 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 	}
 
 	return dialer.DialContext(ctx, network, address)
+}
+
+func outboundInterfaceName(name string, destination netip.Addr) string {
+	if name == "" {
+		name = DefaultInterface.Load()
+	}
+	if name == "" {
+		if finder := DefaultInterfaceFinder.Load(); finder != nil {
+			name = finder.FindInterfaceName(destination)
+		}
+	}
+	return name
 }
 
 func ICMPControl(destination netip.Addr) func(network, address string, conn syscall.RawConn) error {
