@@ -106,8 +106,34 @@ type Client struct {
 
 	writeSem *semaphore.Weighted
 
-	lastSendNano    atomic.Int64
-	lastReceiveNano atomic.Int64
+	activityMu  sync.Mutex
+	lastSend    activityStamp
+	lastReceive activityStamp
+	activityNow func() activityStamp
+}
+
+type activityStamp struct {
+	mono time.Duration
+	wall int64
+}
+
+func defaultActivityNow() activityStamp {
+	now := time.Now()
+	return activityStamp{
+		mono: now.Sub(start),
+		wall: now.UnixNano(),
+	}
+}
+
+func (s activityStamp) elapsedSince(prev activityStamp) time.Duration {
+	elapsed := s.mono - prev.mono
+	if wall := time.Duration(s.wall - prev.wall); wall > elapsed {
+		elapsed = wall
+	}
+	if elapsed < 0 {
+		return 0
+	}
+	return elapsed
 }
 
 func NewClient(config *ClientConfig, io PacketIO) (*Client, error) {
@@ -1113,20 +1139,39 @@ func interruptControlConnOnDone(ctx context.Context, conn io.Closer) func() {
 	}
 }
 
+func (c *Client) nowStamp() activityStamp {
+	if c.activityNow != nil {
+		return c.activityNow()
+	}
+	return defaultActivityNow()
+}
+
 func (c *Client) SinceSend() time.Duration {
-	return time.Duration(int64(time.Since(start)) - c.lastSendNano.Load())
+	c.activityMu.Lock()
+	now := c.nowStamp()
+	last := c.lastSend
+	c.activityMu.Unlock()
+	return now.elapsedSince(last)
 }
 
 func (c *Client) SinceReceive() time.Duration {
-	return time.Duration(int64(time.Since(start)) - c.lastReceiveNano.Load())
+	c.activityMu.Lock()
+	now := c.nowStamp()
+	last := c.lastReceive
+	c.activityMu.Unlock()
+	return now.elapsedSince(last)
 }
 
 func (c *Client) markSend() {
-	c.lastSendNano.Store(int64(time.Since(start)))
+	c.activityMu.Lock()
+	c.lastSend = c.nowStamp()
+	c.activityMu.Unlock()
 }
 
 func (c *Client) markReceive() {
-	c.lastReceiveNano.Store(int64(time.Since(start)))
+	c.activityMu.Lock()
+	c.lastReceive = c.nowStamp()
+	c.activityMu.Unlock()
 }
 
 // The absolute value doesn't matter, but it should be in the past,
