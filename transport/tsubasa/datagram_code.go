@@ -28,25 +28,6 @@ type codedSource struct {
 	body []byte // original length, zero-padded through sourceCapacity
 }
 
-// Allow one shorter packet between full ones. Shrink the slot if it
-// was already oversized on the last pass, or held a jumbo packet.
-func (x *codedSource) keep(b []byte) []byte {
-	size, room := sourceCapacity(len(b)), cap(x.body)
-	shrink := room > size && (room > sourceCapacity(DefaultMTU) || room > sourceCapacity(len(x.body)))
-	if room < size || shrink {
-		x.body = make([]byte, len(b), size)
-	} else {
-		x.body = x.body[:len(b)]
-		pad := x.body[len(b):size]
-		for i := range pad {
-			pad[i] = 0
-		}
-	}
-	copy(x.body, b)
-	// Elimination may read the padding, but never the rest of the slot.
-	return x.body[:len(b):size]
-}
-
 // The sender and receiver retain numbered slots for the same amount of
 // time. An empty body marks a gap, even if the slot still has storage.
 type sourceWindow struct {

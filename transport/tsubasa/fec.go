@@ -139,10 +139,19 @@ func recoverSymbols(src [][]byte, repairs []repair, legacy bool) bool {
 // Eliminate known columns before solving for the erasures. A dependent
 // row is harmless. Only commit the result when all lengths fit.
 func solveSymbols(src [][]byte, repairs []repair, legacy bool, work *stripeFEC) bool {
-	missing := make([]int, 0, len(repairs))
+	// Most stripes lose only a few symbols. Keep the indices and
+	// pivot slice headers on the stack for those repairs.
+	const smallSolve = 32
+	missing := make([]int, 0, smallSolve)
+	if len(repairs) > cap(missing) {
+		missing = make([]int, 0, min(len(src), len(repairs)))
+	}
 	longest := 0
 	for i, p := range src {
 		if p == nil {
+			if len(missing) == len(repairs) {
+				return false
+			}
 			missing = append(missing, i)
 		}
 		longest = max(longest, len(p))
@@ -150,9 +159,6 @@ func solveSymbols(src [][]byte, repairs []repair, legacy bool, work *stripeFEC) 
 	n := len(missing)
 	if n == 0 {
 		return true
-	}
-	if len(repairs) < n {
-		return false
 	}
 	width := len(repairs[0].data)
 	if width < longest+symbolLengthSize {
@@ -166,7 +172,10 @@ func solveSymbols(src [][]byte, repairs []repair, legacy bool, work *stripeFEC) 
 	} else {
 		parity = new(fecParity)
 	}
-	basis := make([][]byte, n)
+	basis := make([][]byte, smallSolve)
+	if n > len(basis) {
+		basis = make([][]byte, n)
+	}
 	var coeff [maxFECGroup]byte
 	f := fecTables()
 	rank := 0

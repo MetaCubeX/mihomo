@@ -126,9 +126,40 @@ func (d *datagramDecoder) skipTo(n uint64, now time.Time) {
 	}
 }
 
+// Only check recent source lengths when a slot is about to shrink.
+func (d *datagramDecoder) usedRecently(size int) bool {
+	for n := d.next; n > d.first && d.next-n < recentSources; {
+		n--
+		if sourceCapacity(len(d.slot(n).body)) >= size {
+			return true
+		}
+	}
+	return false
+}
+
+// Keep room for mixed sizes until the slot held two smaller packets
+// and no recent source needs it. Release oversized buffers immediately.
+func (d *datagramDecoder) keep(x *codedSource, b []byte) []byte {
+	size, room := sourceCapacity(len(b)), cap(x.body)
+	shrink := room > size && (room > sourceCapacity(DefaultMTU) ||
+		room > sourceCapacity(len(x.body)) && !d.usedRecently(room))
+	if room < size || shrink {
+		x.body = make([]byte, len(b), size)
+	} else {
+		x.body = x.body[:len(b)]
+		pad := x.body[len(b):size]
+		for i := range pad {
+			pad[i] = 0
+		}
+	}
+	copy(x.body, b)
+	// Elimination may read the padding, but never the rest of the slot.
+	return x.body[:len(b):size]
+}
+
 func (d *datagramDecoder) fill(n uint64, b []byte) time.Time {
 	if x := d.get(n); x != nil {
-		b = x.keep(b)
+		b = d.keep(x, b)
 	}
 	col := d.gapIndex(n)
 	if col == len(d.gaps) || d.gaps[col].number != n {
@@ -206,7 +237,7 @@ func (d *datagramDecoder) source(seq uint32, b []byte, now time.Time) (bool, [][
 	n := nearest(uint64(seq), d.next-1, 24)
 	if n >= d.next {
 		d.skipTo(n, now)
-		d.advance(now).keep(b)
+		d.keep(d.advance(now), b)
 		return true, nil
 	}
 	x := d.get(n)

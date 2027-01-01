@@ -256,6 +256,39 @@ func TestDatagramRepair(t *testing.T) {
 			t.Fatal("reused source slot changed the repair", size)
 		}
 	}
+
+	// Keep larger slots while full packets are still arriving, then
+	// shrink them after the window turns over with only small packets.
+	now = now.Add(sourceLifetime)
+	for range dec.slots {
+		dec.source(uint32(dec.next)&0xffffff, full, now)
+	}
+	small := full[:fecBlockSize-1]
+	for _, mixed := range []bool{true, true, false, false} {
+		now = now.Add(sourceLifetime)
+		for i := range dec.slots {
+			b := small
+			if mixed && i%2 == 0 {
+				b = full
+			}
+			n := dec.next
+			dec.source(uint32(n)&0xffffff, b, now)
+			if mixed && cap(dec.get(n).body) != len(full) {
+				t.Fatal("discarded a slot still needed by full packets")
+			}
+		}
+	}
+	for _, x := range dec.slots {
+		if cap(x.body) != sourceCapacity(len(small)) {
+			t.Fatal("retained a large slot after a run of small packets")
+		}
+	}
+	slot := dec.get(dec.next - 1)
+	dec.keep(slot, make([]byte, 2*DefaultMTU))
+	dec.keep(slot, full)
+	if cap(slot.body) != len(full) {
+		t.Fatal("retained a jumbo slot")
+	}
 }
 
 func TestDatagramNack(t *testing.T) {

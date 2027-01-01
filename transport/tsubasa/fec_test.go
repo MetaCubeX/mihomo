@@ -269,6 +269,13 @@ func TestFEC(t *testing.T) {
 		{237, 1410, 4, 4, true, repairAlignment, 8},
 		{230, 1425, 0, 6, false, repairAlignment, 16},
 		{256, 1425, 0, 6, false, 0, 16},
+		// Wide length differences, including both orders of a full
+		// block and a block encoded one column at a time.
+		{192, 1410, 0, 4, true, 0, 256},
+		{256, 1410, 8, 8, true, repairAlignment, 256},
+		{256, 1425, 8, 8, false, repairAlignment, 512},
+		{256, 1425, 0, 6, false, 0, -512},
+		{192, 1408, 0, 35, true, 0, 0},
 	} {
 		src := packets[:tc.count]
 		for i := range src {
@@ -281,8 +288,15 @@ func TestFEC(t *testing.T) {
 		for i := 1; i <= shortRepairTail; i++ {
 			src[i+1] = src[i+1][:tc.size-i]
 		}
-		for i := len(src) / 2; i < len(src); i++ {
-			src[i] = src[i][:tc.size-tc.shorter]
+		// A negative difference shortens the first half instead.
+		if tc.shorter < 0 {
+			for i := 1; i < len(src)/2; i++ {
+				src[i] = src[i][:tc.size+tc.shorter]
+			}
+		} else {
+			for i := len(src) / 2; i < len(src); i++ {
+				src[i] = src[i][:tc.size-tc.shorter]
+			}
 		}
 		if !tc.whole {
 			src = halves(src)
@@ -324,6 +338,9 @@ func TestFEC(t *testing.T) {
 		for i := range repairs {
 			got[i*(len(src)-1)/(tc.lost-1)] = nil
 		}
+		if solveSymbols(got, repairs[:tc.lost-1], false, &work) {
+			t.Fatalf("recovered with too few repairs for %+v", tc)
+		}
 		if !solveSymbols(got, repairs, false, &work) {
 			t.Fatalf("batch recovery failed for %+v", tc)
 		}
@@ -343,6 +360,7 @@ func BenchmarkFEC(b *testing.B) {
 		{16, 1400, 1, 0},
 		{192, 1410, 4, 0},
 		{256, 1400, 3, 0},
+		{256, 1410, 4, 256},
 		{512, 700, 6, 0},
 		{512, 713, 6, 8},
 	} {
