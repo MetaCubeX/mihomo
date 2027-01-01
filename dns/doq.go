@@ -127,7 +127,7 @@ func (doq *dnsOverQUIC) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.M
 		msg, err = doq.exchangeQUIC(ctx, m)
 	}
 
-	if err != nil {
+	if err != nil && !errors.Is(ctx.Err(), context.Canceled) {
 		// If we're unable to exchange messages, make sure the connection is
 		// closed and signal about an internal error.
 		doq.closeConnWithError(err)
@@ -183,6 +183,8 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
 	if err != nil {
 		return nil, err
 	}
+
+	defer stream.CancelRead(3) // DOQ_REQUEST_CANCELLED, no-op once the response is fully read
 
 	stop := contextutils.AfterFunc(ctx, func() {
 		_ = stream.SetDeadline(time.Now()) // cancel any read or write operation on this stream
@@ -300,6 +302,9 @@ func (doq *dnsOverQUIC) openStream(ctx context.Context, conn *quic.Conn) (*quic.
 	stream, err := conn.OpenStreamSync(ctx)
 	if err == nil {
 		return stream, nil
+	}
+	if ctx.Err() != nil {
+		return nil, err
 	}
 
 	// We can get here if the old QUIC connection is not valid anymore.  We
