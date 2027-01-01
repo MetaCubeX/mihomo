@@ -3,6 +3,8 @@ package route
 import (
 	"bytes"
 	"encoding/json"
+	"math"
+	"net"
 	"strconv"
 	"time"
 
@@ -22,28 +24,35 @@ func connectionRouter() http.Handler {
 }
 
 func getConnections(w http.ResponseWriter, r *http.Request) {
-	if !(r.Header.Get("Upgrade") == "websocket") {
+	isWebSocket := r.Header.Get("Upgrade") == "websocket"
+	intervalStr := r.URL.Query().Get("interval")
+	if !isWebSocket && intervalStr == "" {
 		snapshot := statistic.DefaultManager.Snapshot()
 		render.JSON(w, r, snapshot)
 		return
 	}
 
-	conn, _, err := wsUpgrade(r, w)
-	if err != nil {
-		return
-	}
-
-	intervalStr := r.URL.Query().Get("interval")
-	interval := 1000
+	interval := time.Second
 	if intervalStr != "" {
-		t, err := strconv.Atoi(intervalStr)
-		if err != nil {
+		ms, err := strconv.ParseInt(intervalStr, 10, 64)
+		if err != nil || ms <= 0 || ms > int64(math.MaxInt64/time.Millisecond) {
 			render.Status(r, http.StatusBadRequest)
 			render.JSON(w, r, ErrBadRequest)
 			return
 		}
+		interval = time.Duration(ms) * time.Millisecond
+	}
 
-		interval = t
+	var conn net.Conn
+	if isWebSocket {
+		var err error
+		conn, _, err = wsUpgrade(r, w)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+	} else {
+		w.Header().Set("Content-Type", "application/json")
 	}
 
 	buf := &bytes.Buffer{}
@@ -54,18 +63,28 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 
+		if conn == nil {
+			_, err := w.Write(buf.Bytes())
+			w.(http.Flusher).Flush()
+			return err
+		}
 		return wsWriteServerText(conn, buf.Bytes())
 	}
 
-	if err := sendSnapshot(); err != nil {
+	if err := sendSnapshot(); err != nil || r.Context().Err() != nil {
 		return
 	}
 
-	tick := time.NewTicker(time.Millisecond * time.Duration(interval))
+	tick := time.NewTicker(interval)
 	defer tick.Stop()
-	for range tick.C {
-		if err := sendSnapshot(); err != nil {
-			break
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-tick.C:
+			if err := sendSnapshot(); err != nil {
+				return
+			}
 		}
 	}
 }

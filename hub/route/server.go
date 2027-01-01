@@ -388,7 +388,7 @@ func traffic(w http.ResponseWriter, r *http.Request) {
 	t := statistic.DefaultManager
 	buf := &bytes.Buffer{}
 	var err error
-	for range tick.C {
+	for {
 		buf.Reset()
 		up, down := t.Now()
 		upTotal, downTotal := t.Total()
@@ -410,6 +410,12 @@ func traffic(w http.ResponseWriter, r *http.Request) {
 
 		if err != nil {
 			break
+		}
+
+		select {
+		case <-r.Context().Done():
+			return
+		case <-tick.C:
 		}
 	}
 }
@@ -435,13 +441,13 @@ func memory(w http.ResponseWriter, r *http.Request) {
 	buf := &bytes.Buffer{}
 	var err error
 	first := true
-	for range tick.C {
+	for {
 		buf.Reset()
 
 		inuse := t.Memory()
 		// make chat.js begin with zero
 		// this is shit var,but we need output 0 for first time
-		if first {
+		if first && r.UserAgent() != localClientUserAgent {
 			inuse = 0
 			first = false
 		}
@@ -460,6 +466,12 @@ func memory(w http.ResponseWriter, r *http.Request) {
 
 		if err != nil {
 			break
+		}
+
+		select {
+		case <-r.Context().Done():
+			return
+		case <-tick.C:
 		}
 	}
 }
@@ -527,7 +539,17 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
 		close(ch)
 	}()
 
-	for logM := range ch {
+	for {
+		var logM log.Event
+		var open bool
+		select {
+		case <-r.Context().Done():
+			return
+		case logM, open = <-ch:
+			if !open {
+				return
+			}
+		}
 		if logM.LogLevel < level {
 			continue
 		}
