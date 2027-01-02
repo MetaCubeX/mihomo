@@ -580,7 +580,18 @@ func handleTCPConn(connCtx C.ConnContext) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
 	defer cancel()
+	tryDestination := metadata.Type != C.INNER && metadata.SpecialRules == "" && metadata.RematchName == "" && rule != nil && rule.RuleType() == C.MATCH
 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
+		if tryDestination {
+			tryDestination = false
+			if fallback, ok := proxy.Adapter().(interface {
+				DialDestination(context.Context, *C.Metadata) C.Conn
+			}); ok {
+				if conn := fallback.DialDestination(ctx, dialMetadata); conn != nil {
+					return conn, nil
+				}
+			}
+		}
 		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
 		if err != nil {
 			return
