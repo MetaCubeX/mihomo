@@ -526,6 +526,15 @@ proxies: # socks5
       #   # 如果config为空则通过dns解析，不为空则通过该值指定，格式为经过base64编码的ech参数（dig +short TYPE65 tls-ech.dev）
       #   config: AEn+DQBFKwAgACABWIHUGj4u+PIggYXcR5JF0gYk3dCRioBW8uJq9H4mKAAIAAEAAQABAANAEnB1YmxpYy50bHMtZWNoLmRldgAA
       #   # query-server-name: xxx.com # 可选项，不为空时用于指定通过dns解析时的域名
+      #   # 公钥过期时：若服务器拒绝 ECH 并通过 retry_configs 返回了新公钥，会在验证服务器证书后立即用新公钥重连。
+      #   # 新公钥只用于该服务器，保存在缓存文件 cache.db 中，重启后继续使用，不会修改配置文件；
+      #   # 若手动把 config 改成别的公钥（或 dns 查到了别的公钥），则以新填的为准。
+      #   # 日志 "ECH config rejected by server, updated from retry_configs ... new ech-opts config: xxx" 中的 xxx 即新公钥，也可填回 config
+      #   #
+      #   # public-name: cloudflare-ech.com # 可选项，仅用于 Cloudflare 的节点，其他服务器不要填写！
+      #   # 填写后，当 config 为空且 dns 查不到公钥（查询失败或超过 2 秒）时，直接向服务器索取公钥：
+      #   # 用一份随机生成、无人能解密的占位公钥连接，服务器拒绝后会返回真正的公钥，再用它重连。真实域名不会泄露。
+      #   # 目前已知只有 Cloudflare 支持这种方式。不填写则只使用 dns，查询失败时连接失败。
       # skip-cert-verify: true
       # name-cert-verify: example.com # 仅修改证书 DNSName 校验目标，不修改 SNI
       # host: bing.com

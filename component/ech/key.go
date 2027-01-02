@@ -99,6 +99,10 @@ func UnmarshalECHKeys(raw []byte) ([]tls.EncryptedClientHelloKey, error) {
 		if !rawString.ReadUint16LengthPrefixed((*cryptobyte.String)(&key.Config)) {
 			return nil, errors.New("error parsing config")
 		}
+		// When a client uses an ECH config the server has no key for (e.g. after the key was
+		// changed), send the current configs as retry_configs so it can connect again
+		// (RFC 9849, Section 7.1).
+		key.SendAsRetry = true
 		keys = append(keys, key)
 	}
 	if len(keys) == 0 {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/common/httputils"
+	"github.com/metacubex/mihomo/component/ech"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptrace"
@@ -170,22 +171,31 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 				MaxIdleTimeout:     ConnIdleTimeout,
 			},
 			Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
-				return dialQUIC(ctx, cfg)
+				return ech.RetryOnRejection(ctx, func() (*quic.Conn, error) {
+					return dialQUIC(ctx, cfg)
+				})
 			},
 		}
 	}
-	if len(alpn) == 1 && alpn[0] == "http/1.1" { // `alpn: [http/1.1]` means using http/1.1 mode
-		dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
+	// The upload connection can be made after Client.Dial has returned, when the caller cannot dial
+	// again if the server rejects ECH and sends a new config, so do it here.
+	dialTLS := func(ctx context.Context, isH2 bool) (net.Conn, error) {
+		return ech.RetryOnRejection(ctx, func() (net.Conn, error) {
 			raw, err := dialRaw(ctx)
 			if err != nil {
 				return nil, err
 			}
-			wrapped, err := wrapTLS(ctx, raw, false)
+			wrapped, err := wrapTLS(ctx, raw, isH2)
 			if err != nil {
 				_ = raw.Close()
 				return nil, err
 			}
 			return wrapped, nil
+		})
+	}
+	if len(alpn) == 1 && alpn[0] == "http/1.1" { // `alpn: [http/1.1]` means using http/1.1 mode
+		dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return dialTLS(ctx, false)
 		}
 		return &http.Transport{
 			DialContext:       dialContext,
@@ -209,16 +219,7 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 	protocols.SetUnencryptedHTTP2(true)
 	return &http.Transport{
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			raw, err := dialRaw(ctx)
-			if err != nil {
-				return nil, err
-			}
-			wrapped, err := wrapTLS(ctx, raw, true)
-			if err != nil {
-				_ = raw.Close()
-				return nil, err
-			}
-			return wrapped, nil
+			return dialTLS(ctx, true)
 		},
 		IdleConnTimeout: ConnIdleTimeout,
 		Protocols:       protocols,

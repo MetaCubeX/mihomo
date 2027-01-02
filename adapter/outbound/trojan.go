@@ -91,6 +91,7 @@ func (t *Trojan) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.
 			ClientFingerprint:        t.option.ClientFingerprint,
 			ECHConfig:                t.echConfig,
 			Headers:                  http.Header{},
+			Redial:                   t.dialContext,
 		}
 
 		if t.option.SNI != "" {
@@ -306,7 +307,7 @@ func NewTrojan(option TrojanOption) (*Trojan, error) {
 	t.dialer = option.NewDialer(t.DialOptions())
 
 	var err error
-	t.echConfig, err = option.ECHOpts.Parse()
+	t.echConfig, err = option.ECHOpts.Parse(t.addr)
 	if err != nil {
 		return nil, err
 	}

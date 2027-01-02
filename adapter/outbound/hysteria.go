@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
@@ -51,9 +52,10 @@ type Hysteria struct {
 }
 
 func (h *Hysteria) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
-	tcpConn, err := h.client.DialTCP(metadata.String(), metadata.DstPort, h.genHdc(ctx))
+	hdc, handshakeConfig := h.genHdc(ctx)
+	tcpConn, err := h.client.DialTCP(metadata.String(), metadata.DstPort, hdc)
 	if err != nil {
-		return nil, err
+		return nil, h.echConfig.HandleHandshakeError(handshakeConfig(), err)
 	}
 
 	return NewConn(tcpConn, h), nil
@@ -63,15 +65,21 @@ func (h *Hysteria) ListenPacketContext(ctx context.Context, metadata *C.Metadata
 	if err := h.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	udpConn, err := h.client.DialUDP(h.genHdc(ctx))
+	hdc, handshakeConfig := h.genHdc(ctx)
+	udpConn, err := h.client.DialUDP(hdc)
 	if err != nil {
-		return nil, err
+		return nil, h.echConfig.HandleHandshakeError(handshakeConfig(), err)
 	}
 	return NewPacketConn(&hyPacketConn{udpConn}, h), nil
 }
 
-func (h *Hysteria) genHdc(ctx context.Context) hyUtils.PacketDialer {
-	return &hyDialerWithContext{
+// genHdc returns the dialer for a connection, and a function that returns the TLS settings
+// its handshake was made with, if it made one: h.tlsConfig is shared by all connections and
+// can be changed by another one by the time the handshake error is looked at.
+func (h *Hysteria) genHdc(ctx context.Context) (hyUtils.PacketDialer, func() *tls.Config) {
+	var mutex sync.Mutex
+	var handshakeConfig *tls.Config
+	hdc := &hyDialerWithContext{
 		ctx: context.Background(),
 		hyDialer: func(network string, rAddr net.Addr) (net.PacketConn, error) {
 			rAddrPort, _ := netip.ParseAddrPort(rAddr.String())
@@ -86,8 +94,20 @@ func (h *Hysteria) genHdc(ctx context.Context) hyUtils.PacketDialer {
 			if err != nil {
 				return nil, err
 			}
+			// the core client dials with h.tlsConfig right after, under its reconnect lock
+			mutex.Lock()
+			handshakeConfig = &tls.Config{
+				ServerName:                     h.tlsConfig.ServerName,
+				EncryptedClientHelloConfigList: h.tlsConfig.EncryptedClientHelloConfigList,
+			}
+			mutex.Unlock()
 			return udpAddr, nil
 		},
+	}
+	return hdc, func() *tls.Config {
+		mutex.Lock()
+		defer mutex.Unlock()
+		return handshakeConfig
 	}
 }
 
@@ -174,7 +194,7 @@ func NewHysteria(option HysteriaOption) (*Hysteria, error) {
 		tlsConfig.NextProtos = []string{DefaultALPN}
 	}
 
-	echConfig, err := option.ECHOpts.Parse()
+	echConfig, err := option.ECHOpts.Parse(addr)
 	if err != nil {
 		return nil, err
 	}

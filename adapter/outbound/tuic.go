@@ -119,6 +119,7 @@ func (t *Tuic) dial(ctx context.Context) (quicConn *quic.Conn, err error) {
 		}
 	}
 	_, quicConn, err = common.DialQuic(ctx, t.addr, t.DialOptions(), t.dialer, tlsConfig, t.quicConfig, common.DialQuicOption{Early: t.option.ReduceRtt})
+	err = t.echConfig.HandleQUICDial(tlsConfig, quicConn, err)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +233,7 @@ func NewTuic(option TuicOption) (*Tuic, error) {
 		tlsConfig.InsecureSkipVerify = true // tls: either ServerName or InsecureSkipVerify must be specified in the tls.Config
 	}
 
-	echConfig, err := option.ECHOpts.Parse()
+	echConfig, err := option.ECHOpts.Parse(addr)
 	if err != nil {
 		return nil, err
 	}

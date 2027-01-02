@@ -161,9 +161,9 @@ func (ss *ShadowSocks) StreamConnContext(ctx context.Context, c net.Conn, metada
 		c = obfs.NewHTTPObfs(c, ss.obfsOption.Host, port)
 	case "websocket":
 		if ss.v2rayOption != nil {
-			c, err = v2rayObfs.NewV2rayObfs(ctx, c, ss.v2rayOption)
+			c, err = v2rayObfs.NewV2rayObfs(ctx, c, ss.v2rayOption, ss.dialContext)
 		} else if ss.gostOption != nil {
-			c, err = gost.NewGostWebsocket(ctx, c, ss.gostOption)
+			c, err = gost.NewGostWebsocket(ctx, c, ss.gostOption, ss.dialContext)
 		} else {
 			return nil, fmt.Errorf("plugin options is required")
 		}
@@ -356,7 +356,7 @@ func NewShadowSocks(option ShadowSocksOption) (*ShadowSocks, error) {
 			v2rayOption.Certificate = opts.Certificate
 			v2rayOption.PrivateKey = opts.PrivateKey
 
-			echConfig, err := opts.ECHOpts.Parse()
+			echConfig, err := opts.ECHOpts.Parse(addr)
 			if err != nil {
 				return nil, fmt.Errorf("ss %s initialize v2ray-plugin error: %w", addr, err)
 			}
@@ -388,7 +388,7 @@ func NewShadowSocks(option ShadowSocksOption) (*ShadowSocks, error) {
 			gostOption.Certificate = opts.Certificate
 			gostOption.PrivateKey = opts.PrivateKey
 
-			echConfig, err := opts.ECHOpts.Parse()
+			echConfig, err := opts.ECHOpts.Parse(addr)
 			if err != nil {
 				return nil, fmt.Errorf("ss %s initialize gost-plugin error: %w", addr, err)
 			}
