@@ -6,11 +6,12 @@ import (
 
 	"github.com/metacubex/mihomo/common/lru"
 	"github.com/metacubex/mihomo/component/fakeip"
+	"github.com/metacubex/mihomo/component/ipv6"
 	C "github.com/metacubex/mihomo/constant"
 )
 
 type ResolverEnhancer struct {
-	ipv6                 bool
+	ipv6Mode             ipv6.Mode
 	mode                 C.DNSMode
 	fakeIPPool           *fakeip.Pool
 	fakeIPPool6          *fakeip.Pool
@@ -160,7 +161,7 @@ func (h *ResolverEnhancer) StoreFakePoolState() {
 }
 
 type EnhancerConfig struct {
-	IPv6                 bool
+	IPv6                 ipv6.Mode
 	EnhancedMode         C.DNSMode
 	FakeIPPool           *fakeip.Pool
 	FakeIPPool6          *fakeip.Pool
@@ -172,14 +173,14 @@ type EnhancerConfig struct {
 
 func NewEnhancer(cfg EnhancerConfig) *ResolverEnhancer {
 	e := &ResolverEnhancer{
-		ipv6:     cfg.IPv6,
+		ipv6Mode: cfg.IPv6,
 		mode:     cfg.EnhancedMode,
 		useHosts: cfg.UseHosts,
 	}
 
 	if cfg.EnhancedMode != C.DNSNormal {
 		e.fakeIPPool = cfg.FakeIPPool
-		if cfg.IPv6 {
+		if cfg.IPv6 != ipv6.Off {
 			e.fakeIPPool6 = cfg.FakeIPPool6
 		}
 		e.fakeIPSkipper = cfg.FakeIPSkipper
@@ -192,4 +193,11 @@ func NewEnhancer(cfg EnhancerConfig) *ResolverEnhancer {
 	}
 
 	return e
+}
+
+// ipv6Enabled reports whether AAAA answers are currently allowed. The DNS-level
+// switch (dns.ipv6) is combined with the top-level switch, and either one in
+// Auto mode follows the current network.
+func (h *ResolverEnhancer) ipv6Enabled() bool {
+	return h.ipv6Mode.Enabled() && ipv6.Enabled()
 }

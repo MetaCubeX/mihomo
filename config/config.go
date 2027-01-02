@@ -23,6 +23,7 @@ import (
 	"github.com/metacubex/mihomo/component/cidr"
 	"github.com/metacubex/mihomo/component/fakeip"
 	"github.com/metacubex/mihomo/component/geodata"
+	"github.com/metacubex/mihomo/component/ipv6"
 	"github.com/metacubex/mihomo/component/process"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/sniffer"
@@ -50,7 +51,7 @@ type General struct {
 	Mode              T.TunnelMode            `json:"mode"`
 	UnifiedDelay      bool                    `json:"unified-delay"`
 	LogLevel          log.LogLevel            `json:"log-level"`
-	IPv6              bool                    `json:"ipv6"`
+	IPv6              ipv6.Mode               `json:"ipv6"`
 	Interface         string                  `json:"interface-name"`
 	RoutingMark       int                     `json:"routing-mark"`
 	GeoXUrl           GeoXUrl                 `json:"geox-url"`
@@ -147,7 +148,7 @@ type NTP struct {
 type DNS struct {
 	Enable                bool
 	PreferH3              bool
-	IPv6                  bool
+	IPv6                  ipv6.Mode
 	IPv6Timeout           uint
 	UseHosts              bool
 	UseSystemHosts        bool
@@ -222,7 +223,7 @@ type RawCors struct {
 type RawDNS struct {
 	Enable                       bool                                `yaml:"enable" json:"enable"`
 	PreferH3                     bool                                `yaml:"prefer-h3" json:"prefer-h3"`
-	IPv6                         bool                                `yaml:"ipv6" json:"ipv6"`
+	IPv6                         ipv6.Mode                           `yaml:"ipv6" json:"ipv6"`
 	IPv6Timeout                  uint                                `yaml:"ipv6-timeout" json:"ipv6-timeout"`
 	UseHosts                     bool                                `yaml:"use-hosts" json:"use-hosts"`
 	UseSystemHosts               bool                                `yaml:"use-system-hosts" json:"use-system-hosts"`
@@ -422,7 +423,7 @@ type RawConfig struct {
 	Mode                          T.TunnelMode            `yaml:"mode" json:"mode"`
 	UnifiedDelay                  bool                    `yaml:"unified-delay" json:"unified-delay"`
 	LogLevel                      log.LogLevel            `yaml:"log-level" json:"log-level"`
-	IPv6                          bool                    `yaml:"ipv6" json:"ipv6"`
+	IPv6                          ipv6.Mode               `yaml:"ipv6" json:"ipv6"`
 	ExternalController            string                  `yaml:"external-controller" json:"external-controller"`
 	ExternalControllerRoutingMark int                     `yaml:"external-controller-routing-mark" json:"external-controller-routing-mark"`
 	ExternalControllerPipe        string                  `yaml:"external-controller-pipe" json:"external-controller-pipe"`
@@ -488,7 +489,7 @@ func DefaultRawConfig() *RawConfig {
 		AllowLan:          false,
 		BindAddress:       "*",
 		LanAllowedIPs:     []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")},
-		IPv6:              true,
+		IPv6:              ipv6.On,
 		Mode:              T.Rule,
 		GeoAutoUpdate:     false,
 		GeoUpdateInterval: 24,
@@ -507,7 +508,7 @@ func DefaultRawConfig() *RawConfig {
 		ETagSupport:       true,
 		DNS: RawDNS{
 			Enable:         false,
-			IPv6:           false,
+			IPv6:           ipv6.Off,
 			UseHosts:       true,
 			UseSystemHosts: true,
 			IPv6Timeout:    100,
@@ -1681,7 +1682,7 @@ func parseAuthentication(rawRecords []string) []auth.AuthUser {
 }
 
 func parseIPV6(rawCfg *RawConfig) {
-	if !rawCfg.IPv6 || !verifyIP6() {
+	if !rawCfg.IPv6.Enabled() || !verifyIP6() {
 		rawCfg.DNS.FakeIPRange6 = ""
 		rawCfg.Tun.Inet6Address = nil
 	}
