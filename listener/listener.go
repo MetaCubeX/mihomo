@@ -60,8 +60,9 @@ var (
 	vmessMux   sync.Mutex
 	tuicMux    sync.Mutex
 
-	LastTunConf  LC.Tun
-	LastTuicConf LC.TuicServer
+	LastTunConf    LC.Tun
+	LastTuicConf   LC.TuicServer
+	newTunListener = sing_tun.New
 )
 
 type Ports struct {
@@ -513,10 +514,14 @@ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
 	}()
 
 	if tunConf.Equal(LastTunConf) {
-		if tunLister != nil { // some default value in dialer maybe changed when config reload, reset at here
-			tunLister.OnReload()
+		if !tunConf.Enable {
+			return
 		}
-		return
+		if tunLister != nil && tunLister.InterfaceAlive() { // some default value in dialer maybe changed when config reload, reset at here
+			tunLister.OnReload()
+			return
+		}
+		log.Warnln("[TUN] Tun adapter is no longer active, recreating")
 	}
 
 	closeTunListener()
@@ -525,7 +530,7 @@ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
 		return
 	}
 
-	lister, err := sing_tun.New(tunConf, tunnel)
+	lister, err := newTunListener(tunConf, tunnel)
 	if err != nil {
 		return
 	}
