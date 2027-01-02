@@ -223,6 +223,8 @@ type Metadata struct {
 	RemoteDst    string     `json:"remoteDestination"`
 	DSCP         uint8      `json:"dscp"`
 
+	UDPReplyHopLimit uint8 `json:"-"`
+
 	RawSrcAddr net.Addr `json:"-"`
 	RawDstAddr net.Addr `json:"-"`
 	// Only domain rule
@@ -235,6 +237,16 @@ func (m *Metadata) RemoteAddress() string {
 
 func (m *Metadata) SourceAddress() string {
 	return net.JoinHostPort(m.SrcIP.String(), strconv.FormatUint(uint64(m.SrcPort), 10))
+}
+
+// UDPSourceKey keeps senders, transparent reply sockets and XUDP sessions
+// separate when a listener reload changes the reply hop limit.
+func (m *Metadata) UDPSourceKey() string {
+	key := m.SourceAddress()
+	if m.Type == TPROXY && m.NetWork == UDP && m.UDPReplyHopLimit != 0 {
+		key += "#hops" + strconv.Itoa(int(m.UDPReplyHopLimit))
+	}
+	return key
 }
 
 func (m *Metadata) SourceAddrPort() netip.AddrPort {

@@ -34,7 +34,18 @@ func (l *UDPListener) Close() error {
 	return l.packetConn.Close()
 }
 
+// UDPOptions applies only to transparent UDP reply sockets.
+type UDPOptions struct {
+	// ReplyHopLimit sets the IPv4 TTL or IPv6 unicast hop limit on Linux.
+	// The zero value leaves the operating system default unchanged.
+	ReplyHopLimit uint8
+}
+
 func NewUDP(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (*UDPListener, error) {
+	return UDPOptions{}.Listen(addr, tunnel, additions...)
+}
+
+func (o UDPOptions) Listen(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (*UDPListener, error) {
 	if len(additions) == 0 {
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-TPROXY"),
@@ -89,21 +100,27 @@ func NewUDP(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (*UDPLi
 				// try to unmap 4in6 address
 				lAddr = netip.AddrPortFrom(lAddr.Addr().Unmap(), lAddr.Port())
 			}
-			handlePacketConn(l, tunnel, buf[:n], lAddr, rAddr, additions...)
+			o.handlePacketConn(l, tunnel, buf[:n], lAddr, rAddr, additions...)
 		}
 	}()
 
 	return rl, nil
 }
 
-func handlePacketConn(pc net.PacketConn, tunnel C.Tunnel, buf []byte, lAddr, rAddr netip.AddrPort, additions ...inbound.Addition) {
+func (o UDPOptions) handlePacketConn(pc net.PacketConn, tunnel C.Tunnel, buf []byte, lAddr, rAddr netip.AddrPort, additions ...inbound.Addition) {
 	target := socks5.AddrFromStdAddrPort(rAddr)
 	pkt := &packet{
+		options:   o,
 		pc:        pc,
 		lAddr:     lAddr,
 		buf:       buf,
 		tunnel:    tunnel,
 		additions: additions,
 	}
-	tunnel.HandleUDPPacket(inbound.NewPacket(target, pkt, C.TPROXY, additions...))
+	packet, metadata := inbound.NewPacket(target, pkt, C.TPROXY, additions...)
+	if o.ReplyHopLimit != 0 {
+		metadata.UDPReplyHopLimit = o.ReplyHopLimit
+		pkt.sourceKey = metadata.UDPSourceKey()
+	}
+	tunnel.HandleUDPPacket(packet, metadata)
 }

@@ -389,7 +389,7 @@ func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 	if v.option.XUDP {
 		var globalID [8]byte
 		if metadata.SourceValid() {
-			globalID = utils.GlobalID(metadata.SourceAddress())
+			globalID = utils.GlobalID(metadata.UDPSourceKey())
 		}
 		return NewPacketConn(N.NewThreadSafePacketConn(
 			vmessSing.NewXUDPConn(c,

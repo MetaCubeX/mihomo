@@ -299,7 +299,7 @@ func (v *Vmess) streamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 		if v.option.XUDP {
 			var globalID [8]byte
 			if metadata.SourceValid() {
-				globalID = utils.GlobalID(metadata.SourceAddress())
+				globalID = utils.GlobalID(metadata.UDPSourceKey())
 			}
 			if useEarly {
 				conn = v.client.DialEarlyXUDPPacketConn(c,

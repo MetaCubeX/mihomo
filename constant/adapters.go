@@ -311,11 +311,13 @@ func (s *packetAdapter) Key() string {
 }
 
 func NewPacketAdapter(packet UDPPacket, metadata *Metadata) PacketAdapter {
-	return &packetAdapter{
-		packet,
-		metadata,
-		packet.LocalAddr().String(),
+	var key string
+	if metadata != nil && metadata.UDPReplyHopLimit != 0 {
+		key = metadata.UDPSourceKey()
+	} else {
+		key = packet.LocalAddr().String()
 	}
+	return &packetAdapter{packet, metadata, key}
 }
 
 type WriteBack interface {

@@ -16,6 +16,6 @@ func getDSCP(oob []byte) (uint8, error) {
 	return 0, errors.New("UDP redir not supported on current platform")
 }
 
-func dialUDP(network string, lAddr, rAddr netip.AddrPort) (*net.UDPConn, error) {
+func (o UDPOptions) dialUDP(network string, lAddr, rAddr netip.AddrPort) (*net.UDPConn, error) {
 	return nil, errors.New("UDP redir not supported on current platform")
 }
