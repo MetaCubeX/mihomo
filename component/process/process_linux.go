@@ -14,7 +14,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unicode"
 	"unsafe"
 
@@ -63,8 +65,12 @@ type inetDiagResponse struct {
 	INode   uint32
 }
 
-func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string, error) {
-	uid, inode, err := resolveSocketByNetlink(network, ip, srcPort)
+func findProcessName(network string, ip netip.Addr, srcPort int, identity *processIdentity) (uint32, string, error) {
+	candidates := newSocketCandidates(identity)
+	if runtime.GOOS == "android" {
+		candidates = nil
+	}
+	uid, inode, err := resolveSocketByNetlink(network, ip, srcPort, candidates)
 	if runtime.GOOS == "android" {
 		// on Android (especially recent releases), netlink INET_DIAG can fail or return UID 0 / empty process info for some apps
 		// so trying fallback to resolve /proc/net/{tcp,tcp6,udp,udp6}
@@ -80,7 +86,7 @@ func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string
 	if err != nil {
 		return 0, "", err
 	}
-	pp, err := resolveProcessNameByProcSearch(inode, uid)
+	pp, err := resolveProcessNameByProcSearch(inode, uid, candidates.confirmed(inode, identity))
 	if runtime.GOOS == "android" {
 		// if inode-based /proc/<pid>/fd resolution fails but UID is known,
 		// fall back to resolving the process/package name by UID (typical on Android where all app processes share one UID).
@@ -91,18 +97,18 @@ func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string
 	return uid, pp, err
 }
 
-func resolveSocketByNetlink(network string, ip netip.Addr, srcPort int) (uint32, uint32, error) {
-	uid, inode, err := resolveSocketByNetlinkFamily(network, ip, srcPort)
+func resolveSocketByNetlink(network string, ip netip.Addr, srcPort int, candidates *socketCandidates) (uint32, uint32, error) {
+	uid, inode, err := resolveSocketByNetlinkFamily(network, ip, srcPort, candidates)
 	if errors.Is(err, ErrNotFound) && ip.Is4() {
 		// a dual-stack AF_INET6 socket (IPV6_V6ONLY=0) can also send IPv4 packets,
 		// but INET_DIAG only dumps sockets of the requested family, so retry the
 		// lookup as AF_INET6 with the IPv4-mapped address
-		return resolveSocketByNetlinkFamily(network, netip.AddrFrom16(ip.As16()), srcPort)
+		return resolveSocketByNetlinkFamily(network, netip.AddrFrom16(ip.As16()), srcPort, candidates)
 	}
 	return uid, inode, err
 }
 
-func resolveSocketByNetlinkFamily(network string, ip netip.Addr, srcPort int) (uid uint32, inode uint32, err error) {
+func resolveSocketByNetlinkFamily(network string, ip netip.Addr, srcPort int, candidates *socketCandidates) (uid uint32, inode uint32, err error) {
 	request := &inetDiagRequest{
 		States: 0xffffffff,
 		Cookie: [2]uint32{0xffffffff, 0xffffffff},
@@ -145,7 +151,14 @@ func resolveSocketByNetlinkFamily(network string, ip netip.Addr, srcPort int) (u
 		return 0, 0, err
 	}
 
+	return selectSocket(messages, network, ip, srcPort, candidates)
+}
+
+// selectSocket preserves the original first exact or last fallback result
+// for routing. Only matching endpoints can establish socket identity.
+func selectSocket(messages []netlink.Message, network string, ip netip.Addr, srcPort int, candidates *socketCandidates) (uid uint32, inode uint32, err error) {
 	err = ErrNotFound
+	matched := false
 	for _, msg := range messages {
 		if len(msg.Data) < inetDiagResponseSize {
 			continue
@@ -153,8 +166,9 @@ func resolveSocketByNetlinkFamily(network string, ip netip.Addr, srcPort int) (u
 
 		response := (*inetDiagResponse)(unsafe.Pointer(&msg.Data[0]))
 
-		// always set to allow fallback when check fails
-		uid, inode, err = response.UID, response.INode, nil
+		if !matched {
+			uid, inode, err = response.UID, response.INode, nil
+		}
 
 		// check src port
 		if binary.BigEndian.Uint16(response.SrcPort[:]) != uint16(srcPort) {
@@ -175,18 +189,23 @@ func resolveSocketByNetlinkFamily(network string, ip netip.Addr, srcPort int) (u
 		default:
 			continue
 		}
-		if src != ip.Unmap() {
+		if src == ip.Unmap() {
+			matched = true
+		} else if network != UDP || !src.IsUnspecified() {
 			continue
 		}
-
-		// this is the one we want
-		break
+		if candidates != nil {
+			candidates.add(response.INode)
+		}
+		if matched && (candidates == nil || candidates.conflict) {
+			break
+		}
 	}
 
 	return
 }
 
-func resolveProcessNameByProcSearch(inode, uid uint32) (string, error) {
+func resolveProcessNameByProcSearch(inode, uid uint32, identity *processIdentity) (string, error) {
 	files, err := os.ReadDir("/proc")
 	if err != nil {
 		return "", err
@@ -222,24 +241,78 @@ func resolveProcessNameByProcSearch(inode, uid uint32) (string, error) {
 				continue
 			}
 
+			if !bytes.Equal(buffer[:n], socket) {
+				continue
+			}
 			if runtime.GOOS == "android" {
-				if bytes.Equal(buffer[:n], socket) {
-					cmdline, err := os.ReadFile(path.Join(processPath, "cmdline"))
-					if err != nil {
-						return "", err
-					}
-
-					return splitCmdline(cmdline), nil
+				cmdline, err := os.ReadFile(path.Join(processPath, "cmdline"))
+				if err != nil {
+					return "", err
 				}
-			} else {
-				if bytes.Equal(buffer[:n], socket) {
-					return os.Readlink(filepath.Join(processPath, "exe"))
+				return splitCmdline(cmdline), nil
+			}
+			exe, err := os.Readlink(filepath.Join(processPath, "exe"))
+			if identity != nil {
+				stat, _ := os.ReadFile(filepath.Join(processPath, "stat"))
+				// The process may have exited or reused this descriptor while
+				// reading exe and stat. Recheck just the matched fd.
+				n, linkErr := unix.Readlink(filepath.Join(fdPath, fd.Name()), buffer)
+				if linkErr == nil && bytes.Equal(buffer[:n], socket) {
+					pid, _ := strconv.ParseUint(f.Name(), 10, 32)
+					identity.pid = uint32(pid)
+					identity.readProcStat(string(stat))
 				}
 			}
+			return exe, err
 		}
 	}
 
 	return "", fmt.Errorf("process of uid(%d),inode(%d) not found", uid, inode)
+}
+
+var (
+	processClockOnce sync.Once
+	bootMillis       int64
+	ticksPerSecond   int64 = 100 // Linux USER_HZ fallback when Auxv is unavailable (Go 1.20).
+)
+
+// initProcessClock anchors /proc start ticks to Unix time once so repeated
+// lookups of the same process produce the same timestamp.
+func initProcessClock() {
+	const atClktck = 17 // AT_CLKTCK
+	auxv, _ := unix.Auxv()
+	for _, entry := range auxv {
+		if entry[0] == atClktck && entry[1] > 0 {
+			ticksPerSecond = int64(entry[1])
+			break
+		}
+	}
+	var uptime unix.Timespec
+	if unix.ClockGettime(unix.CLOCK_BOOTTIME, &uptime) == nil {
+		bootMillis = time.Now().UnixMilli() - uptime.Nano()/int64(time.Millisecond)
+	}
+}
+
+// readProcStat extracts fields 4 (ppid) and 22 (starttime). The command in
+// field 2 may itself contain spaces, newlines and closing parentheses.
+func (identity *processIdentity) readProcStat(stat string) {
+	end := strings.LastIndexByte(stat, ')')
+	if end < 0 {
+		return
+	}
+	fields := strings.Fields(stat[end+1:])
+	if len(fields) < 20 {
+		return
+	}
+	if parent, err := strconv.ParseUint(fields[1], 10, 32); err == nil {
+		identity.parentPID = uint32(parent)
+	}
+	if ticks, err := strconv.ParseInt(fields[19], 10, 64); err == nil && ticks > 0 {
+		processClockOnce.Do(initProcessClock)
+		if bootMillis > 0 {
+			identity.startTime = bootMillis + ticks*1000/ticksPerSecond
+		}
+	}
 }
 
 // resolveProcessNameByUID returns a process name for any process with uid.

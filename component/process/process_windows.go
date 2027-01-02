@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/metacubex/mihomo/log"
@@ -61,7 +62,7 @@ func initWin32API() error {
 	return nil
 }
 
-func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string, error) {
+func findProcessName(network string, ip netip.Addr, srcPort int, identity *processIdentity) (uint32, string, error) {
 	once.Do(func() {
 		err := initWin32API()
 		if err != nil {
@@ -95,11 +96,12 @@ func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string
 
 	s := newSearcher(family == windows.AF_INET, network == TCP)
 
-	pid, err := s.Search(buf, ip, uint16(srcPort))
+	candidates := newSocketCandidates(identity)
+	pid, err := s.Search(buf, ip, uint16(srcPort), candidates)
 	if err != nil {
 		return 0, "", err
 	}
-	pp, err := getExecPathFromPID(pid)
+	pp, err := getExecPathFromPID(pid, candidates.confirmed(pid, identity))
 	return 0, pp, err
 }
 
@@ -112,7 +114,9 @@ type searcher struct {
 	tcpState int
 }
 
-func (s *searcher) Search(b []byte, ip netip.Addr, port uint16) (uint32, error) {
+// Search preserves the first match for name-based rules. When requested,
+// check the other matching rows for conflicting owners of the same port.
+func (s *searcher) Search(b []byte, ip netip.Addr, port uint16, candidates *socketCandidates) (uint32, error) {
 	n := int(readNativeUint32(b[:4]))
 	itemSize := s.itemSize
 	for i := 0; i < n; i++ {
@@ -144,7 +148,16 @@ func (s *searcher) Search(b []byte, ip netip.Addr, port uint16) (uint32, error) 
 		}
 
 		pid := readNativeUint32(row[s.pid : s.pid+4])
-		return pid, nil
+		if candidates == nil {
+			return pid, nil
+		}
+		candidates.add(pid)
+		if candidates.conflict {
+			return candidates.first, nil
+		}
+	}
+	if candidates != nil && candidates.first != 0 {
+		return candidates.first, nil
 	}
 	return 0, ErrNotFound
 }
@@ -197,7 +210,10 @@ func readNativeUint32(b []byte) uint32 {
 	return *(*uint32)(unsafe.Pointer(&b[0]))
 }
 
-func getExecPathFromPID(pid uint32) (string, error) {
+func getExecPathFromPID(pid uint32, identity *processIdentity) (string, error) {
+	if identity != nil {
+		identity.pid = pid
+	}
 	// kernel process starts with a colon in order to distinguish with normal processes
 	switch pid {
 	case 0:
@@ -212,6 +228,18 @@ func getExecPathFromPID(pid uint32) (string, error) {
 		return "", err
 	}
 	defer windows.CloseHandle(h)
+
+	// Read all available process details through the same handle.
+	if identity != nil {
+		var basic windows.PROCESS_BASIC_INFORMATION
+		if windows.NtQueryInformationProcess(h, windows.ProcessBasicInformation, unsafe.Pointer(&basic), uint32(unsafe.Sizeof(basic)), nil) == nil {
+			identity.parentPID = uint32(basic.InheritedFromUniqueProcessId)
+		}
+		var created, exited, kernel, user windows.Filetime
+		if windows.GetProcessTimes(h, &created, &exited, &kernel, &user) == nil {
+			identity.startTime = created.Nanoseconds() / int64(time.Millisecond)
+		}
+	}
 
 	buf := make([]uint16, syscall.MAX_LONG_PATH)
 	size := uint32(len(buf))
