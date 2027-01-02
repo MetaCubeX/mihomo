@@ -1289,6 +1289,8 @@ proxies: # socks5
     #   # name-cert-verify: example.com # 仅修改证书 DNSName 校验目标，不修改 SNI
     #   # ......
     # handshake-timeout: 30 # 单位为秒；配置后握手时不受外层连接超时影响；默认值为 0，表示仅使用外层连接超时
+    # max-idle-time: 30000 # 单位为毫秒；默认 30000；QUIC 实际取客户端与服务端两者中较小的值，服务端也需要放宽才会生效
+    # keep-alive-interval: 10000 # 单位为毫秒；默认 10000；实际发送间隔不超过实际空闲超时的一半
     ###quic-go特殊配置项，不要随意修改除非你知道你在干什么###
     # initial-stream-receive-window： 8388608
     # max-stream-receive-window： 8388608
@@ -2863,7 +2865,7 @@ listeners:
     #  obfs-min-packet-size: 512 # 最小线上数据包大小（字节）。仅限 Gecko。
     #  obfs-max-packet-size: 1200 # 最大线上数据包大小（字节）。仅限 Gecko。
     #  bbr-profile: "" # Available: "standard", "conservative", "aggressive". Default: "standard"
-    #  max-idle-time: 15000
+    #  max-idle-time: 15000 # 单位为毫秒；默认 30000
     #  alpn:
     #    - h3
     #  ignore-client-bandwidth: false

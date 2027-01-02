@@ -215,6 +215,7 @@ func New(config LC.Hysteria2Server, lc C.InboundListenConfig, tunnel C.Tunnel, a
 		MaxStreamReceiveWindow:         config.MaxStreamReceiveWindow,
 		InitialConnectionReceiveWindow: config.InitialConnectionReceiveWindow,
 		MaxConnectionReceiveWindow:     config.MaxConnectionReceiveWindow,
+		MaxIdleTimeout:                 time.Duration(config.MaxIdleTime) * time.Millisecond,
 	}
 
 	service, err := hysteria2.NewService[string](hysteria2.ServiceOptions{

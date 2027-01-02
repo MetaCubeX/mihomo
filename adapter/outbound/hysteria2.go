@@ -63,6 +63,8 @@ type Hysteria2Option struct {
 	BBRProfile        string     `proxy:"bbr-profile,omitempty"`
 	UdpMTU            int        `proxy:"udp-mtu,omitempty"`
 	HandshakeTimeout  int        `proxy:"handshake-timeout,omitempty"`
+	MaxIdleTime       int        `proxy:"max-idle-time,omitempty"`
+	KeepAliveInterval int        `proxy:"keep-alive-interval,omitempty"`
 
 	RealmOpts Hysteria2RealmOption `proxy:"realm-opts,omitempty"`
 
@@ -207,6 +209,8 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		MaxStreamReceiveWindow:         option.MaxStreamReceiveWindow,
 		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
 		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
+		MaxIdleTimeout:                 time.Duration(option.MaxIdleTime) * time.Millisecond,
+		KeepAlivePeriod:                time.Duration(option.KeepAliveInterval) * time.Millisecond,
 	}
 
 	clientOptions := hysteria2.ClientOptions{
