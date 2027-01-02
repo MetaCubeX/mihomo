@@ -143,5 +143,8 @@ func terminalPacketIOError(err error) bool {
 		return true
 	}
 	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return terminalSocketError(err)
 }
