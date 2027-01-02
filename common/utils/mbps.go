@@ -4,9 +4,10 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 )
 
-var rateStringRegexp = regexp.MustCompile(`^(\d+)\s*([KMGT]?)([Bb])ps$`)
+var rateStringRegexp = regexp.MustCompile(`^(\d+)\s*([KMGTkmgt]?)([Bb])ps$`)
 
 func StringToBps(s string) uint64 {
 	if s == "" {
@@ -23,7 +24,7 @@ func StringToBps(s string) uint64 {
 		return 0
 	}
 	var n uint64 = 1
-	switch m[2] {
+	switch strings.ToUpper(m[2]) {
 	case "T":
 		n *= 1000
 		fallthrough
