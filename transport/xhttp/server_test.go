@@ -10,6 +10,38 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestServerPaddingDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		name, header, key, placement, value string
+		want                                int
+	}{
+		{"defaults", "", "", "", "https://example.com/xhttp/?x_padding=XXXX", http.StatusOK},
+		{"custom key", "", "pad", "", "https://example.com/xhttp/?pad=XXXX", http.StatusOK},
+		{"explicit header", "X-Custom", "", PlacementHeader, "XXXX", http.StatusOK},
+		{"too short", "", "", "", "https://example.com/xhttp/?x_padding=X", http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := NewServerHandler(ServerOption{
+				Config: Config{Path: "/xhttp", Mode: "stream-one", XPaddingObfsMode: true,
+					XPaddingBytes: "4-4", XPaddingKey: tc.key, XPaddingHeader: tc.header, XPaddingPlacement: tc.placement},
+				ConnHandler: func(conn net.Conn) { _ = conn.Close() },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "https://example.com/xhttp/", http.NoBody)
+			header := tc.header
+			if header == "" {
+				header = "X-Padding"
+			}
+			req.Header.Set(header, tc.value)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			assert.Equal(t, tc.want, w.Code)
+		})
+	}
+}
+
 func TestServerHandlerModeRestrictions(t *testing.T) {
 	testCases := []struct {
 		name       string
