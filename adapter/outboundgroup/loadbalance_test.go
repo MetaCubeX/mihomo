@@ -141,3 +141,11 @@ func TestLoadBalanceHashKeyRejectsUnusableConfigs(t *testing.T) {
 		LoadBalanceOption{Strategy: "consistent-hashing", HashKey: "nonsense"}, nil, nil)
 	require.ErrorIs(t, err, errHashKey)
 }
+
+// A site dialed by its addresses stays on one egress as long as its name is known.
+func TestLoadBalanceKeepsASiteDialedByAddress(t *testing.T) {
+	byName := getKey(&C.Metadata{Host: "www.example.com"})
+	for _, ip := range []string{"192.0.2.1", "192.0.2.2"} {
+		require.Equal(t, byName, getKey(&C.Metadata{SniffHost: "www.example.com", DstIP: netip.MustParseAddr(ip)}))
+	}
+}
