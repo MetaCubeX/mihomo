@@ -3,6 +3,7 @@ package listener
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -79,6 +80,16 @@ func GetTunConf() LC.Tun {
 		return LastTunConf
 	}
 	return tunLister.Config()
+}
+
+// ActiveTunIPv6Addresses returns the addresses of the running TUN, if any.
+func ActiveTunIPv6Addresses() []netip.Prefix {
+	tunMux.Lock()
+	defer tunMux.Unlock()
+	if tunLister == nil {
+		return nil
+	}
+	return append([]netip.Prefix(nil), tunLister.Config().Inet6Address...)
 }
 
 func GetTuicConf() LC.TuicServer {
@@ -728,5 +739,7 @@ func closeTunListener() {
 }
 
 func Cleanup() {
+	tunMux.Lock()
+	defer tunMux.Unlock()
 	closeTunListener()
 }

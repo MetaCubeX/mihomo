@@ -1,6 +1,8 @@
 package config
 
 import (
+	"net"
+	"net/netip"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -144,6 +146,39 @@ func TestValidateDialerProxies(t *testing.T) {
 					assert.Contains(t, testCase.errs, err.Error())
 				}
 			}
+		})
+	}
+}
+
+func TestHasIPv6OutsideTun(t *testing.T) {
+	tun := []netip.Prefix{
+		netip.MustParsePrefix("fdfe:dcba:9876::1/126"),
+		netip.MustParsePrefix("2001:db8:1::7/64"),
+	}
+	for _, tc := range []struct {
+		name   string
+		addrs  []string
+		active []netip.Prefix
+		want   bool
+	}{
+		{"IPv4 and link-local only", []string{"192.0.2.1/24", "fe80::1/64", "::1/128"}, nil, false},
+		{"TUN left after uplink loss", []string{"192.0.2.1/24", "fe80::1/64", "fdfe:dcba:9876::1/126"}, tun, false},
+		{"custom TUN address with different mask", []string{"2001:db8:1::7/128"}, tun, false},
+		{"uplink alongside TUN", []string{"fdfe:dcba:9876::1/126", "2001:db8:2::1/64"}, tun, true},
+		{"another address in the same prefix", []string{"fdfe:dcba:9876::2/126"}, tun, true},
+		{"no active TUN", []string{"fdfe:dcba:9876::1/126"}, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var addrs []net.Addr
+			for _, cidr := range tc.addrs {
+				ip, network, err := net.ParseCIDR(cidr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				network.IP = ip
+				addrs = append(addrs, network)
+			}
+			assert.Equal(t, tc.want, hasIPv6OutsideTun(addrs, tc.active))
 		})
 	}
 }
