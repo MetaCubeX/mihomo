@@ -223,6 +223,9 @@ func main() {
 		options = append(options, hub.WithSecret(secret))
 	}
 
+	termSign := make(chan os.Signal, 1)
+	signal.Notify(termSign, syscall.SIGINT, syscall.SIGTERM)
+
 	if err := hub.Parse(configBytes, options...); err != nil {
 		log.Fatalln("Parse config error: %s", err.Error())
 	}
@@ -246,9 +249,7 @@ func main() {
 
 	defer executor.Shutdown()
 
-	termSign := make(chan os.Signal, 1)
 	hupSign := make(chan os.Signal, 1)
-	signal.Notify(termSign, syscall.SIGINT, syscall.SIGTERM)
 	signal.Notify(hupSign, syscall.SIGHUP)
 	for {
 		select {
