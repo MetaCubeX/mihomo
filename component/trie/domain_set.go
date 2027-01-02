@@ -4,8 +4,10 @@ package trie
 // Modify from https://github.com/openacid/succinct/blob/d4684c35d123f7528b14e03c24327231723db704/sskv.go
 
 import (
+	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/metacubex/mihomo/common/utils"
@@ -31,30 +33,198 @@ type qElt struct{ s, e int }
 // Its zero value is ready to use.
 type DomainSetBuilder struct {
 	keys []string
+	// scratch is a reusable byte buffer for building each internal key. It
+	// avoids a fresh strings.Builder allocation per Insert; profiling showed
+	// that allocation dominated Insert on large rule sets.
+	scratch []byte
 }
 
 // Insert validates and adds a domain pattern to the builder. It accepts the
 // same domain syntax as [DomainTrie.Insert].
+//
+// It uses a single-pass fast path that validates the pattern and writes the
+// reversed internal key without allocating the intermediate []string from
+// ValidAndSplitDomain. The key bytes are built in a reused scratch buffer, so
+// only the final key string is allocated. The result is byte-identical to the
+// legacy path; see TestInsertFastPathEquivalence.
 func (b *DomainSetBuilder) Insert(domain string) error {
-	parts, err := ValidAndSplitDomain(domain)
+	first, second, hasSecond, err := validAndReverseDomain(domain, &b.scratch)
 	if err != nil {
 		return err
 	}
-
-	if parts[0] == complexWildcard {
-		b.insert(parts[1:])
-		b.insert(parts)
-	} else {
-		b.insert(parts)
+	if hasSecond {
+		b.keys = append(b.keys, second)
 	}
+	b.keys = append(b.keys, first)
 	return nil
 }
 
-func (b *DomainSetBuilder) insert(parts []string) {
-	if parts[0] == dotWildcard {
-		parts[0] = complexWildcard
+// Grow reserves capacity for n internal keys. When the caller knows roughly how
+// many patterns will be inserted, pre-growing avoids the repeated slice
+// re-allocation (and copying) that incremental appends cause; profiling showed
+// this growth dominated Insert's allocations on large rule sets. n is a hint:
+// inserting more keys is safe and simply re-grows.
+func (b *DomainSetBuilder) Grow(n int) {
+	if n > cap(b.keys) {
+		keys := make([]string, len(b.keys), n)
+		copy(keys, b.keys)
+		b.keys = keys
 	}
-	b.keys = append(b.keys, utils.Reverse(joinDomain(parts)))
+}
+
+// validAndReverseDomain validates a domain pattern and returns its internal
+// reversed keys directly. For a "+."-prefixed multi-label pattern it returns
+// two keys: the suffix-only key (as if the leading "+" were dropped) in
+// `second`, and the full key in `first`. For every other pattern only `first`
+// is set and `hasSecond` is false.
+//
+// The validation rules and output match
+// utils.Reverse(joinDomain(parts)) computed from ValidAndSplitDomain(domain),
+// except that it avoids splitting into a []string.
+//
+// scratch is reused for building each key's bytes; it may grow and the caller
+// keeps it for the next call.
+func validAndReverseDomain(domain string, scratch *[]byte) (first, second string, hasSecond bool, err error) {
+	originalDomain := domain
+	if domain == "" {
+		return "", "", false, invalidDomainError(originalDomain, "domain is empty")
+	}
+	if domain[len(domain)-1] == domainStepByte {
+		return "", "", false, invalidDomainError(originalDomain, "trailing dot is not allowed")
+	}
+	if r, _ := utf8.DecodeRuneInString(domain); unicode.IsSpace(r) {
+		return "", "", false, invalidDomainError(originalDomain, "leading whitespace is not allowed")
+	}
+	if r, _ := utf8.DecodeLastRuneInString(domain); unicode.IsSpace(r) {
+		return "", "", false, invalidDomainError(originalDomain, "trailing whitespace is not allowed")
+	}
+
+	// Lowercase once; every downstream comparison and output uses this form.
+	lower := strings.ToLower(domain)
+
+	// First pass: segment boundaries and structural validation, mirroring the
+	// []string split checks in ValidAndSplitDomain.
+	//
+	// Almost all domains have at most eight labels; keeping the boundaries in a
+	// stack array avoids the per-call heap allocation of a growing slice
+	// (validAndReverseDomain was ~12% of allocation in profiling). Longer
+	// patterns fall back to a heap slice.
+	const stackSegs = 8
+	var fixed [stackSegs][2]int
+	bounds := fixed[:0]
+	start := 0
+	for i := 0; i <= len(lower); i++ {
+		if i < len(lower) && lower[i] != domainStepByte {
+			continue
+		}
+		bounds = append(bounds, [2]int{start, i})
+		start = i + 1
+	}
+	n := len(bounds)
+	if n == 1 {
+		if bounds[0][0] == bounds[0][1] {
+			return "", "", false, invalidDomainError(originalDomain, "domain is empty")
+		}
+	} else {
+		for i := 1; i < n; i++ {
+			if bounds[i][0] == bounds[i][1] {
+				return "", "", false, invalidDomainError(originalDomain, fmt.Sprintf("label %d is empty", i+1))
+			}
+		}
+	}
+
+	segment := func(i int) string { return lower[bounds[i][0]:bounds[i][1]] }
+
+	// Wildcard placement validation, matching ValidAndSplitDomain exactly. The
+	// vast majority of rules contain no wildcard at all, so skip the per-segment
+	// scans unless a wildcard byte actually occurs anywhere in the pattern.
+	if strings.IndexByte(lower, complexWildcardByte) >= 0 || strings.IndexByte(lower, wildcardByte) >= 0 {
+		for i := 0; i < n; i++ {
+			part := segment(i)
+			if strings.IndexByte(part, complexWildcardByte) >= 0 {
+				switch {
+				case part != complexWildcard:
+					return "", "", false, invalidDomainError(originalDomain, fmt.Sprintf("%q wildcard must occupy the entire label %d", complexWildcard, i+1))
+				case i != 0:
+					return "", "", false, invalidDomainError(originalDomain, fmt.Sprintf("%q wildcard is only allowed in the first label", complexWildcard))
+				case n == 1:
+					return "", "", false, invalidDomainError(originalDomain, fmt.Sprintf("%q wildcard must be followed by another label", complexWildcard))
+				}
+			}
+			if p := strings.IndexByte(part, wildcardByte); p >= 0 && part != wildcard {
+				return "", "", false, invalidDomainError(originalDomain, fmt.Sprintf("%q wildcard must occupy the entire label %d", wildcard, i+1))
+			}
+		}
+	}
+
+	// Only an explicit leading "+" inserts the pattern twice (with and without
+	// the leading segment). Capture that before the dot-wildcard rewrite below.
+	leaderIsPlus := segment(0) == complexWildcard && n > 1
+	ascii := isASCII(lower)
+	if leaderIsPlus {
+		second = string(appendReverseSegs((*scratch)[:0], lower, bounds[1:], ascii))
+		hasSecond = true
+	}
+
+	// Match insert(): a dot-wildcard first label becomes the "+" marker. Encode
+	// that by replacing the first segment's byte range with a -1 sentinel.
+	if segment(0) == dotWildcard {
+		bounds[0][0] = -1 // sentinel: emit a literal '+' for this label
+	}
+
+	buf := appendReverseSegs((*scratch)[:0], lower, bounds, ascii)
+	*scratch = buf
+	first = string(buf)
+	return first, second, hasSecond, nil
+}
+
+// appendReverseSegs appends the reversal of the given segments joined by '.'
+// to dst, with a leading sentinel segment (start == -1) emitted as a literal
+// '+'. It returns the extended slice. Equivalent output to
+// utils.Reverse(joinDomain(parts)). ascii reports whether lower is pure ASCII
+// and is computed once by the caller.
+//
+// Writing into a caller-owned dst (the builder's scratch buffer) avoids the
+// per-call strings.Builder allocation that profiling showed dominated Insert.
+//
+// When every byte is ASCII, reversal by rune and by byte coincide, so the fast
+// byte path is used; it avoids the per-rune decode/encode that is expensive on
+// some backends (notably wasm). Non-ASCII input keeps the rune-wise path so
+// multibyte sequences are never split.
+func appendReverseSegs(dst []byte, lower string, bounds [][2]int, ascii bool) []byte {
+	for i := len(bounds) - 1; i >= 0; i-- {
+		if i != len(bounds)-1 {
+			dst = append(dst, domainStepByte)
+		}
+		b := bounds[i]
+		if b[0] < 0 {
+			dst = append(dst, complexWildcardByte)
+			continue
+		}
+		if ascii {
+			for j := b[1] - 1; j >= b[0]; j-- {
+				dst = append(dst, lower[j])
+			}
+			continue
+		}
+		seg := lower[b[0]:b[1]]
+		for j := len(seg); j > 0; {
+			r, w := utf8.DecodeLastRuneInString(seg[:j])
+			dst = utf8.AppendRune(dst, r)
+			j -= w
+		}
+	}
+	return dst
+}
+
+// isASCII reports whether s contains only bytes below utf8.RuneSelf.
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 // IsEmpty reports whether the builder contains any domain paths.

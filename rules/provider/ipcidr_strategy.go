@@ -55,6 +55,11 @@ func (i *ipcidrStrategy) FinishInsert() {
 	i.cidrSet.Merge()
 }
 
+// Grow implements capacityGrower, reserving space for n rules.
+func (i *ipcidrStrategy) Grow(n int) {
+	i.cidrSet.Grow(n)
+}
+
 func (i *ipcidrStrategy) FromMrs(r io.Reader, count int) error {
 	cidrSet, err := cidr.ReadIpCidrSet(r)
 	if err != nil {

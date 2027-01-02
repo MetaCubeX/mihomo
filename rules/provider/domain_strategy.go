@@ -55,6 +55,11 @@ func (d *domainStrategy) FinishInsert() {
 	d.domainSet = d.domainSetBuilder.Build()
 }
 
+// Grow implements capacityGrower, reserving space for n rules.
+func (d *domainStrategy) Grow(n int) {
+	d.domainSetBuilder.Grow(n)
+}
+
 func (d *domainStrategy) FromMrs(r io.Reader, count int) error {
 	domainSet, err := trie.ReadDomainSetBin(r)
 	if err != nil {
