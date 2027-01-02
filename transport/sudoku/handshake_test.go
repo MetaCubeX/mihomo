@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -73,31 +74,44 @@ func TestPackedConnRoundTrip_WithPadding(t *testing.T) {
 // may close it. A decoder that already has the whole message never reads that byte, and a server that
 // answers at that point leaves both ends blocked in Write.
 func newSocketPair() (server, client net.Conn, err error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, nil, err
-	}
-	defer ln.Close()
-
-	accepted := make(chan net.Conn, 1)
-	go func() {
-		c, err := ln.Accept()
+	const maxAttempts = 8
+	var lastDialErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
-			c = nil
+			return nil, nil, err
 		}
-		accepted <- c
-	}()
 
-	client, err = net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		return nil, nil, err
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				c = nil
+			}
+			accepted <- c
+		}()
+
+		client, err = net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			_ = ln.Close()
+			if errors.Is(err, syscall.EADDRINUSE) {
+				// Windows can occasionally select the listener's ephemeral port for
+				// the client side of a loopback connection. Retry with a new port.
+				lastDialErr = err
+				continue
+			}
+			return nil, nil, err
+		}
+
+		server = <-accepted
+		_ = ln.Close()
+		if server == nil {
+			_ = client.Close()
+			return nil, nil, errors.New("accept loopback conn failed")
+		}
+		return server, client, nil
 	}
-	server = <-accepted
-	if server == nil {
-		_ = client.Close()
-		return nil, nil, errors.New("accept loopback conn failed")
-	}
-	return server, client, nil
+	return nil, nil, fmt.Errorf("connect loopback socket pair after %d attempts: %w", maxAttempts, lastDialErr)
 }
 
 func newPackedConfig(table *sudokuobfs.Table) *ProtocolConfig {

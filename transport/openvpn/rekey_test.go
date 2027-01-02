@@ -289,12 +289,17 @@ func TestInitialHandshakeContextDeadlineRemainsHardLimit(t *testing.T) {
 }
 
 func TestRealTLSRekeySurvivesExtendedAuthPending(t *testing.T) {
-	for _, useTLSAuth := range []bool{false, true} {
-		name := "plain"
-		if useTLSAuth {
-			name = "tls-auth"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		useTLSAuth bool
+		ackFirst   bool
+	}{
+		{name: "plain"},
+		{name: "plain/ack-first", ackFirst: true},
+		{name: "tls-auth", useTLSAuth: true},
+		{name: "tls-auth/ack-first", useTLSAuth: true, ackFirst: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			clientIO, serverIO := newMemoryPacketPair()
 			certificate, caPEM := newTestTLSServerCertificate(t)
 			serverKM2 := marshalTestServerKeyMethod(t)
@@ -308,7 +313,7 @@ func TestRealTLSRekeySurvivesExtendedAuthPending(t *testing.T) {
 				TransitionWindowSet: true,
 			}
 			var serverCrypt ControlCryptor
-			if useTLSAuth {
+			if test.useTLSAuth {
 				staticKey := bytes.Repeat([]byte{0x42}, staticKeySize)
 				config.TLSAuthKey = staticKey
 				config.KeyDirection = "1"
@@ -369,6 +374,17 @@ func TestRealTLSRekeySurvivesExtendedAuthPending(t *testing.T) {
 			retiringExpiry := client.retiringWindowDeadline(reset)
 			client.stageRetiringWindow(retiringExpiry)
 
+			if test.ackFirst {
+				// An ACK for the server's reset may arrive before the client's reset.
+				ack := &ControlPacket{
+					Opcode: PAckV1, KeyID: 1, LocalSession: client.control.LocalSessionID(),
+					AckIDs: []uint32{0}, AckRemoteSession: server.LocalSessionID(),
+				}
+				if err := client.control.writeControlPacket(ctx, ack); err != nil {
+					t.Fatal(err)
+				}
+			}
+
 			serverErr := make(chan error, 1)
 			clientKM2Read := make(chan time.Time, 1)
 			releaseServerKM2 := make(chan struct{})
@@ -376,27 +392,39 @@ func TestRealTLSRekeySurvivesExtendedAuthPending(t *testing.T) {
 				// ControlChannel is a client-side production type. The test peer
 				// consumes the client's reset here, then hands the same reliable
 				// stream to tls.Server for the actual TLS/KM2/PUSH exchange.
-				rawReset, err := serverIO.ReadPacket(ctx)
-				if err != nil {
-					serverErr <- fmt.Errorf("read client soft reset: %w", err)
-					return
+				for {
+					rawReset, err := serverIO.ReadPacket(ctx)
+					if err != nil {
+						serverErr <- fmt.Errorf("read client soft reset: %w", err)
+						return
+					}
+					clientReset, _, _, err := DecodeControlPacket(serverCrypt, rawReset)
+					if err != nil {
+						serverErr <- fmt.Errorf("decode client soft reset: %w", err)
+						return
+					}
+					if clientReset.KeyID != 1 || clientReset.LocalSession != client.control.LocalSessionID() ||
+						(len(clientReset.AckIDs) > 0 && clientReset.AckRemoteSession != server.LocalSessionID()) {
+						serverErr <- fmt.Errorf("unexpected client control packet: opcode=%s key=%d", clientReset.Opcode, clientReset.KeyID)
+						return
+					}
+					if clientReset.Opcode != PAckV1 && (clientReset.Opcode != PControlSoftResetV1 || clientReset.MessageID != 0) {
+						serverErr <- fmt.Errorf("unexpected client reset: opcode=%s key=%d message=%d", clientReset.Opcode, clientReset.KeyID, clientReset.MessageID)
+						return
+					}
+					server.mu.Lock()
+					for _, ackID := range clientReset.AckIDs {
+						delete(server.pending, ackID)
+					}
+					if clientReset.Opcode == PControlSoftResetV1 {
+						server.recvMessage = 1
+						server.ackPending = appendAck(server.ackPending, clientReset.MessageID)
+					}
+					server.mu.Unlock()
+					if clientReset.Opcode == PControlSoftResetV1 {
+						break
+					}
 				}
-				clientReset, _, _, err := DecodeControlPacket(serverCrypt, rawReset)
-				if err != nil {
-					serverErr <- fmt.Errorf("decode client soft reset: %w", err)
-					return
-				}
-				if clientReset.Opcode != PControlSoftResetV1 || clientReset.KeyID != 1 || clientReset.MessageID != 0 {
-					serverErr <- fmt.Errorf("unexpected client reset: opcode=%s key=%d message=%d", clientReset.Opcode, clientReset.KeyID, clientReset.MessageID)
-					return
-				}
-				server.mu.Lock()
-				for _, ackID := range clientReset.AckIDs {
-					delete(server.pending, ackID)
-				}
-				server.recvMessage = 1
-				server.ackPending = appendAck(server.ackPending, clientReset.MessageID)
-				server.mu.Unlock()
 				serverConn := NewControlConn(server)
 				serverTLS := tls.Server(serverConn, &tls.Config{Certificates: []tls.Certificate{certificate}})
 				if err := serverTLS.HandshakeContext(ctx); err != nil {
