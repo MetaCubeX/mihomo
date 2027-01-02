@@ -213,6 +213,22 @@ func (c *Config) ApplyXPaddingToRequest(req *http.Request, config XPaddingConfig
 		req.Header = make(http.Header)
 	}
 
+	// Xray clients default each omitted field independently in obfuscated mode.
+	if c.XPaddingObfsMode {
+		if config.Placement.Placement == "" {
+			config.Placement.Placement = PlacementQueryInHeader
+		}
+		if config.Placement.Key == "" {
+			config.Placement.Key = "x_padding"
+		}
+		if config.Placement.Header == "" {
+			config.Placement.Header = "X-Padding"
+		}
+		if config.Method == "" {
+			config.Method = PaddingMethodRepeatX
+		}
+	}
+
 	placement := config.Placement.Placement
 
 	if placement == PlacementHeader || placement == PlacementQueryInHeader {
