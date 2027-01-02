@@ -178,6 +178,55 @@ func RecordComplete(packet []byte) (complete bool, consumed int) {
 	return true, offset
 }
 
+// parseServerKeyMethod2RecordAtBoundary parses a server key-method-2 record
+// whose mandatory options string is complete and whose buffer ends cleanly at
+// an optional trailing-string boundary (after 1, 2, or 3 complete strings,
+// with zero leftover bytes). Callers may use this after a short read probe
+// confirms the server omitted optional trailing fields instead of fragmenting
+// a 4-string record across TLS reads.
+func parseServerKeyMethod2RecordAtBoundary(packet []byte) (*KeyMethod2Record, bool) {
+	if len(packet) < 4+1+keySourceRandomSize*2 {
+		return nil, false
+	}
+	if binary.BigEndian.Uint32(packet[:4]) != 0 {
+		return nil, false
+	}
+	if packet[4]&0x0f != KeyMethod2 {
+		return nil, false
+	}
+	offset := 5
+	record := &KeyMethod2Record{}
+	copy(record.Sources.Server.Random1[:], packet[offset:offset+keySourceRandomSize])
+	offset += keySourceRandomSize
+	copy(record.Sources.Server.Random2[:], packet[offset:offset+keySourceRandomSize])
+	offset += keySourceRandomSize
+
+	var err error
+	record.Options, offset, err = readOpenVPNString(packet, offset)
+	if err != nil {
+		return nil, false
+	}
+	if offset == len(packet) {
+		return record, true
+	}
+	if record.Username, offset, err = readOpenVPNString(packet, offset); err != nil {
+		return nil, false
+	}
+	if offset == len(packet) {
+		return record, true
+	}
+	if record.Password, offset, err = readOpenVPNString(packet, offset); err != nil {
+		return nil, false
+	}
+	if offset == len(packet) {
+		return record, true
+	}
+	if record.PeerInfo, offset, err = readOpenVPNString(packet, offset); err != nil {
+		return nil, false
+	}
+	return record, offset == len(packet)
+}
+
 func km2StrComplete(packet []byte, offset int) bool {
 	if offset+2 > len(packet) {
 		return false

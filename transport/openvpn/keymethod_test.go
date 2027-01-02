@@ -169,3 +169,51 @@ func TestParseServerKeyMethod2RecordShortenedPreservesTail(t *testing.T) {
 		t.Fatalf("expected leftover PUSH_REPLY, got %q", tail)
 	}
 }
+
+func TestParseServerKeyMethod2RecordAtBoundary(t *testing.T) {
+	base := binary.BigEndian.AppendUint32(nil, 0)
+	base = append(base, KeyMethod2)
+	base = append(base, bytes.Repeat([]byte{1}, keySourceRandomSize)...)
+	base = append(base, bytes.Repeat([]byte{2}, keySourceRandomSize)...)
+
+	// 1-string (options only), 2-string, 3-string, and 4-string records ending cleanly on a boundary.
+	one := appendOpenVPNString(append([]byte(nil), base...), "server-options")
+	rec, ok := parseServerKeyMethod2RecordAtBoundary(one)
+	if !ok || rec.Options != "server-options" || rec.Username != "" || rec.Password != "" || rec.PeerInfo != "" {
+		t.Fatalf("options-only record failed: ok=%v rec=%#v", ok, rec)
+	}
+
+	two := appendOpenVPNString(append([]byte(nil), one...), "user")
+	rec, ok = parseServerKeyMethod2RecordAtBoundary(two)
+	if !ok || rec.Options != "server-options" || rec.Username != "user" || rec.Password != "" || rec.PeerInfo != "" {
+		t.Fatalf("2-string record failed: ok=%v rec=%#v", ok, rec)
+	}
+
+	three := appendOpenVPNString(append([]byte(nil), two...), "pass")
+	rec, ok = parseServerKeyMethod2RecordAtBoundary(three)
+	if !ok || rec.Password != "pass" || rec.PeerInfo != "" {
+		t.Fatalf("3-string record failed: ok=%v rec=%#v", ok, rec)
+	}
+
+	four := appendOpenVPNString(append([]byte(nil), three...), "IV_VER=server\n")
+	rec, ok = parseServerKeyMethod2RecordAtBoundary(four)
+	if !ok || rec.PeerInfo != "IV_VER=server\n" {
+		t.Fatalf("4-string record failed: ok=%v rec=%#v", ok, rec)
+	}
+
+	// Truncated options or partial trailing field must be rejected.
+	if _, ok := parseServerKeyMethod2RecordAtBoundary(one[:len(one)-1]); ok {
+		t.Fatal("truncated options accepted as boundary")
+	}
+	if _, ok := parseServerKeyMethod2RecordAtBoundary(append(append([]byte(nil), one...), 0x00)); ok {
+		t.Fatal("1-byte trailing length prefix accepted as boundary")
+	}
+	if _, ok := parseServerKeyMethod2RecordAtBoundary(two[:len(two)-1]); ok {
+		t.Fatal("truncated trailing username accepted as boundary")
+	}
+	// Trailing non-KM2 data (e.g. PUSH_REPLY) is handled by ParseServerKeyMethod2RecordConsumed, not boundary.
+	withPush := append(append([]byte(nil), one...), []byte("PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0\x00")...)
+	if _, ok := parseServerKeyMethod2RecordAtBoundary(withPush); ok {
+		t.Fatal("buffer with trailing PUSH_REPLY should not match clean boundary")
+	}
+}

@@ -3845,3 +3845,197 @@ func TestRekeyKeepsPeerIDWithoutTokenPush(t *testing.T) {
 		t.Fatalf("peer-id not inherited across rekey without token: %d", client.push.PeerID)
 	}
 }
+
+func marshalTestServerKeyMethodOptionsOnly(t *testing.T) []byte {
+	t.Helper()
+	var random1, random2 [keySourceRandomSize]byte
+	if _, err := rand.Read(random1[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rand.Read(random2[:]); err != nil {
+		t.Fatal(err)
+	}
+	out := binary.BigEndian.AppendUint32(nil, 0)
+	out = append(out, KeyMethod2)
+	out = append(out, random1[:]...)
+	out = append(out, random2[:]...)
+	out = appendOpenVPNString(out, InstallScriptOptionsString(ProtoUDP, CipherAES128GCM, AuthSHA256, ""))
+	return out
+}
+
+func TestReadServerKeyMethodShortenedWithoutTrailingControl(t *testing.T) {
+	client := newBareControlClient()
+	outerDeadline := time.Now().Add(30 * time.Second)
+	_ = client.control.SetReadDeadline(outerDeadline)
+
+	optionsOnly := marshalTestServerKeyMethodOptionsOnly(t)
+	conn := &chunkConn{
+		data: [][]byte{optionsOnly, nil},
+		errs: []error{nil, os.ErrDeadlineExceeded},
+	}
+
+	rec, err := client.readServerKeyMethodFrom(context.Background(), conn)
+	if err != nil {
+		t.Fatalf("options-only KM2 record should succeed after probe timeout: %v", err)
+	}
+	if rec.Options == "" || rec.Username != "" || rec.Password != "" || rec.PeerInfo != "" {
+		t.Fatalf("unexpected parsed record: %#v", rec)
+	}
+	if !conn.lastDeadline.Equal(outerDeadline) {
+		t.Fatalf("outer read deadline not restored: got %v, want %v", conn.lastDeadline, outerDeadline)
+	}
+}
+
+func TestReadServerKeyMethodFragmentedFourStringPreserved(t *testing.T) {
+	client := newBareControlClient()
+	outerDeadline := time.Now().Add(30 * time.Second)
+	_ = client.control.SetReadDeadline(outerDeadline)
+
+	optionsOnly := marshalTestServerKeyMethodOptionsOnly(t)
+	tail := appendOpenVPNString(nil, "user")
+	tail = appendOpenVPNString(tail, "pass")
+	tail = appendOpenVPNString(tail, "IV_VER=2.6\n")
+
+	// Split cleanly after options, then mid-username, then remaining bytes.
+	conn := &chunkConn{
+		data: [][]byte{optionsOnly, tail[:4], tail[4:]},
+	}
+
+	rec, err := client.readServerKeyMethodFrom(context.Background(), conn)
+	if err != nil {
+		t.Fatalf("fragmented 4-string KM2 record failed: %v", err)
+	}
+	if rec.Username != "user" || rec.Password != "pass" || rec.PeerInfo != "IV_VER=2.6\n" {
+		t.Fatalf("fragmented trailing fields lost: %#v", rec)
+	}
+	if !conn.lastDeadline.Equal(outerDeadline) {
+		t.Fatalf("outer read deadline not restored: got %v, want %v", conn.lastDeadline, outerDeadline)
+	}
+}
+
+func TestReadServerKeyMethodRejectsTruncatedFieldOnTimeout(t *testing.T) {
+	client := newBareControlClient()
+	truncated := appendOpenVPNString(marshalTestServerKeyMethodOptionsOnly(t), "username")
+	truncated = truncated[:len(truncated)-1]
+
+	conn := &chunkConn{
+		data: [][]byte{truncated, nil},
+		errs: []error{nil, os.ErrDeadlineExceeded},
+	}
+
+	if _, err := client.readServerKeyMethodFrom(context.Background(), conn); err == nil {
+		t.Fatal("truncated trailing field must not be accepted on timeout")
+	}
+}
+
+func TestReadServerKeyMethodRespectsExpiredOuterDeadline(t *testing.T) {
+	client := newBareControlClient()
+	// Outer deadline already elapsed before the probe timed out.
+	_ = client.control.SetReadDeadline(time.Now().Add(-time.Second))
+
+	conn := &chunkConn{
+		data: [][]byte{marshalTestServerKeyMethodOptionsOnly(t), nil},
+		errs: []error{nil, os.ErrDeadlineExceeded},
+	}
+
+	if _, err := client.readServerKeyMethodFrom(context.Background(), conn); err == nil {
+		t.Fatal("expired outer deadline must not accept shortened record")
+	}
+}
+
+func TestHandshakeWithOptionsOnlyServerKM2(t *testing.T) {
+	clientIO, serverIO := newMemoryPacketPair()
+	certificate, caPEM := newTestTLSServerCertificate(t)
+	client, err := newTestClient(&ClientConfig{
+		Proto:      ProtoUDP,
+		CA:         caPEM,
+		Cipher:     CipherAES128GCM,
+		Auth:       AuthSHA256,
+		Username:   "test",
+		RemoteHost: "server",
+		RemotePort: 1194,
+	}, clientIO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	guardCtx, guardCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer guardCancel()
+
+	type handshakeOutcome struct {
+		push *PushReply
+		err  error
+	}
+	resultCh := make(chan handshakeOutcome, 1)
+	go func() {
+		push, err := client.Handshake(guardCtx)
+		resultCh <- handshakeOutcome{push: push, err: err}
+	}()
+
+	resetRaw, err := serverIO.ReadPacket(guardCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reset, _, _, err := DecodeControlPacket(nil, resetRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var serverID SessionID
+	copy(serverID[:], []byte("server01"))
+	serverControl := NewControlChannel(serverIO, nil, serverID)
+	serverControl.SetRemoteSessionID(reset.LocalSession)
+	serverControl.MarkReceived(reset.MessageID)
+	serverControl.QueueAck(reset.MessageID)
+	if _, err := serverControl.Send(guardCtx, PControlHardResetServerV2, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	serverConn := NewControlConn(serverControl)
+	defer serverConn.Close()
+	serverTLS := tls.Server(serverConn, &tls.Config{Certificates: []tls.Certificate{certificate}})
+	if err := serverTLS.HandshakeContext(guardCtx); err != nil {
+		t.Fatal(err)
+	}
+	if err := readTestClientKeyMethod(serverTLS); err != nil {
+		t.Fatal(err)
+	}
+
+	// Send an options-only KM2 record (omitting username, password, and
+	// peer-info) and wait for PUSH_REQUEST before sending PUSH_REPLY.
+	if _, err := serverTLS.Write(marshalTestServerKeyMethodOptionsOnly(t)); err != nil {
+		t.Fatal(err)
+	}
+
+	pushRequest := make([]byte, 0, len(PushRequest)+1)
+	readBuf := make([]byte, 128)
+	for !bytes.Contains(pushRequest, []byte{0}) {
+		n, err := serverTLS.Read(readBuf)
+		if n > 0 {
+			pushRequest = append(pushRequest, readBuf[:n]...)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := string(pushRequest[:bytes.IndexByte(pushRequest, 0)]); got != PushRequest {
+		t.Fatalf("push request = %q, want %q", got, PushRequest)
+	}
+	if _, err := serverTLS.Write([]byte("PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0,route-gateway 10.8.0.1,peer-id 7\x00")); err != nil {
+		t.Fatal(err)
+	}
+
+	res := <-resultCh
+	if res.err != nil {
+		t.Fatalf("Handshake failed with options-only server KM2: %v", res.err)
+	}
+	if res.push == nil || len(res.push.Prefixes) != 1 || res.push.Prefixes[0] != netip.MustParsePrefix("10.8.0.2/24") {
+		t.Fatalf("unexpected push reply prefixes: %#v", res.push)
+	}
+	if res.push.PeerID != 7 {
+		t.Fatalf("peer-id = %d, want 7", res.push.PeerID)
+	}
+	if !client.control.ReadDeadline().IsZero() {
+		t.Fatalf("control channel read deadline leaked after handshake: %v", client.control.ReadDeadline())
+	}
+}

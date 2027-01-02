@@ -1182,6 +1182,14 @@ func appendTLSControl(buf, data []byte) ([]byte, error) {
 	return append(buf, data...), nil
 }
 
+// km2TrailingReadTimeout bounds how long readServerKeyMethodFrom waits for
+// optional trailing strings (username, password, peer-info) after receiving
+// a complete mandatory options string that ends on a field boundary. Standard
+// 4-string records fragmented across TLS reads deliver their remaining bytes
+// immediately, whereas servers that omit optional trailing strings and wait
+// for PUSH_REQUEST proceed after this short probe instead of deadlocking.
+const km2TrailingReadTimeout = 200 * time.Millisecond
+
 func (c *Client) readServerKeyMethod(ctx context.Context) (*KeyMethod2Record, error) {
 	return c.readServerKeyMethodFrom(ctx, c.tlsConn.Load())
 }
@@ -1192,6 +1200,17 @@ func (c *Client) readServerKeyMethodFrom(ctx context.Context, conn pushReadConn)
 	if len(buf) > maxTLSControlBuffer {
 		return nil, fmt.Errorf("openvpn TLS control buffer exceeds %d bytes", maxTLSControlBuffer)
 	}
+	var prevReadDeadline time.Time
+	if c != nil && c.control != nil {
+		prevReadDeadline = c.control.ReadDeadline()
+	}
+	probeDeadlineSet := false
+	defer func() {
+		if probeDeadlineSet {
+			_ = conn.SetReadDeadline(prevReadDeadline)
+		}
+	}()
+
 	tmp := make([]byte, 4096)
 	var readErr error
 	for {
@@ -1217,17 +1236,42 @@ func (c *Client) readServerKeyMethodFrom(ctx context.Context, conn pushReadConn)
 		if !errors.Is(parseErr, errKeyMethodPacketTooShort) && !errors.Is(parseErr, ioStringEOF) {
 			return nil, parseErr
 		}
+
+		boundaryRecord, atOptionalBoundary := parseServerKeyMethod2RecordAtBoundary(buf)
 		if readErr != nil {
+			var netErr net.Error
+			if atOptionalBoundary && errors.As(readErr, &netErr) && netErr.Timeout() && ctx.Err() == nil {
+				if prevReadDeadline.IsZero() || time.Now().Before(prevReadDeadline) {
+					return boundaryRecord, nil
+				}
+			}
 			return nil, fmt.Errorf("read key method 2 server record: %w", readErr)
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+
+		if atOptionalBoundary {
+			probeDeadline := time.Now().Add(km2TrailingReadTimeout)
+			if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(probeDeadline) {
+				probeDeadline = ctxDeadline
+			}
+			if !prevReadDeadline.IsZero() && prevReadDeadline.Before(probeDeadline) {
+				probeDeadline = prevReadDeadline
+			}
+			_ = conn.SetReadDeadline(probeDeadline)
+			probeDeadlineSet = true
+		} else if probeDeadlineSet {
+			_ = conn.SetReadDeadline(prevReadDeadline)
+			probeDeadlineSet = false
+		}
+
 		n, err := conn.Read(tmp)
 		if n > 0 {
-			buf, readErr = appendTLSControl(buf, tmp[:n])
-			if readErr != nil {
-				return nil, readErr
+			var appendErr error
+			buf, appendErr = appendTLSControl(buf, tmp[:n])
+			if appendErr != nil {
+				return nil, appendErr
 			}
 		}
 		readErr = err
