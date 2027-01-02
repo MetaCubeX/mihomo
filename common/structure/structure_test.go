@@ -409,3 +409,51 @@ func TestStructure_IgnoreInNest(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Equal(t, s.MustIgnore, "oldData")
 }
+
+func TestStructure_FieldTagOptions(t *testing.T) {
+	type nested struct {
+		Host     string `test:"host"`
+		Optional string `test:",,unknown,omitempty"`
+		Ignored  string `test:"-"`
+	}
+	var out struct {
+		Endpoint *nested        `test:"endpoint,squash,remain"`
+		Unused   map[string]any `test:",remain,squash"`
+	}
+	out.Endpoint = &nested{}
+	raw := map[string]any{"HOST": "localhost", "extra": 3}
+	assert.NoError(t, decoder.Decode(raw, &out))
+	assert.Equal(t, &nested{Host: "localhost"}, out.Endpoint)
+	assert.Equal(t, map[string]any{"extra": 3}, out.Unused)
+	delete(raw, "HOST")
+	assert.EqualError(t, decoder.Decode(raw, &out), "'' has unset fields: host")
+}
+
+func BenchmarkDecodeStructTags(b *testing.B) {
+	type target struct {
+		Name    string `test:"name"`
+		Host    string `test:"host"`
+		Port    int    `test:"port"`
+		TLS     bool   `test:"tls,omitempty"`
+		Network string `test:"network,omitempty"`
+		Timeout int    `test:"timeout,omitempty"`
+		Ignored string `test:"-"`
+	}
+	for _, tc := range []struct {
+		name string
+		data map[string]any
+	}{
+		{"required", map[string]any{"name": "test", "host": "localhost", "port": 443}},
+		{"all", map[string]any{"name": "test", "host": "localhost", "port": 443, "tls": true, "network": "tcp", "timeout": 30}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				var out target
+				if err := decoder.Decode(tc.data, &out); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
