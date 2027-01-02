@@ -105,5 +105,7 @@ func handlePacketConn(pc net.PacketConn, tunnel C.Tunnel, buf []byte, lAddr, rAd
 		tunnel:    tunnel,
 		additions: additions,
 	}
-	tunnel.HandleUDPPacket(inbound.NewPacket(target, pkt, C.TPROXY, additions...))
+	packet, metadata := inbound.NewPacket(target, pkt, C.TPROXY, additions...)
+	pkt.association = metadata.UDPSourceKey()
+	tunnel.HandleUDPPacket(packet, metadata)
 }

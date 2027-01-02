@@ -237,6 +237,17 @@ func (m *Metadata) SourceAddress() string {
 	return net.JoinHostPort(m.SrcIP.String(), strconv.FormatUint(uint64(m.SrcPort), 10))
 }
 
+// UDPSourceKey identifies a UDP association locally and in XUDP. Use
+// the original TProxy destination, even if routing rewrites the dial target.
+func (m *Metadata) UDPSourceKey() string {
+	key := m.SourceAddress()
+	dst, _ := m.RawDstAddr.(*net.UDPAddr)
+	if m.Type == TPROXY && m.NetWork == UDP && dst != nil && dst.Port == 53 {
+		return key + "#dns53"
+	}
+	return key
+}
+
 func (m *Metadata) SourceAddrPort() netip.AddrPort {
 	return netip.AddrPortFrom(m.SrcIP.Unmap(), m.SrcPort)
 }

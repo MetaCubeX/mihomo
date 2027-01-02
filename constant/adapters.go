@@ -285,6 +285,13 @@ type UDPPacketInAddr interface {
 	InAddr() net.Addr
 }
 
+// UDPPacketAssociationKey lets a listener partition its UDP sender and
+// use the same key for local reply sockets. Other listeners keep their
+// existing source-only association.
+type UDPPacketAssociationKey interface {
+	UDPAssociationKey() string
+}
+
 // PacketAdapter is a UDP Packet adapter for socks/redir/tun
 type PacketAdapter interface {
 	UDPPacket
@@ -311,10 +318,16 @@ func (s *packetAdapter) Key() string {
 }
 
 func NewPacketAdapter(packet UDPPacket, metadata *Metadata) PacketAdapter {
+	var key string
+	if t, ok := packet.(UDPPacketAssociationKey); ok {
+		key = t.UDPAssociationKey()
+	} else {
+		key = packet.LocalAddr().String()
+	}
 	return &packetAdapter{
 		packet,
 		metadata,
-		packet.LocalAddr().String(),
+		key,
 	}
 }
 
