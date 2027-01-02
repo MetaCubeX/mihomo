@@ -214,6 +214,10 @@ func NewTuic(option TuicOption) (*Tuic, error) {
 		DisablePathMTUDiscovery:        option.DisableMTUDiscovery,
 		MaxDatagramFrameSize:           int64(option.MaxDatagramFrameSize),
 		EnableDatagrams:                true,
+		// quic-go defaults to 1280-byte UDP payloads with DF set, which are
+		// silently dropped on paths that cap UDP/QUIC Initial packets below 1280.
+		// 1200 is the RFC 9000 minimum; PMTUD grows it after the handshake.
+		InitialPacketSize: 1200,
 	}
 	if option.ReceiveWindowConn == 0 {
 		quicConfig.InitialStreamReceiveWindow = tuic.DefaultStreamReceiveWindow / 10
