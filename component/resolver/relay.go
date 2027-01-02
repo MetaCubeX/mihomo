@@ -13,7 +13,10 @@ import (
 )
 
 const DefaultDnsReadTimeout = time.Second * 10
-const DefaultDnsRelayTimeout = time.Second * 5
+
+// DefaultDnsRelayTimeout must cover both the main and the lazy fallback query:
+// when the main resolvers time out, the fallback still needs its own budget.
+var DefaultDnsRelayTimeout = DefaultDNSTimeout * 2
 
 const SafeDnsPacketSize = 2 * 1024 // safe size which is 1232 from https://dnsflagday.net/2020/, so 2048 is enough
 
