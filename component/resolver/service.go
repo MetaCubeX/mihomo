@@ -18,5 +18,14 @@ func ServeMsg(ctx context.Context, msg *D.Msg) (*D.Msg, error) {
 		return server.ServeMsg(ctx, msg)
 	}
 
+	// The internal DNS service is disabled (dns.enable: false), but queries
+	// can still reach here, e.g. TUN dns-hijack is on by default and
+	// redirects client port-53 traffic regardless of the DNS switch.
+	// Forward those queries to the system resolver instead of failing
+	// them, matching the documented "system DNS is used" behavior.
+	if system := SystemResolver; system != nil {
+		return system.ExchangeContext(ctx, msg)
+	}
+
 	return nil, ErrIPNotFound
 }
