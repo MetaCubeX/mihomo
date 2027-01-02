@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"strings"
@@ -27,8 +28,8 @@ const (
 )
 
 type internalProxyState struct {
-	alive   atomic.Bool
-	history *queue.Queue[C.DelayHistory]
+	failures atomic.Uint32
+	history  *queue.Queue[C.DelayHistory]
 }
 
 type Proxy struct {
@@ -45,10 +46,17 @@ func (p *Proxy) Adapter() C.ProxyAdapter {
 
 // AliveForTestUrl implements C.Proxy
 func (p *Proxy) AliveForTestUrl(url string) bool {
-	if state, ok := p.extra.Load(url); ok {
-		return state.alive.Load()
-	}
+	return p.AliveForTestUrlWithThreshold(url, 1)
+}
 
+// AliveForTestUrlWithThreshold reports whether consecutive failures are below the threshold.
+func (p *Proxy) AliveForTestUrlWithThreshold(url string, threshold uint32) bool {
+	if threshold == 0 {
+		threshold = 1
+	}
+	if state, ok := p.extra.Load(url); ok {
+		return state.failures.Load() < threshold
+	}
 	return p.alive.Load()
 }
 
@@ -105,7 +113,7 @@ func (p *Proxy) ExtraDelayHistories() map[string]C.ProxyState {
 		}
 
 		histories[testUrl] = C.ProxyState{
-			Alive:   state.alive.Load(),
+			Alive:   state.failures.Load() == 0,
 			History: history,
 		}
 		return true
@@ -122,7 +130,7 @@ func (p *Proxy) LastDelayForTestUrl(url string) (delay uint16) {
 	var history C.DelayHistory
 
 	if state, ok := p.extra.Load(url); ok {
-		alive = state.alive.Load()
+		alive = state.failures.Load() == 0
 		history = state.history.Last()
 	}
 
@@ -182,7 +190,6 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		state, _ := p.extra.LoadOrStoreFn(url, func() *internalProxyState {
 			return &internalProxyState{
 				history: queue.New[C.DelayHistory](defaultHistoriesNum),
-				alive:   atomic.NewBool(true),
 			}
 		})
 
@@ -191,7 +198,15 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 			alive = false
 		}
 
-		state.alive.Store(alive)
+		if alive {
+			state.failures.Store(0)
+		} else {
+			for n := state.failures.Load(); n != math.MaxUint32; n = state.failures.Load() {
+				if state.failures.CompareAndSwap(n, n+1) {
+					break
+				}
+			}
+		}
 		state.history.Put(record)
 		if state.history.Len() > defaultHistoriesNum {
 			state.history.Pop()
