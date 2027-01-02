@@ -18,10 +18,12 @@ import (
 	"github.com/metacubex/mihomo/component/resource"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 
 	"github.com/dlclark/regexp2"
 	"github.com/metacubex/http"
+	yamlv3 "go.yaml.in/yaml/v3"
 )
 
 const (
@@ -341,6 +343,10 @@ func (cp *CompatibleProvider) Close() error {
 }
 
 func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilter string, excludeType string, dialerProxy string, override overrideSchema, ageSecretKey string) (resource.Parser[[]C.Proxy], error) {
+	return newProxiesParser(pdName, tunnel, filter, excludeFilter, excludeType, dialerProxy, override, ageSecretKey, nil)
+}
+
+func newProxiesParser(pdName string, tunnel C.Tunnel, filter, excludeFilter, excludeType, dialerProxy string, override overrideSchema, ageSecretKey string, parseDNS ServerDNSParser) (resource.Parser[[]C.Proxy], error) {
 	var excludeTypeArray []string
 	if excludeType != "" {
 		excludeTypeArray = strings.Split(excludeType, "|")
@@ -373,7 +379,10 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 	}
 
 	return func(buf []byte) ([]C.Proxy, error) {
-		schema := &ProxySchema{}
+		var schema struct {
+			ProxySchema `yaml:",inline"`
+			DNS         yamlv3.Node `yaml:"dns"`
+		}
 
 		// decrypt config
 		buf, err := age.DecryptBytes(buf, ageSecretKey)
@@ -381,7 +390,7 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 			return nil, fmt.Errorf("decrypt config error: %w", err)
 		}
 
-		if err := yaml.Unmarshal(buf, schema); err != nil {
+		if err := yaml.Unmarshal(buf, &schema); err != nil {
 			proxies, err1 := convert.ConvertsV2Ray(buf)
 			if err1 != nil {
 				return nil, fmt.Errorf("%w, %w", err, err1)
@@ -391,6 +400,16 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 
 		if schema.Proxies == nil {
 			return nil, errors.New("file must have a `proxies` field")
+		}
+
+		opts := []adapter.ProxyOption{adapter.WithTunnelForAPI(tunnel), adapter.WithProviderName(pdName)}
+		if parseDNS != nil && !schema.DNS.IsZero() {
+			r, err := parseDNS(&schema.DNS)
+			if err != nil {
+				log.Warnln("Ignoring invalid DNS in proxy provider %s", pdName)
+			} else if r != nil {
+				opts = append(opts, adapter.WithServerDNS(r))
+			}
 		}
 
 		proxies := []C.Proxy{}
@@ -446,7 +465,7 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 					return nil, fmt.Errorf("proxy %d override error: %w", idx, err)
 				}
 
-				proxy, err := adapter.ParseProxy(mapping, adapter.WithTunnelForAPI(tunnel), adapter.WithProviderName(pdName))
+				proxy, err := adapter.ParseProxy(mapping, opts...)
 				if err != nil {
 					return nil, fmt.Errorf("proxy %d error: %w", idx, err)
 				}

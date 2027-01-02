@@ -204,6 +204,8 @@ type BasicOption struct {
 	DialerForAPI C.Dialer `proxy:"-"` // the dialer used for API usage has higher priority than all the above configurations.
 	TunnelForAPI C.Tunnel `proxy:"-"`
 	ProviderName string   `proxy:"-"`
+
+	ServerDNS resolver.Resolver `proxy:"-"`
 }
 
 func (b *BasicOption) NewDialer(opts []dialer.Option) C.Dialer {
@@ -212,6 +214,9 @@ func (b *BasicOption) NewDialer(opts []dialer.Option) C.Dialer {
 		if b.DialerProxy != "" {
 			cDialer = proxydialer.NewByName(b.DialerProxy, b.NewTunnel())
 		} else {
+			if b.ServerDNS != nil {
+				opts = append(opts, dialer.WithResolver(b.ServerDNS))
+			}
 			cDialer = dialer.NewDialer(opts...)
 		}
 	}
