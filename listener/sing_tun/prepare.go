@@ -29,6 +29,12 @@ func (h *ListenerHandler) PrepareConnection(network string, source M.Socksaddr, 
 			return nil, err
 		}
 		log.Debugln("[ICMP] success connect to %s", destination)
+		if h.icmpLoopback != nil {
+			return &icmpLoopbackDestination{
+				inner: directRouteDestination,
+				guard: h.icmpLoopback,
+			}, nil
+		}
 		return directRouteDestination, nil
 	}
 	return nil, nil
