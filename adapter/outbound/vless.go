@@ -649,6 +649,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 			Path:                 v.option.XHTTPOpts.Path,
 			Mode:                 v.option.XHTTPOpts.Mode,
 			Headers:              v.option.XHTTPOpts.Headers,
+			DefaultUserAgent:     xhttpUserAgent(option.TLS, option.ALPN, option.ClientFingerprint, v.restlsConfig),
 			NoGRPCHeader:         v.option.XHTTPOpts.NoGRPCHeader,
 			XPaddingBytes:        v.option.XHTTPOpts.XPaddingBytes,
 			XPaddingObfsMode:     v.option.XHTTPOpts.XPaddingObfsMode,
@@ -823,6 +824,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 			downloadCfg.Host = downloadHost
 			downloadCfg.Path = lo.FromPtrOr(ds.Path, v.option.XHTTPOpts.Path)
 			downloadCfg.Headers = lo.FromPtrOr(ds.Headers, v.option.XHTTPOpts.Headers)
+			downloadCfg.DefaultUserAgent = xhttpUserAgent(downloadTLS, downloadALPN, downloadClientFingerprint, downloadRestlsConfig)
 
 			if ds.ReuseSettings != nil {
 				downloadCfg.ReuseConfig = &xhttp.ReuseConfig{
@@ -927,4 +929,24 @@ func NewVless(option VlessOption) (*Vless, error) {
 	}
 
 	return v, nil
+}
+
+// xhttpUserAgent returns the User-Agent keyword of the browser in the ClientHello.
+// Empty means Chrome. HTTP/3 does not use client-fingerprint.
+func xhttpUserAgent(tls bool, alpn []string, clientFingerprint string, restlsConfig *restls.Config) string {
+	if !tls || len(alpn) == 1 && alpn[0] == "h3" {
+		return ""
+	}
+	browser := ""
+	if restlsConfig != nil { // knows fewer fingerprints and takes Chrome for the others
+		if id := restlsConfig.ClientID.Load(); id != nil {
+			browser = id.Client
+		}
+	} else if fingerprint, ok := tlsC.GetFingerprint(clientFingerprint); ok {
+		browser = fingerprint.Client
+	}
+	if browser == "Firefox" || browser == "Safari" {
+		return strings.ToLower(browser)
+	}
+	return ""
 }
