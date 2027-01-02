@@ -13,6 +13,7 @@ import (
 )
 
 type packet struct {
+	metadata  *C.Metadata
 	pc        net.PacketConn
 	lAddr     netip.AddrPort
 	buf       []byte
@@ -27,7 +28,11 @@ func (c *packet) Data() []byte {
 // WriteBack opens a new socket binding `addr` to write UDP packet back
 func (c *packet) WriteBack(b []byte, addr net.Addr) (n int, err error) {
 	rAddr := addr.(*net.UDPAddr).AddrPort() // tunnel's handleUDPToLocal will ensure addr is *net.UDPAddr
-	tc, err := createOrGetLocalConn(rAddr, c.lAddr, c.tunnel, c.additions...)
+	key := c.lAddr.String()
+	if c.metadata != nil && c.metadata.UDPAssociation != "" {
+		key = c.metadata.UDPAssociation
+	}
+	tc, err := createOrGetLocalConn(key, rAddr, c.lAddr, c.tunnel, c.additions...)
 	if err != nil {
 		return
 	}
@@ -52,9 +57,8 @@ func (c *packet) InAddr() net.Addr {
 // this function listen at rAddr and write to lAddr
 // for here, rAddr is the ip/port client want to access
 // lAddr is the ip/port client opened
-func createOrGetLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, additions ...inbound.Addition) (*net.UDPConn, error) {
+func createOrGetLocalConn(local string, rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, additions ...inbound.Addition) (*net.UDPConn, error) {
 	remote := rAddr.String()
-	local := lAddr.String()
 	natTable := tunnel.NatTable()
 	localConn := natTable.GetForLocalConn(local, remote)
 	// localConn not exist
@@ -82,7 +86,11 @@ func createOrGetLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, addition
 				log.Errorln("listenLocalConn failed with error: %s, packet loss (rAddr[%T]=%s lAddr[%T]=%s)", err.Error(), rAddr, remote, lAddr, local)
 				return nil, err
 			}
-			natTable.AddForLocalConn(local, remote, conn)
+			trimReplySockets(natTable, local)
+			if !natTable.AddForLocalConn(local, remote, conn) {
+				conn.Close()
+				return nil, net.ErrClosed
+			}
 			localConn = conn
 		}
 	}
@@ -114,4 +122,28 @@ func listenLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, additions ...
 		}
 	}()
 	return lc, nil
+}
+
+// A busy association can outlive thousands of peers. Release a batch of
+// sockets at the limit. A later reply will recreate the socket on demand.
+func trimReplySockets(table C.NatTable, key string) {
+	const limit = 256
+	var batch [limit / 4]string
+	n := 0
+	table.RangeForLocalConn(key, func(remote string, _ *net.UDPConn) bool {
+		if n < len(batch) {
+			batch[n] = remote
+		}
+		n++
+		return n < limit
+	})
+	if n < limit {
+		return
+	}
+	for _, remote := range batch {
+		if c := table.GetForLocalConn(key, remote); c != nil {
+			table.DeleteForLocalConn(key, remote)
+			c.Close()
+		}
+	}
 }

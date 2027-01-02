@@ -3,12 +3,14 @@ package tunnel
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 )
@@ -22,11 +24,49 @@ type packetSender struct {
 	originToTarget map[string]netip.Addr
 	targetToOrigin map[netip.Addr]netip.Addr
 	mappingMutex   sync.RWMutex
+
+	// One client socket may talk to destinations of different rules. The session
+	// carries those of its own route and hands each other one to the session of its
+	// route. Set before Process and used by it alone.
+	key      string
+	diverted bool               // handed over by another session: takes what it is given
+	first    udpFlow            // what the session was made for, always its own
+	route    string             // the proxy first was matched to
+	routes   map[udpFlow]string // the others -> key of their session, empty for this one
 }
+
+// udpInput is where the engine took a packet from: rules look at it, and one client
+// port may be heard at several inputs.
+type udpInput struct {
+	kind            C.Type
+	ip              netip.Addr
+	name, user      string
+	port            uint16
+	proxy, subRules string
+}
+
+// udpFlow is what tells packets of one client socket apart for the rules.
+type udpFlow struct {
+	input udpInput
+	host  string
+	ip    netip.Addr
+	port  uint16
+	dscp  uint8
+}
+
+func flowOf(m *C.Metadata) udpFlow {
+	return udpFlow{
+		input: udpInput{m.Type, m.InIP, m.InName, m.InUser, m.InPort, m.SpecialProxy, m.SpecialRules},
+		host:  m.Host, ip: m.DstIP, port: m.DstPort, dscp: m.DSCP,
+	}
+}
+
+// Bound the route cache for long-lived clients with many peers.
+const maxDestinations = 4096
 
 // newPacketSender return a chan based C.PacketSender
 // It ensures that packets can be sent sequentially and without blocking
-func newPacketSender() C.PacketSender {
+func newPacketSender() *packetSender {
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := make(chan C.PacketAdapter, senderCapacity)
 	return &packetSender{
@@ -39,9 +79,86 @@ func newPacketSender() C.PacketSender {
 	}
 }
 
+// Keep the first match and its resolved metadata together. A second lookup
+// during dial could select a different proxy for the same association key.
+type udpMatch struct {
+	metadata *C.Metadata
+	proxy    C.Proxy
+	rule     C.Rule
+}
+
+// Only the primary sender selects routes. A packet is handed off at most once.
+func (s *packetSender) divert(packet C.PacketAdapter) bool {
+	if s.diverted {
+		return false
+	}
+	m := packet.Metadata()
+	flow := flowOf(m)
+	if flow == s.first {
+		return false
+	}
+	if key, ok := s.routes[flow]; ok {
+		if key == "" {
+			return false
+		}
+		if sender, live := natTable.Get(key); live {
+			m.UDPAssociation = key
+			sender.Send(packet)
+			return true
+		}
+		// The other session expired. Match again before creating its replacement.
+		delete(s.routes, flow)
+	}
+
+	base := s.key
+	if flow.input != s.first.input {
+		base = fmt.Sprintf("%s|in:%x", s.key, utils.MapHash(fmt.Sprintf("%#v", flow.input)))
+	}
+	var key string
+	var matched *udpMatch
+	if sniffingEnable && snifferDispatcher.Enable() && snifferDispatcher.SniffsUDP(m) {
+		// Sniff the first packet for this destination in its own session.
+		key = fmt.Sprintf("%s|dst:%x", base, utils.MapHash(fmt.Sprintf("%#v", flow)))
+	} else {
+		metadata := m.Clone()
+		if err := preHandleMetadata(metadata); err != nil {
+			packet.Drop()
+			return true
+		}
+		proxy, rule, err := resolveMetadata(metadata)
+		if err != nil || proxy == nil {
+			packet.Drop()
+			return true
+		}
+		if proxy.Name() != s.route || base != s.key {
+			key = base + "|route:" + proxy.Name()
+			matched = &udpMatch{metadata, proxy, rule}
+		}
+	}
+	if s.routes == nil || len(s.routes) >= maxDestinations {
+		s.routes = make(map[udpFlow]string)
+	}
+	s.routes[flow] = key
+	if key == "" {
+		return false
+	}
+	sendUDP(packet, key, matched)
+	return true
+}
+
 func (s *packetSender) AddMapping(originMetadata *C.Metadata, metadata *C.Metadata) {
 	s.mappingMutex.Lock()
 	defer s.mappingMutex.Unlock()
+	if len(s.originToTarget) > 0 && len(s.originToTarget)%maxDestinations == 0 {
+		// The ones that change nothing can be found out again, the others are kept:
+		// without them a reply would come from an address the client did not ask.
+		for origin, target := range s.originToTarget {
+			if origin == target.String() && s.targetToOrigin[target] == target {
+				delete(s.originToTarget, origin)
+				delete(s.targetToOrigin, target)
+			}
+		}
+	}
 	originKey := originMetadata.String()
 	originAddr := originMetadata.DstIP
 	targetAddr := metadata.DstIP
@@ -62,8 +179,15 @@ func (s *packetSender) RestoreReadFrom(addr netip.Addr) netip.Addr {
 	return addr
 }
 
-func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
+func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter, proxy C.WriteBackProxy) {
+	if s.divert(packet) {
+		_ = pc.SetReadDeadline(time.Now().Add(udpTimeout)) // keep the route cache active
+		return
+	}
 	defer packet.Drop()
+	if proxy != nil {
+		proxy.UpdateWriteBack(packet)
+	}
 	metadata := packet.Metadata()
 
 	var addr *net.UDPAddr
@@ -107,10 +231,7 @@ func (s *packetSender) Process(pc C.PacketConn, proxy C.WriteBackProxy) {
 		case <-s.ctx.Done():
 			return // sender closed
 		case packet := <-s.ch:
-			if proxy != nil {
-				proxy.UpdateWriteBack(packet)
-			}
-			s.processPacket(pc, packet)
+			s.processPacket(pc, packet, proxy)
 		}
 	}
 }

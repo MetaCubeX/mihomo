@@ -63,6 +63,8 @@ func NewUDP(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (*UDPLi
 		return nil, err
 	}
 
+	// Packets read back from a connected reply socket still belong to this listener.
+	additions = append([]inbound.Addition{inbound.WithInAddr(l.LocalAddr())}, additions...)
 	go func() {
 		oob := make([]byte, 1024)
 		for {
@@ -105,5 +107,6 @@ func handlePacketConn(pc net.PacketConn, tunnel C.Tunnel, buf []byte, lAddr, rAd
 		tunnel:    tunnel,
 		additions: additions,
 	}
-	tunnel.HandleUDPPacket(inbound.NewPacket(target, pkt, C.TPROXY, additions...))
+	_, pkt.metadata = inbound.NewPacket(target, pkt, C.TPROXY, additions...)
+	tunnel.HandleUDPPacket(pkt, pkt.metadata)
 }

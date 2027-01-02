@@ -121,6 +121,19 @@ func (sd *Dispatcher) UDPSniff(packet C.PacketAdapter, packetSender C.PacketSend
 	return packetSender
 }
 
+// SniffsUDP reports whether a first packet to this destination would be sniffed.
+func (sd *Dispatcher) SniffsUDP(metadata *C.Metadata) bool {
+	if !sd.shouldOverride(metadata) {
+		return false
+	}
+	for _, current := range sd.sniffers {
+		if current.supportsNetwork(C.UDP) && current.SupportPort(metadata.DstPort) {
+			return true
+		}
+	}
+	return false
+}
+
 // TCPSniff returns true if the connection is sniffed to have a domain
 func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool {
 	if sd.shouldOverride(metadata) {

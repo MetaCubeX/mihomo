@@ -444,32 +444,45 @@ func handleUDPConn(packet C.PacketAdapter) {
 		return
 	}
 
-	key := packet.Key()
+	sendUDP(packet, packet.Key(), nil)
+}
+
+func sendUDP(packet C.PacketAdapter, key string, matched *udpMatch) {
+	originMetadata := packet.Metadata()
+	diverted := key != packet.Key()
+	if diverted {
+		originMetadata.UDPAssociation = key
+	}
+	var own *packetSender
 	sender, loaded := natTable.GetOrCreate(key, func() C.PacketSender {
-		sender := newPacketSender()
-		if sniffingEnable && snifferDispatcher.Enable() {
+		own = newPacketSender()
+		own.key, own.diverted = key, diverted
+		var sender C.PacketSender = own
+		if matched == nil && sniffingEnable && snifferDispatcher.Enable() {
 			return snifferDispatcher.UDPSniff(packet, sender)
 		}
 		return sender
 	})
 	if !loaded {
 		dial := func() (C.PacketConn, C.WriteBackProxy, error) {
-			originMetadata := metadata  // save origin metadata
-			metadata = metadata.Clone() // don't modify PacketAdapter's metadata
-
-			if err := sender.DoSniff(metadata); err != nil {
-				log.Warnln("[UDP] DoSniff error: %s", err.Error())
-				return nil, nil, err
+			if matched == nil {
+				metadata := originMetadata.Clone()
+				if err := sender.DoSniff(metadata); err != nil {
+					log.Warnln("[UDP] DoSniff error: %s", err.Error())
+					return nil, nil, err
+				}
+				if err := preHandleMetadata(metadata); err != nil {
+					return nil, nil, err
+				}
+				proxy, rule, err := resolveMetadata(metadata)
+				if err != nil {
+					log.Warnln("[UDP] Parse metadata failed: %s", err.Error())
+					return nil, nil, err
+				}
+				matched = &udpMatch{metadata, proxy, rule}
 			}
-
-			_ = preHandleMetadata(metadata) // error was pre-checked
-
-			proxy, rule, err := resolveMetadata(metadata)
-			if err != nil {
-				log.Warnln("[UDP] Parse metadata failed: %s", err.Error())
-				return nil, nil, err
-			}
-
+			metadata, proxy, rule := matched.metadata, matched.proxy, matched.rule
+			metadata.UDPAssociation = originMetadata.UDPAssociation
 			dialMetadata := metadata.Pure()
 			ctx, cancel := context.WithTimeout(context.Background(), C.DefaultUDPTimeout)
 			defer cancel()
@@ -486,6 +499,8 @@ func handleUDPConn(packet C.PacketAdapter) {
 			pc := statistic.NewUDPTracker(rawPc, statistic.DefaultManager, metadata, rule, 0, 0, true)
 
 			sender.AddMapping(originMetadata, dialMetadata)
+			own.route = proxy.Name()
+			own.first = flowOf(originMetadata)
 			oAddrPort := dialMetadata.AddrPort()
 			writeBackProxy := nat.NewWriteBackProxy(packet)
 
