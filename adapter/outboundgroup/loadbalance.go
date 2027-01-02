@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/mihomo/adapter/provider"
 	"github.com/metacubex/mihomo/common/callback"
 	"github.com/metacubex/mihomo/common/lru"
 	N "github.com/metacubex/mihomo/common/net"
@@ -120,7 +121,8 @@ func jumpHash(key uint64, buckets int32) int32 {
 
 // DialContext implements C.ProxyAdapter
 func (lb *LoadBalance) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Conn, err error) {
-	proxy := lb.Unwrap(metadata, true)
+	// An idle probe still advances the strategy (e.g. round-robin).
+	proxy := lb.strategyFn(lb.GetProxies(provider.ShouldTouch(ctx, lb)), metadata, true)
 	c, err = proxy.DialContext(ctx, metadata)
 
 	if err == nil {
