@@ -221,6 +221,11 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 			return wrapped, nil
 		},
 		IdleConnTimeout: ConnIdleTimeout,
+		// At most one dial in flight. Without it every request that finds no ready conn starts its own
+		// TCP+TLS(REALITY) handshake; after a break that is a burst of parallel handshakes (10-22 in tests),
+		// which some DPI treats as a block trigger. For HTTP/2 this only limits conns being created at a
+		// time: a 2nd conn is still opened when the 1st hits its stream limit.
+		MaxConnsPerHost: 1,
 		Protocols:       protocols,
 		HTTP2: &http.HTTP2Config{
 			MaxReceiveBufferPerStream: h2MaxReceiveBufferPerStream,
