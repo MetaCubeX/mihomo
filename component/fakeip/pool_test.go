@@ -239,6 +239,44 @@ func TestPool_CloneKeepsAllocationState(t *testing.T) {
 	assert.Equal(t, "foo.com", host)
 }
 
+func TestPool_RestoreKeepsAllocationState(t *testing.T) {
+	for _, prefix := range []string{"198.18.0.1/29", "fdfe:dcba:9876::1/125"} {
+		options := Options{IPNet: netip.MustParsePrefix(prefix)}
+		pool, path, err := createCachefileStore(options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(path)
+		defer pool.store.(*cachefileStore).cache.Close()
+
+		restart := func() {
+			next, _ := New(options)
+			next.store = pool.store
+			next.restoreState()
+			pool = next
+		}
+
+		foo := pool.Lookup("foo.com")
+		restart()
+		host, ok := pool.LookBack(foo)
+		assert.True(t, ok)
+		assert.Equal(t, "foo.com", host)
+
+		pool.StoreState()
+		pool.store.PutByIP(foo, "key-offset-fake-ip")
+		bar := pool.Lookup("key-offset-fake-ip")
+		assert.Equal(t, foo.Next(), bar)
+		restart()
+		assert.Equal(t, bar.Next(), pool.Lookup("baz.com"))
+		assert.Equal(t, foo, pool.Lookup("qux.com"))
+		restart()
+		assert.True(t, pool.cycle)
+		ip, ok := pool.store.GetByHost("key-offset-fake-ip")
+		assert.True(t, ok)
+		assert.Equal(t, bar, ip)
+	}
+}
+
 func TestPool_Error(t *testing.T) {
 	ipnet := netip.MustParsePrefix("192.168.0.1/31")
 	_, err := New(Options{
