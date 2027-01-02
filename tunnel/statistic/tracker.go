@@ -3,6 +3,8 @@ package statistic
 import (
 	"io"
 	"net"
+	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -31,6 +33,8 @@ type TrackerInfo struct {
 	ProviderChain C.Chain      `json:"providerChains"`
 	Rule          string       `json:"rule"`
 	RulePayload   string       `json:"rulePayload"`
+	// UDPMultiplePeers marks session totals that span more than one observed IP:port.
+	UDPMultiplePeers *atomic.Bool `json:"udpMultiplePeers,omitempty"`
 }
 
 type tcpTracker struct {
@@ -159,6 +163,8 @@ type udpTracker struct {
 	manager *Manager
 
 	pushToManager bool `json:"-"`
+	firstPeerOnce sync.Once
+	firstPeer     netip.AddrPort
 }
 
 func (ut *udpTracker) ID() string {
@@ -169,8 +175,36 @@ func (ut *udpTracker) Info() *TrackerInfo {
 	return ut.TrackerInfo
 }
 
+// observePeer compares actual packet endpoints, since metadata can contain a
+// domain or a fake IP. Reads and writes may race to publish the first peer.
+func (ut *udpTracker) observePeer(addr net.Addr) {
+	if ut.UDPMultiplePeers.Load() {
+		return
+	}
+	udp, ok := addr.(*net.UDPAddr)
+	if !ok || udp == nil || udp.Port <= 0 || udp.Port > 65535 {
+		return
+	}
+	ip, ok := netip.AddrFromSlice(udp.IP)
+	if !ok {
+		return
+	}
+	ip = ip.Unmap()
+	if ip.IsUnspecified() {
+		return // Some outbounds use an unspecified address as a placeholder.
+	}
+	peer := netip.AddrPortFrom(ip.WithZone(udp.Zone), uint16(udp.Port))
+	ut.firstPeerOnce.Do(func() { ut.firstPeer = peer })
+	if ut.firstPeer != peer {
+		ut.UDPMultiplePeers.Store(true)
+	}
+}
+
 func (ut *udpTracker) ReadFrom(b []byte) (int, net.Addr, error) {
 	n, addr, err := ut.PacketConn.ReadFrom(b)
+	if n > 0 {
+		ut.observePeer(addr)
+	}
 	download := int64(n)
 	if ut.pushToManager {
 		ut.manager.PushDownloaded(download)
@@ -181,6 +215,9 @@ func (ut *udpTracker) ReadFrom(b []byte) (int, net.Addr, error) {
 
 func (ut *udpTracker) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
 	data, put, addr, err = ut.PacketConn.WaitReadFrom()
+	if len(data) > 0 {
+		ut.observePeer(addr)
+	}
 	download := int64(len(data))
 	if ut.pushToManager {
 		ut.manager.PushDownloaded(download)
@@ -191,6 +228,11 @@ func (ut *udpTracker) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
 
 func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
 	n, err := ut.PacketConn.WriteTo(b, addr)
+	// Some adapters return len(b) even when sending fails. Keep the existing
+	// byte accounting, but do not infer a peer from a failed write.
+	if err == nil && n > 0 {
+		ut.observePeer(addr)
+	}
 	upload := int64(n)
 	if ut.pushToManager {
 		ut.manager.PushUploaded(upload)
@@ -215,6 +257,8 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 		PacketConn: conn,
 		manager:    manager,
 		TrackerInfo: &TrackerInfo{
+			UDPMultiplePeers: new(atomic.Bool),
+
 			UUID:          utils.NewUUIDV4(),
 			Start:         time.Now(),
 			Metadata:      metadata,

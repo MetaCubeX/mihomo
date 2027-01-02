@@ -42,6 +42,8 @@ Configuration example is located at [/docs/config.yaml](https://github.com/MetaC
 
 Documentation can be found in [mihomo Docs](https://wiki.metacubex.one/).
 
+For UDP entries in [`/connections`](https://wiki.metacubex.one/api/#connections), `udpMultiplePeers` becomes `true` once the tracker observes payloads for two distinct IP and port pairs on reads or successful writes. A false value does not guarantee a single peer. Failed writes and unavailable or unspecified addresses do not identify peers. The `upload` and `download` counters cover the entire session, and the destination in `metadata` may account for only part of the traffic. TCP entries omit this field.
+
 ## For development
 
 Requirements:
