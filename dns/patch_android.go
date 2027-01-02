@@ -3,14 +3,17 @@
 package dns
 
 import (
+	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/resolver"
 )
 
 var systemResolver []dnsClient
 
 func FlushCacheWithDefaultResolver() {
+	iface.FlushCache()
 	resolver.ClearCache()
 	resolver.ResetConnection()
+	iface.NotifyNetworkChange()
 }
 
 func UpdateSystemDNS(addr []string) {

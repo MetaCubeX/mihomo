@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/metacubex/mihomo/common/contextutils"
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/dns"
@@ -20,6 +22,14 @@ import (
 
 	"golang.org/x/sync/semaphore"
 )
+
+type openVPNSession struct {
+	cancel          context.CancelFunc
+	stopFn          func()
+	netChangeCloser io.Closer
+	localIP         netip.Addr
+	resolver        resolver.Resolver
+}
 
 type OpenVPN struct {
 	*Base
@@ -35,6 +45,9 @@ type OpenVPN struct {
 	runCancel context.CancelFunc
 	runLock   *semaphore.Weighted
 	running   bool
+
+	sessionMu sync.Mutex
+	session   *openVPNSession
 }
 
 type OpenVPNOption struct {
@@ -237,6 +250,16 @@ func (o *OpenVPN) Close() error {
 	if o.runCancel != nil {
 		o.runCancel()
 	}
+	o.sessionMu.Lock()
+	session := o.session
+	o.session = nil
+	o.sessionMu.Unlock()
+	if session != nil {
+		if session.netChangeCloser != nil {
+			_ = session.netChangeCloser.Close()
+		}
+		session.cancel()
+	}
 	_ = o.runLock.Acquire(context.Background(), 1)
 	client := o.client
 	tunDevice := o.tunDevice
@@ -314,16 +337,56 @@ func (o *OpenVPN) run(ctx context.Context) (ipStack, resolver.Resolver, error) {
 }
 
 func (o *OpenVPN) startLocked(handshakeCtx context.Context) (ipStack, resolver.Resolver, error) {
-	packetIO, err := o.openPacketIO(handshakeCtx)
+	sessionCtx, sessionCancel := context.WithCancel(o.runCtx)
+	session := &openVPNSession{
+		cancel: sessionCancel,
+	}
+
+	o.sessionMu.Lock()
+	if o.runCtx.Err() != nil {
+		o.sessionMu.Unlock()
+		sessionCancel()
+		return nil, nil, o.runCtx.Err()
+	}
+	session.netChangeCloser = iface.RegisterNetworkChangeCallback(func() {
+		o.handleNetworkChange(session)
+	})
+	o.session = session
+	o.sessionMu.Unlock()
+
+	handoff := false
+	defer func() {
+		if !handoff {
+			_ = session.netChangeCloser.Close()
+			sessionCancel()
+			o.clearSession(session)
+		}
+	}()
+
+	attemptCtx, attemptCancel := context.WithCancel(handshakeCtx)
+	stopAttemptLink := contextutils.AfterFunc(sessionCtx, attemptCancel)
+	defer func() {
+		stopAttemptLink()
+		attemptCancel()
+	}()
+
+	packetIO, err := o.openPacketIO(attemptCtx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect OpenVPN server: %w", err)
+	}
+	if localIP := openVPNLocalAddr(packetIO.LocalAddr()); localIP.IsValid() {
+		o.sessionMu.Lock()
+		if o.session == session {
+			session.localIP = localIP
+		}
+		o.sessionMu.Unlock()
 	}
 	client, err := ovpn.NewClient(o.config, packetIO)
 	if err != nil {
 		_ = packetIO.Close()
 		return nil, nil, err
 	}
-	push, err := client.Handshake(handshakeCtx)
+	push, err := client.Handshake(attemptCtx)
 	if err != nil {
 		_ = client.Close()
 		return nil, nil, fmt.Errorf("make OpenVPN handshake: %w", err)
@@ -344,6 +407,11 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context) (ipStack, resolver.R
 		_ = tunDevice.Close()
 		return nil, nil, err
 	}
+	if sessionCtx.Err() != nil {
+		_ = client.Close()
+		_ = tunDevice.Close()
+		return nil, nil, sessionCtx.Err()
+	}
 	o.client = client
 	o.tunDevice = tunDevice
 	o.running = true
@@ -357,8 +425,94 @@ func (o *OpenVPN) startLocked(handshakeCtx context.Context) (ipStack, resolver.R
 			IPv6: openVPNPrefixesHas6(push.Prefixes),
 		})
 	}
-	o.startPacketLoops()
+	handoff = true
+	o.startPacketLoops(sessionCtx, session, o.resolver)
 	return o.tunDevice, o.resolver, nil
+}
+
+func (o *OpenVPN) clearSession(session *openVPNSession) {
+	o.sessionMu.Lock()
+	if o.session == session {
+		o.session = nil
+	}
+	o.sessionMu.Unlock()
+}
+
+func (o *OpenVPN) handleNetworkChange(session *openVPNSession) {
+	o.sessionMu.Lock()
+	if o.session != session {
+		o.sessionMu.Unlock()
+		return
+	}
+	localIP := session.localIP
+	o.sessionMu.Unlock()
+
+	if !o.shouldResetOnNetworkChange(localIP) {
+		return
+	}
+
+	o.sessionMu.Lock()
+	if o.session != session {
+		o.sessionMu.Unlock()
+		return
+	}
+	stopFn := session.stopFn
+	cancel := session.cancel
+	r := session.resolver
+	o.sessionMu.Unlock()
+
+	log.Infoln("[OpenVPN](%s) network changed, resetting tunnel session", o.name)
+	if r != nil {
+		r.ResetConnection()
+	}
+	if stopFn != nil {
+		stopFn()
+	} else {
+		cancel()
+	}
+}
+
+func (o *OpenVPN) shouldResetOnNetworkChange(localIP netip.Addr) bool {
+	ifaceName := o.option.Interface
+	if ifaceName == "" {
+		return true
+	}
+	ifaceObj, err := iface.ResolveInterface(ifaceName)
+	if err != nil || ifaceObj.Flags&net.FlagUp == 0 {
+		return true
+	}
+	if !localIP.IsValid() || localIP.IsUnspecified() {
+		return true
+	}
+	for _, prefix := range ifaceObj.Addresses {
+		if prefix.Addr().Unmap() == localIP {
+			return false
+		}
+	}
+	return true
+}
+
+func openVPNLocalAddr(addr net.Addr) netip.Addr {
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		if a == nil {
+			return netip.Addr{}
+		}
+		return a.AddrPort().Addr().Unmap()
+	case *net.TCPAddr:
+		if a == nil {
+			return netip.Addr{}
+		}
+		return a.AddrPort().Addr().Unmap()
+	default:
+		if addr == nil {
+			return netip.Addr{}
+		}
+		if ap, err := netip.ParseAddrPort(addr.String()); err == nil {
+			return ap.Addr().Unmap()
+		}
+		return netip.Addr{}
+	}
 }
 
 func openVPNPrefixesHas6(prefixes []netip.Prefix) bool {
@@ -389,14 +543,17 @@ func (o *OpenVPN) openPacketIO(ctx context.Context) (ovpn.PacketIO, error) {
 	}
 }
 
-func (o *OpenVPN) startPacketLoops() {
-	runCtx, runCancel := context.WithCancel(o.runCtx)
+func (o *OpenVPN) startPacketLoops(runCtx context.Context, session *openVPNSession, r resolver.Resolver) {
 	client := o.client
 	tunDevice := o.tunDevice
 	var stopOnce sync.Once
 	stop := func() {
 		stopOnce.Do(func() {
-			runCancel()
+			if session.netChangeCloser != nil {
+				_ = session.netChangeCloser.Close()
+			}
+			session.cancel()
+			o.clearSession(session)
 			_ = client.Close()
 			_ = tunDevice.Close()
 			_ = o.runLock.Acquire(context.Background(), 1)
@@ -407,6 +564,17 @@ func (o *OpenVPN) startPacketLoops() {
 			}
 			o.runLock.Release(1)
 		})
+	}
+	o.sessionMu.Lock()
+	if o.session == session {
+		session.stopFn = stop
+		session.resolver = r
+	}
+	alreadyCanceled := runCtx.Err() != nil || o.session != session
+	o.sessionMu.Unlock()
+	if alreadyCanceled {
+		go stop()
+		return
 	}
 	go func() {
 		defer stop()
