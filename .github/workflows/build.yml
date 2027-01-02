@@ -276,6 +276,7 @@ jobs:
           -v "${PackageVersion}" \
           -p "mihomo-${{matrix.jobs.goos}}-${{matrix.jobs.output}}-${VERSION}.rpm" \
           --architecture ${{ matrix.jobs.rpm }} \
+          --rpm-rpmbuild-define "_rpmfilever 4" \
           mihomo=/usr/bin/mihomo
 
     - name: Package Pacman
