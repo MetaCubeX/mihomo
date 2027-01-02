@@ -220,6 +220,7 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 			}
 			return wrapped, nil
 		},
+		MaxConnsPerHost: 1,
 		IdleConnTimeout: ConnIdleTimeout,
 		Protocols:       protocols,
 		HTTP2: &http.HTTP2Config{
